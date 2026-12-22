@@ -15,8 +15,10 @@ import { pathToFileURL } from 'node:url';
 
 const HOST = '127.0.0.1';
 const MAX_SUBMISSION_BYTES = 1024 * 1024;
-// Any request body past this is refused with 413 before it is read further; submissions keep ETA's own 1 MiB answer.
+// Any request body past this is refused with 413 and discarded; submissions keep ETA's own 1 MiB answer.
 const MAX_BODY_BYTES = 2 * MAX_SUBMISSION_BYTES;
+// How long a refused upload is still read (and discarded) so the client can take the 413.
+const REFUSED_LINGER_MS = 1000;
 const REQUEST_TIMEOUT_MS = 30 * 1000;
 const CERT_DAYS = 3650; // long enough for a simulator left running
 const DUPLICATE_WINDOW_MS = 10 * 60 * 1000;
@@ -242,9 +244,16 @@ export async function startEtaSimulator({ port = 0, taxpayerId = '123456789', cl
     const tooLarge = () => {
       req.removeAllListeners('data');
       req.removeAllListeners('end');
-      req.pause();
-      res.once('finish', () => req.destroy());
-      send(res, 413, { error: issue('MaximumSizeExceeded', 'The request body is too large') }, { connection: 'close' });
+      // The whole answer goes out now, but the connection stays open (discarding input) until the client stops sending
+      // or the linger ends: closing it over unread input resets it, and Windows then drops the 413 before it is read.
+      const text = JSON.stringify({ error: issue('MaximumSizeExceeded', 'The request body is too large') });
+      res.writeHead(413, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text), connection: 'close' });
+      res.write(text);
+      const finish = () => res.end();
+      const linger = setTimeout(finish, REFUSED_LINGER_MS);
+      req.once('end', finish);
+      req.once('close', () => clearTimeout(linger));
+      req.resume();
     };
     if (Number(req.headers['content-length']) > maxBodyBytes) return tooLarge();
     const chunks = [];
