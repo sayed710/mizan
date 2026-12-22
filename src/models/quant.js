@@ -10,6 +10,7 @@ import { closedYearLock, lockDateFor } from './finance.js';
 import { uomForLegacy } from './uom.js';
 import { arrivalOrder, childLocationIds, removalOrder } from './location-strategy.js';
 import { quantReservationMap, reserveArrivals } from './picking.js';
+import { freeTakenReservations } from './free-reservation.js';
 import { defaultStockLocationId, inventoryAdjustmentLocation, locationWarehouseId } from './stock-location.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
@@ -102,10 +103,10 @@ export function ensureQuants(db, productIds) {
 /**
  * Quantity primitive for valuation, manufacturing, rentals and legacy callers. Goods leave the location itself first, then
  * the shelves below it. What they cannot cover leaves the location itself, whose quant goes negative (Odoo's
- * `stock.quant._update_available_quantity` has no floor), unless `refuseShort` keeps the old refusal for a flow that
- * cannot take what is not there. A serial number cannot go below -1 in a location (`check_quantity`).
+ * `stock.quant._update_available_quantity` has no floor). A serial number cannot go below -1 in a location
+ * (`check_quantity`).
  */
-export function moveQuantStock(db, lines, sign, { refuseShort = false } = {}) {
+export function moveQuantStock(db, lines, sign) {
   let next = ensureQuants(db, lines.map((l) => l.product_id));
   for (const l of lines) {
     const p = read(next, 'product', l.product_id);
@@ -132,7 +133,6 @@ export function moveQuantStock(db, lines, sign, { refuseShort = false } = {}) {
       : new Set([loc.id]);
     if (delta >= 0 || pkgId) {
       const q = companyRows(next, 'stock.quant', company).find((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (r.package_id || null) === pkgId);
-      if (refuseShort && delta < 0 && (Number(q?.quantity) || 0) + delta < -EPS) throw new Error('Not enough stock at the source location');
       // `arrival_in_date` dates goods moved from elsewhere in stock (null: their arrival is unknown); without it they are new.
       next = change(next, p.id, q?.location_id ?? loc.id, lot, company, delta, pkgId, l.arrival_order ?? null, l.arrival_in_date);
     } else {
@@ -149,7 +149,6 @@ export function moveQuantStock(db, lines, sign, { refuseShort = false } = {}) {
         left -= take;
         if (left <= EPS) break;
       }
-      if (left > EPS && refuseShort) throw new Error('Not enough stock at the source location');
       if (left > EPS) next = change(next, p.id, loc.id, lot, company, -left);
     }
     if (lot && p.tracking === 'serial' && delta < 0 && serialShortBeyondOne(next, p.id, lot, company)) {
@@ -326,6 +325,8 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
         next = write(next, 'stock.quant', q.id, { last_count_date: date, inventory_date: nextQuantInventoryDate(next, q.location_id, q.company_id, date) });
         if (difference > 0) found.push(q);
       }
+      // A count below what operations reserved takes the stock from under them: they give back what it no longer covers.
+      next = freeTakenReservations(db, next, { company: companyOf(db) });
       return found.length ? reserveArrivals(next, companyOf(db), found) : next;
     });
   } finally { setActiveCompany(previousCompany); }
