@@ -200,6 +200,20 @@ test('ETA 12: a fully discounted line keeps its price and the invoice still expo
   assert.equal(document.totalAmount, 114);
 });
 
+test('ETA: a document dated today waits until the day has started in UTC', (t) => {
+  const zone = process.env.TZ;
+  process.env.TZ = 'Africa/Cairo';
+  t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
+  const ctx = egSetup();
+  const id = postInvoice(ctx, [{ price_unit: 500 }]);
+  const move = read(ctx.db, 'account.move', id);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-03-09T22:30:00Z') });
+  assert.equal(new Date().getDate(), 10, 'already 10 March in Cairo');
+  assert.deepEqual(validateEtaDocument(ctx.db, move), ['ETA does not accept invoices dated in the future']);
+  t.mock.timers.setTime(Date.parse('2026-03-10T00:00:00Z'));
+  assert.deepEqual(validateEtaDocument(ctx.db, move), []);
+});
+
 test('ETA 13: future dates, unknown countries and large person sales without an ID are reported', () => {
   const ctx = egSetup();
   const person = ctx.make('res.partner', { name: 'Mona Ali', country: 'Atlantis', city: 'Giza', street: 'Pyramids Rd' });

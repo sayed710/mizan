@@ -40,9 +40,9 @@ const notEgyptProduct = (r, db) => {
 
 const stableValue = (value) => JSON.stringify(value ?? null, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 
-/** Adjust on-hand quantity of stockable products by `sign` × line quantity (options as moveQuantStock's). */
-export function moveStock(db, lines = [], sign, options = {}) {
-  return moveQuantStock(db, lines, sign, options);
+/** Adjust on-hand quantity of stockable products by `sign` × line quantity. */
+export function moveStock(db, lines = [], sign) {
+  return moveQuantStock(db, lines, sign);
 }
 
 /**

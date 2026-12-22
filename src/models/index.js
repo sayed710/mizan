@@ -101,6 +101,9 @@ import { withLocks } from './locks.js';
 import { composeModels } from './compose.js';
 import { warehouseModels } from './warehouse.js';
 import { quantModels } from './quant.js';
+import { extendPickingForLineNotes, extendProductForInventoryInfo } from './product-inventory-info.js';
+import { extendProductForProductionLocation, extendProductionForLocation } from './production-location.js';
+import { extendQuantForRelocate } from './quant-relocate.js';
 import { consolidationModels } from './consolidation.js';
 import { documentsPlusModels } from './documentsplus.js';
 import { isAuditReturn, taxReturnModels } from './taxreturn.js';
@@ -185,6 +188,15 @@ MODEL_MODULES.pickingCorrectionModels = {
 MODEL_MODULES.productQuantityModels = {
   get product() { return extendProductForLotProperties(extendProductForReplenish(productQuantityModels.product)); },
 };
+MODEL_MODULES.inventoryInfoModels = {
+  get product() { return extendProductForInventoryInfo(MODEL_MODULES.productQuantityModels.product); },
+  get 'stock.picking'() { return extendPickingForLineNotes(MODEL_MODULES.pickingCorrectionModels['stock.picking']); },
+};
+MODEL_MODULES.productionLocationModels = {
+  get product() { return extendProductForProductionLocation(MODEL_MODULES.inventoryInfoModels.product); },
+  get 'mrp.production'() { return extendProductionForLocation(productionWarehouseModels['mrp.production']); },
+};
+MODEL_MODULES.quantRelocateModels = { get 'stock.quant'() { return extendQuantForRelocate(quantModels['stock.quant']); } };
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
