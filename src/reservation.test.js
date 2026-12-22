@@ -24,9 +24,11 @@ test('a delivery holds only the free stock and cannot take what is reserved for 
   assert.equal(read(db, 'product', p.id).qty_available, 5);
 });
 
-test('periodic products cannot be delivered below zero', () => {
+test('periodic products go below zero like any other (Odoo 20 negative stock)', () => {
   const p = goods(seed(), { name: 'Bolt', valuation: 'manual_periodic', qty_available: 0 });
-  assert.throws(() => moveValued(p.db, [{ product_id: p.id, qty: 50 }], -1), /Not enough stock/);
+  const out = moveValued(p.db, [{ product_id: p.id, qty: 50 }], -1);
+  assert.equal(read(out, 'product', p.id).qty_available, -50);
+  assert.equal(read(moveValued(out, [{ product_id: p.id, qty: 50 }], 1), 'product', p.id).qty_available, 0);
   assert.equal(read(moveValued(p.db, [{ product_id: p.id, qty: 50 }], 1), 'product', p.id).qty_available, 50);
 });
 

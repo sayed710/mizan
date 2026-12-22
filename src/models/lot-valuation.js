@@ -181,7 +181,8 @@ export function revalueLotCostChange(db, before, after, { date = today() } = {},
   const company = after.company_id ?? 1;
   let next = db;
   const qty = lotStockQuantity(next, p, company, after.id);
-  if (!(qty > 1e-8)) return next;
+  // A lot short of stock (negative) is revalued too, once it has layers to carry the change.
+  if (!(qty > 1e-8) && !(qty < -1e-8 && ops.layers(next, p.id, company, after.id).length)) return next;
   const allLs = ops.layers(next, p.id, company);
   if (!allLs.length) {
     next = withStoredLotCost(ops.prepare(withStoredLotCost(next, after.id, oldCost), p.id, date, company), after.id, cost);
@@ -215,7 +216,8 @@ export function revalueLotValuatedProduct(db, productId, newUnitCost, { date = t
     for (const lotId of onHandLots) {
       const lotLs = ops.layers(next, productId, company, lotId);
       const lotQty = lotLs.reduce((s, l) => s + (Number(l.remaining_qty) || 0), 0);
-      if (!(lotQty > 1e-8)) continue;
+      // Stock on hand and stock short of it (negative) both take the new cost.
+      if (!(Math.abs(lotQty) > 1e-8)) continue;
       const currentVal = round(lotLs.reduce((s, l) => s + (Number(l.remaining_value) || 0), 0));
       if (!round(round(lotQty * newUnitCost) - currentVal)) continue;
       next = ops.revalue(next, productId, newUnitCost, { date, company_id: company, lot_id: lotId, description });
