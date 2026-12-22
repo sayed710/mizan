@@ -124,6 +124,19 @@ export function InventorySection({ db, company, readOnly, onWriteCompany, onErro
             value={company?.days_to_purchase ?? 0}
             onChange={(e) => onWriteCompany({ days_to_purchase: e.target.value === '' ? null : Number(e.target.value) })} />
         </SettingRow>
+        <SettingRow id="use_security_lead" label="Security Lead Time for Sales" description="Schedule deliveries earlier to avoid delays">
+          <input id="use_security_lead" type="checkbox" checked={Boolean(company?.use_security_lead)} disabled={readOnly || !company}
+            onChange={(e) => onWriteCompany(e.target.checked ? { use_security_lead: true } : { use_security_lead: false, security_lead: 0 })} />
+          {company?.use_security_lead && (
+            <label className="row" htmlFor="security_lead">
+              {t('Move forward expected delivery dates by')}
+              <input id="security_lead" type="number" min="0" step="1" disabled={readOnly}
+                value={company?.security_lead ?? 0}
+                onChange={(e) => onWriteCompany({ security_lead: e.target.value === '' ? 0 : Number(e.target.value) })} />
+              {t('days')}
+            </label>
+          )}
+        </SettingRow>
       </div>
       {hasLandedProduct && (
         <div className="settings-block" data-block="inventory_valuation_landed">

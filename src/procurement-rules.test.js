@@ -327,6 +327,21 @@ test('Take From Stock, if unavailable, orders only what the stock lacks, and the
   assert.deepEqual(search(sale.db, 'mrp.production').filter((m) => m.sale_id === sale.id).map((m) => m.product_qty), [45]);
 });
 
+test('Take From Stock, if unavailable: what is bought and what is delivered keep the line lead time', () => {
+  let db = seed();
+  const wh = mainWh(db);
+  db = write(db, 'stock.rule', wh.mto_pull_id, { procure_method: 'mts_else_mto' });
+  db = write(db, 'product', 7, { vendor_id: 2, route_ids: [globalRoute(db, 1, 'mto').id] });
+  const free = freeQty(db, 7);
+  // The line lacking stock is due in 5 days, the one from stock today; the delivery is dated by the earliest.
+  const sale = confirmSale(db, [{ product_id: 7, qty: free + 3, price_unit: 5, tax: 0, customer_lead: 5 }, { product_id: 8, qty: 1, price_unit: 5, tax: 0, customer_lead: 0 }]);
+  const day = addDays(today(), 5);
+  assert.deepEqual(search(sale.db, 'purchase.order').find((o) => o.sale_id === sale.id).order_line.map((l) => [l.qty, l.date_planned]), [[3, day]]);
+  const delivery = search(sale.db, 'stock.picking').find((p) => p.sale_id === sale.id && p.picking_type === 'outgoing');
+  assert.equal(delivery.scheduled_date, today());
+  assert.deepEqual(delivery.move_ids.map((m) => [m.product_id, m.so_line, m.date ?? null]), [[7, 0, day], [8, 1, null]]);
+});
+
 test('Take From Stock, if unavailable, compares the line in the stock unit with what is free at the rule source, for the order company', () => {
   let db = seed();
   const wh = mainWh(db);

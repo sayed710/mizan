@@ -200,8 +200,8 @@ export function propagatePurchaseDeadlines(db, order, before, sent = null, { mov
 
 function exchangeLinkError(db, r) {
   const back = read(db, 'stock.picking', r.exchange_of);
-  if (!back || !['ready', 'done'].includes(back.state) || (back.company_id ?? 1) !== (r.company_id ?? 1) || r.picking_type !== 'outgoing' || r.return_of || !isReturnOfDelivery(db, back)) {
-    return 'Exchange is only available on a return of a delivery';
+  if (!back || !['ready', 'done'].includes(back.state) || (back.company_id ?? 1) !== (r.company_id ?? 1) || r.return_of || !exchangeable(db, back) || r.picking_type !== exchangeType(db, back)) {
+    return 'Exchange is only available on a return of a delivery or a receipt';
   }
   return hasLiveExchange(db, back, r.id) ? 'This return already has an exchange' : null;
 }
@@ -229,13 +229,27 @@ const isReturnOfDelivery = (db, r) => {
   return orig ? orig.picking_type === 'outgoing' : r.picking_type === 'incoming';
 };
 
+/** A return of a receipt (goods sent back to the vendor), whose exchange is received again (Odoo action_exchange). */
+const isReturnOfReceipt = (db, r) => {
+  if (!r?.return_of || r.picking_type !== 'outgoing') return false;
+  return read(db, 'stock.picking', r.return_of)?.picking_type === 'incoming';
+};
+const exchangeable = (db, r) => isReturnOfDelivery(db, r) || isReturnOfReceipt(db, r);
+/** The way an exchange goes: the way the returned transfer went, a delivery again or a receipt again. */
+const exchangeType = (db, r) => (isReturnOfReceipt(db, r) ? 'incoming' : 'outgoing');
+
 const hasLiveExchange = (db, back, except = null) => (db.records['stock.picking'] ?? []).some((p) => p.exchange_of === back.id && p.id !== except && p.state !== 'cancel');
 
-/** Create a delivery exchange from a ready or done return of a delivery. */
+/**
+ * Create the exchange of a ready or done return (Odoo 20 stock.picking action_exchange): the same products go the way
+ * the returned transfer went, a new delivery to the customer for a customer return, a new receipt from the vendor for a
+ * return to the vendor, still on the order's lines.
+ */
 export function exchangePicking(db, picking) {
   return withTransferAccess(db, picking, (r) => {
     if (!r.return_of || !['ready', 'done'].includes(r.state)) throw new Error('Exchange is only available on a ready or done return');
-    if (!isReturnOfDelivery(db, r)) throw new Error('Exchange is only available on a return of a delivery');
+    if (!exchangeable(db, r)) throw new Error('Exchange is only available on a return of a delivery or a receipt');
+    const receipt = exchangeType(db, r) === 'incoming';
     if (hasLiveExchange(db, r)) {
       throw new Error('This return already has an exchange');
     }
@@ -244,13 +258,14 @@ export function exchangePicking(db, picking) {
       qty: r.state === 'done' ? (Number(m.quantity ?? m.qty) || 0) : (Number(m.qty) || 0),
       quantity: null,
       ...(Number.isInteger(m.so_line) ? { so_line: m.so_line } : {}),
+      ...(receipt && Number.isInteger(m.po_line) ? { po_line: m.po_line } : {}),
     })).filter((m) => m.qty > 0);
     if (!move_ids.length) throw new Error('Please specify at least one non-zero quantity.');
     const res = create(db, 'stock.picking', {
-      company_id: r.company_id ?? 1, picking_type: 'outgoing', partner_id: r.partner_id ?? null,
+      company_id: r.company_id ?? 1, picking_type: receipt ? 'incoming' : 'outgoing', partner_id: r.partner_id ?? null,
       origin: `Return of ${r.name}`, scheduled_date: today(),
       location_id: r.location_dest_id ?? null, location_dest_id: r.location_id ?? null,
-      sale_id: r.sale_id ?? null, purchase_id: null, return_of: null, exchange_of: r.id,
+      sale_id: receipt ? null : r.sale_id ?? null, purchase_id: receipt ? r.purchase_id ?? null : null, return_of: null, exchange_of: r.id,
       user_id: null, move_ids, state: 'draft',
     });
     return { db: reservePicking(res.db, read(res.db, 'stock.picking', res.id)), id: res.id };
@@ -333,7 +348,7 @@ function correctionButtons(baseButtons) {
   ]);
   return insertAfter(withSplit, 'Return', [{
     label: 'Exchange',
-    when: (r, db) => Boolean(r?.return_of) && ['ready', 'done'].includes(r?.state) && isReturnOfDelivery(db, r),
+    when: (r, db) => Boolean(r?.return_of) && ['ready', 'done'].includes(r?.state) && exchangeable(db, r),
     run: (db, r) => { const out = exchangePicking(db, r); return { db: out.db, go: `#/inventory/transfers/${out.id}` }; },
   }]);
 }
