@@ -117,7 +117,9 @@ const CODE_KIND = { incoming: 'incoming', outgoing: 'outgoing' };
 /**
  * The step specs (without moves) the rules give one line: a delivery is a need in the customer location (the line's
  * own route and its package's routes searched first, as Odoo's sale line procurement does), a receipt the order's
- * receipt pushed on to stock. Dates move by the rules' lead times. Null when no rule serves the line.
+ * receipt, its goods needed in stock. Only the pull steps are made: the push rules add the others once each step is
+ * done (push-steps.js), and each step keeps where its goods are needed. Dates move by the rules' lead times. Null when
+ * no rule serves the line, or when the push rules would leave its goods short of where they are needed.
  */
 function ruleSpecs(db, wh, type, line, { scheduled_date } = {}, { route_id = null, package_id = null } = {}) {
   const company = wh.company_id ?? 1;
@@ -145,7 +147,7 @@ function ruleSpecs(db, wh, type, line, { scheduled_date } = {}, { route_id = nul
 /**
  * The chains of picking specs an order's lines need in an initialized warehouse, as its rules give them (lines that
  * take the same steps share one chain, in the order of their first line). A line no rule serves takes the
- * warehouse's fixed step path. `values.scheduled_date` dates a chain the rules' lead times move; `values.lineValues`
+ * warehouse's fixed step path, every step made up front as before rules existed. `values.scheduled_date` dates a chain the rules' lead times move; `values.lineValues`
  * gives each line's order-line route and package ({ route_id, package_id }, by position).
  */
 export function planTransferChains(db, warehouseId, type, lines, values = {}) {
@@ -326,10 +328,12 @@ export function validateWarehousePicking(db, picking, options = {}) {
   if ((r.move_ids ?? []).some((l) => !Number.isFinite(Number(l.quantity ?? l.qty)) || Number(l.quantity ?? l.qty) < 0)) throw new Error('Done quantities must be valid numbers and cannot be negative');
   const suffix = successors(db, r.id);
   const branches = waitingFor(db, r.id);
-  // Odoo _action_done pushes a done move on unless a later move already takes the goods where it puts them (_skip_push):
-  // a step of a chain created before steps were pushed, or a pull step waiting for this one at its destination. A
-  // return is not pushed here: it brings goods back to where they were taken from.
-  const pushing = !r.return_of && !branches.some((step) => feedsStep(db, r, step));
+  // Odoo _action_done pushes a done move on unless a later move already takes the goods where it puts them (_skip_push,
+  // whatever that move's state, a cancelled one included): a step of a chain created before steps were pushed, or a pull
+  // step waiting for this one at its destination. A return is not pushed here: it brings goods back to where they were
+  // taken from.
+  // `options.push === false`: the server repeating a client's validation, whose pushed steps come with the client's data.
+  const pushing = options.push !== false && !r.return_of && !search(db, 'stock.picking').some((step) => step.move_orig_picking_id === r.id && feedsStep(db, r, step));
   const sent = pushing ? withTransparentPushes(db, r) : r;
   const start = sent === r ? db : write(db, 'stock.picking', r.id, { location_dest_id: sent.location_dest_id, move_ids: sent.move_ids });
   const before = new Set(search(db, 'stock.picking').map((p) => p.id));
@@ -488,7 +492,8 @@ export const warehouseModels = {
     form: { ...base.form, groups: [...base.form.groups, ['warehouse_id', 'move_orig_picking_id']],
       buttons: base.form.buttons.map((b) => b.label === 'Validate' ? { ...b, run: (db, r, answers, options) => r.warehouse_route || r.picking_type === 'internal'
         ? { db: validateWarehousePicking(db, r, options) }
-        : validateThenPush(db, r, (d, rec) => b.run(d, rec, answers, options), { release: releaseStep, date: options?.date }) } : !b.run || b.label === 'Cancel' ? b : { ...b, run: (db, r) => {
+        : options?.push === false ? b.run(db, r, answers, options)
+          : validateThenPush(db, r, (d, rec) => b.run(d, rec, answers, options), { release: releaseStep, date: options?.date }) } : !b.run || b.label === 'Cancel' ? b : { ...b, run: (db, r) => {
         if (r.move_orig_picking_id && read(db, 'stock.picking', r.move_orig_picking_id)?.state !== 'done') throw new Error('Validate the preceding transfer first');
         return b.run(db, r);
       } }),

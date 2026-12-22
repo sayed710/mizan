@@ -196,7 +196,9 @@ function validateAgain(db, original, staged, rec, date) {
   const pending = { ...(before ?? rec), state: before?.state === 'waiting' ? 'waiting' : 'ready', date_done: null, move_ids };
   const list = db.records['stock.picking'] ?? [];
   const seeded = { ...db, records: { ...db.records, 'stock.picking': before ? list.map((item) => (item.id === rec.id ? pending : item)) : [...list, pending] } };
-  return validate.run(seeded, pending, undefined, { date, confirmExpired: true }).db;
+  // The steps the client's push rules added come with the diff (and the done ones are repeated in turn): the server
+  // repeats the validation without pushing its own copies.
+  return validate.run(seeded, pending, undefined, { date, confirmExpired: true, push: false }).db;
 }
 
 /**
@@ -226,6 +228,9 @@ const completedTransfers = (original, staged, changed) => changed
   .filter((rec) => {
     const before = read(original, 'stock.picking', rec.id);
     if (before) return OPEN.includes(before.state);
+    // A step created after the step before it was validated (a push rule's step, a backorder's later step) is validated
+    // in turn: the steps after it wait for it.
+    if (rec.move_orig_picking_id != null) return true;
     // A transfer created done carries no valuation of its own (scraps are repeated from their own order) unless it is a count.
     return rec.picking_type !== 'internal' && !isCountAdjustment(staged, rec);
   });
