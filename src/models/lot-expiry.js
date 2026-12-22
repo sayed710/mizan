@@ -1,6 +1,8 @@
 // Product expiration dates (Odoo product_expiry), lot details, FEFO delivery confirmation, and serial/lot generation.
 // Extends physical-inventory.js product, logistics.js stock.lot, and picking-type.js stock.picking.
-import { getActiveCompany, read, write } from '../orm.js';
+import { create, getActiveCompany, read, write } from '../orm.js';
+import { t } from '../i18n.js';
+import { currentActor, employeeFor } from './actor.js';
 import { inventoryFeature } from './inventory-features.js';
 import { addDays, dayOf, today } from './common.js';
 import { pastRemoval, productExpiryOn } from './location-strategy.js';
@@ -20,6 +22,16 @@ function dayDiff(fromDate, toDate) {
 }
 
 const isExpiredAlert = (r) => Boolean(r?.expiration_date && dayOf(r.expiration_date) <= today());
+
+/**
+ * Odoo stock product.template responsible_id defaults to the creating user (default=lambda self: self.env.uid): the
+ * employee linked to `login`, unless the values set a Responsible themselves (null included) or an earlier default did.
+ */
+function responsibleDefault(db, vals, out, login) {
+  if (vals?.responsible_id !== undefined || out?.responsible_id !== undefined) return {};
+  const id = employeeFor(db, login)?.id ?? null;
+  return id ? { responsible_id: id } : {};
+}
 
 const EXPIRY_TIMES = ['expiration_time', 'use_time', 'removal_time', 'alert_time'];
 const MAX_GENERATED_LOTS = 1000;
@@ -277,6 +289,53 @@ function expiredMovedLots(db, picking, date) {
   return found;
 }
 
+/** Internal stock of lots, by lot id: Odoo's quants with quantity > 0 in an internal location. */
+function lotsInInternalStock(db, lotIds) {
+  const usage = new Map();
+  const internal = (locationId) => {
+    if (!usage.has(locationId)) usage.set(locationId, read(db, 'stock.location', locationId)?.usage === 'internal');
+    return usage.get(locationId);
+  };
+  return new Set((db.records['stock.quant'] ?? [])
+    .filter((q) => lotIds.has(q.lot_id) && Number(q.quantity) > 0 && internal(q.location_id))
+    .map((q) => q.lot_id));
+}
+
+/**
+ * Odoo product_expiry stock.lot._alert_date_exceeded, run by the stock scheduler: every lot whose alert date has come
+ * (on or before `at`) and that still has stock in an internal location gets one To-Do activity "Alert Date Reached",
+ * assigned to the product's Responsible (the administrator otherwise), and is marked reminded so it never gets another,
+ * even if its alert date changes later. Lots with no internal stock are left for a later run. Needs Expiration Dates.
+ * `tolerant` wraps each lot's step, so one lot that cannot be saved does not stop the others.
+ */
+export function alertDateExceeded(db, at = today(), tolerant = (step) => step) {
+  if (!productExpiryOn(db)) return db;
+  const day = dayOf(at);
+  const due = (db.records['stock.lot'] ?? []).filter((l) => l.alert_date && dayOf(l.alert_date) <= day && !l.product_expiry_reminded);
+  if (!due.length) return db;
+  const inStock = lotsInInternalStock(db, new Set(due.map((l) => l.id)));
+  const todoType = (db.records['mail.activity.type'] ?? []).find((a) => a.active !== false && a.name === 'To-Do');
+  const remindLotAlert = (acc, lotId) => {
+    const lot = read(acc, 'stock.lot', lotId);
+    if (!lot || lot.product_expiry_reminded) return acc;
+    const responsible = read(acc, 'product', lot.product_id)?.responsible_id;
+    const withActivity = create(acc, 'mail.activity', {
+      res_model: 'stock.lot',
+      res_id: lot.id,
+      res_name: lot.name ?? '',
+      activity_type: 'todo',
+      ...(todoType ? { activity_type_id: todoType.id } : {}),
+      summary: t('Alert Date Reached'),
+      note: t('The alert date has been reached for this lot/serial number'),
+      date_deadline: day,
+      company_id: lot.company_id ?? 1,
+      ...(responsible && read(acc, 'hr.employee', responsible) ? { user_id: responsible } : {}),
+    }).db;
+    return write(withActivity, 'stock.lot', lot.id, { product_expiry_reminded: true });
+  };
+  return due.filter((l) => inStock.has(l.id)).reduce((acc, l) => tolerant(remindLotAlert)(acc, l.id), db);
+}
+
 /** Expiry fields of a lot exist only with Expiration Dates (Odoo product_expiry): hidden on forms, lists and group-bys when off. */
 const expiryOnly = {
   hideWhen: (r, db) => !productExpiryOn(db),
@@ -311,7 +370,17 @@ export const lotExpiryModels = {
             try { return seq ? peekSequence(seq) : ''; } catch { return ''; }
           },
         },
+        // Odoo stock product.template responsible_id: who gets the product's logistic activities (the expiry alert).
+        responsible_id: { type: 'many2one', relation: 'hr.employee', label: 'Responsible', hideWhen: (r) => r?.type === 'combo', help: 'This user will be responsible of the next activities related to logistic operations for this product.' },
       },
+      // Odoo defaults the Responsible to the user creating the product: in the web client, the signed-in user.
+      createDefaults: (db, vals = {}) => {
+        const out = { ...base.createDefaults?.(db, vals) };
+        return { ...out, ...responsibleDefault(db, vals, out, currentActor()?.login) };
+      },
+      // The server has no process-wide signed-in user, so its REST create passes the authenticated caller's login for
+      // that request (server/api.js), and an API-created product gets its creator as Responsible too.
+      creatorDefaults: (db, vals = {}, login = null) => ({ ...base.creatorDefaults?.(db, vals, login), ...responsibleDefault(db, vals, null, login) }),
       defaults: (id) => ({ ...base.defaults?.(id), use_expiration_date: false, expiration_time: 0, use_time: 0, removal_time: 0, alert_time: 0 }),
       prepareCreate: (db, vals = {}) => {
         const sequenced = applySerialPrefixFormat(db, vals);
@@ -342,7 +411,7 @@ export const lotExpiryModels = {
         }
         return null;
       },
-      form: { ...base.form, groups: [...base.form.groups, ['serial_prefix_format', 'next_serial'], ['use_expiration_date', 'expiration_time', 'use_time', 'removal_time', 'alert_time']] },
+      form: { ...base.form, groups: [...base.form.groups.map((g) => (g.includes('weight') && !g.includes('responsible_id') ? g.flatMap((k) => (k === 'weight' ? ['responsible_id', k] : [k])) : g)), ['serial_prefix_format', 'next_serial'], ['use_expiration_date', 'expiration_time', 'use_time', 'removal_time', 'alert_time']] },
     };
   },
 
@@ -360,6 +429,8 @@ export const lotExpiryModels = {
         removal_date: { type: 'date', label: 'Removal Date', ...expiryOnly },
         alert_date: { type: 'date', label: 'Alert Date', ...expiryOnly },
         product_expiry_alert: { type: 'boolean', label: 'Expiration Alert', compute: isExpiredAlert, ...expiryOnly },
+        // Set by the expiry alert job (alertDateExceeded) once the lot's alert activity is scheduled; never shown, as in Odoo.
+        product_expiry_reminded: { type: 'boolean', label: 'Expiry has been reminded', hidden: true },
         last_delivery_partner_id: { type: 'many2one', relation: 'res.partner', label: 'Last Delivery Partner', readonly: true, compute: (r, db) => lastDeliveryPartnerId(db, r) },
         delivery_ids: { type: 'many2many', relation: 'stock.picking', label: 'Deliveries', readonly: true, lazy: true, compute: (r, db) => lotDeliveryIds(db, r) },
         delivery_count: { type: 'integer', label: 'Delivery Count', readonly: true, lazy: true, compute: (r, db) => lotDeliveryIds(db, r).length },
