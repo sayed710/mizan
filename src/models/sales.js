@@ -6,6 +6,7 @@ import { inventoryFeature } from './inventory-features.js';
 import { models } from '../registry.js';
 import { purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
+import { canSeeCost } from '../access.js';
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
 import { addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
 import { findLotByName } from './lot-valuation.js';
@@ -37,9 +38,9 @@ const notEgyptProduct = (r, db) => {
 
 const stableValue = (value) => JSON.stringify(value ?? null, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 
-/** Adjust on-hand quantity of stockable products by `sign` × line quantity. */
-export function moveStock(db, lines = [], sign) {
-  return moveQuantStock(db, lines, sign);
+/** Adjust on-hand quantity of stockable products by `sign` × line quantity (options as moveQuantStock's). */
+export function moveStock(db, lines = [], sign, options = {}) {
+  return moveQuantStock(db, lines, sign, options);
 }
 
 /** Create a ready transfer (delivery or receipt) for the stockable lines of an order; no-op when nothing to move. */
@@ -1032,7 +1033,7 @@ export const salesModels = {
           when: (r) => r.type === 'goods',
         },
         {
-          label: 'Revalue', when: (r) => r.type === 'goods' && Number(r.qty_available) > 0,
+          label: 'Revalue', when: (r, db, user) => r.type === 'goods' && Number(r.qty_available) > 0 && canSeeCost(db, user),
           ask: [{ label: 'New unit cost', type: 'number', default: (r) => String(r.cost ?? 0) }],
           // FIFO stock valued before the product cost followed it can differ from quantity times that cost: revalue it directly.
           run: (db, r, [cost]) => ({ db: costMethod(db, r.id) === 'fifo' ? revalue(db, r.id, cost) : write(db, 'product', r.id, { cost }) }),
