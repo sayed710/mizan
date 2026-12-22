@@ -266,6 +266,9 @@ const ar = {
   'Set only one tax return type for each member company': 'حدّد نوع إقرار ضريبي واحداً فقط لكل شركة عضو',
   'Tax return type lines must use member companies in the tax unit': 'بنود نوع الإقرار الضريبي يجب أن تستخدم الشركات الأعضاء في الوحدة الضريبية',
   'Legacy Country': 'البلد السابق',
+  'Legacy States': 'المحافظات السابقة',
+  'Unresolved Targeting': 'استهداف غير محسوم',
+  Deprecated: 'مُهمَل',
   // Messages the server answers with.
   'Registrations for this event are closed': 'التسجيل في هذه الفعالية مغلق',
   'Choose a ticket': 'اختر تذكرة',
@@ -3152,6 +3155,7 @@ const ar = {
   'Select an existing default tax': 'اختر ضريبة افتراضية موجودة',
   'Tax belongs to another company': 'الضريبة تتبع شركة أخرى',
   'Archived accounts cannot be selected on journal items or invoice lines': 'لا يمكن اختيار حسابات مؤرشفة في بنود اليومية أو بنود الفواتير',
+  'Deprecated accounts cannot be selected on journal items or invoice lines': 'لا يمكن اختيار حسابات مُهمَلة في بنود اليومية أو بنود الفواتير',
   'Fiscal Position Mappings': 'تعيينات الأوضاع المالية',
   'Excluded Taxes': 'الضرائب المستبعدة',
   'Tax Invoice Label': 'اسم الضريبة على الفاتورة',
