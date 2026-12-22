@@ -54,7 +54,7 @@ export function extendProductForProductionLocation(base) {
     ...base,
     fields: { ...base.fields, ...productField },
     guard: (db, before, r, ctx, vals) => base.guard?.(db, before, r, ctx, vals)
-      || (r.property_stock_production && r.property_stock_production !== before?.property_stock_production && !usable(read(db, 'stock.location', r.property_stock_production), r)
+      || (r.property_stock_production && ['property_stock_production', 'company_id'].some((key) => (r[key] ?? null) !== (before?.[key] ?? null)) && !usable(read(db, 'stock.location', r.property_stock_production), r)
         ? 'Select an active production location of the product\'s company' : null),
     form: { ...base.form, tabs: base.form.tabs.map((tab) => (tab.label !== 'Inventory' ? tab : {
       ...tab, groups: tab.groups.map((g) => (g.title !== 'Logistics' ? g : { ...g, fields: [...g.fields, 'property_stock_production'] })),
@@ -64,7 +64,7 @@ export function extendProductForProductionLocation(base) {
 
 /**
  * Kept on the order as Odoo stores its computed field: set from the product and the company, and again when either
- * changes. It is never chosen by hand: a submitted location is replaced by the one the order already uses (for an
+ * changes; a backorder goes on at the location of the order it continues (Odoo copies that order's moves). It is never chosen by hand: a submitted location is replaced by the one the order already uses (for an
  * order made before it was stored, the one it is completed with), so no caller can reroute its stock entries.
  */
 const located = (db, vals, before = null) => {
@@ -72,6 +72,8 @@ const located = (db, vals, before = null) => {
   if (!before || ['product_id', 'company_id'].some((key) => key in vals && (vals[key] ?? null) !== (before[key] ?? null))) {
     const productId = 'product_id' in vals ? vals.product_id : before?.product_id;
     const company = ('company_id' in vals ? vals.company_id : before?.company_id) ?? (before ? 1 : getActiveCompany() ?? 1);
+    const parent = !before && vals.backorder_of ? read(db, 'mrp.production', vals.backorder_of) : null;
+    if (parent && parent.product_id === productId && (parent.company_id ?? 1) === company) return { ...vals, production_location_id: moProductionLocation(db, parent)?.id ?? null };
     return { ...vals, production_location_id: productionLocationFor(db, read(db, 'product', productId), company)?.id ?? null };
   }
   if (!('production_location_id' in vals)) return vals;
