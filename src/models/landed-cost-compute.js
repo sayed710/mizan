@@ -224,6 +224,21 @@ function priorPeriodicLanded(db, group, currentLcId) {
   return total;
 }
 
+/** Add an amount to what is left of some receipt layers of a product; under average cost its unit cost follows. */
+export function landOnLayers(db, productId, company, lotId, layers, amount, weight = 'remaining_qty') {
+  if (!amount) return db;
+  const active = layers.filter((l) => l.remaining_qty > 0);
+  const shares = active.length ? allocateCents(amount, active.map((l) => l[weight])) : [];
+  const next = active.reduce((acc, layer, index) => (shares[index]
+    ? write(acc, 'stock.valuation.layer', layer.id, { remaining_value: round(layer.remaining_value + shares[index]) }) : acc), db);
+  const p = read(next, 'product', productId);
+  const qty = ownedQuantity(next, p, company);
+  if (p.lot_valuated || costMethod(next, productId) !== 'average' || !(qty > 0)) return next;
+  const value = (next.records['stock.valuation.layer'] ?? []).filter((l) => l.product_id === productId && (l.company_id ?? 1) === company)
+    .reduce((sum, l) => sum + (Number(l.remaining_value) || 0), 0);
+  return writeCost(next, productId, round(round(value) / qty));
+}
+
 export function applyTargetGroup(next, lc, group, entryIds) {
   const { picking, product: p, amount, layers, isPeriodic, lotId } = group;
   const compId = lc.company_id ?? 1;
@@ -248,12 +263,7 @@ export function applyTargetGroup(next, lc, group, entryIds) {
   if (!isPeriodic && !p.lot_valuated && method === 'average' && capitalized && qty > 0 && round((Number(p.cost) || 0) + capitalized / qty) < 0) {
     throw new Error('Landed cost would make inventory value negative');
   }
-  for (const [index, layer] of active.entries()) {
-    if (layerShares[index]) next = write(next, 'stock.valuation.layer', layer.id, { remaining_value: round(layer.remaining_value + layerShares[index]) });
-  }
-  if (!isPeriodic && !p.lot_valuated && method === 'average' && capitalized && qty > 0) {
-    next = writeCost(next, p.id, round(round(currentVal + capitalized) / qty));
-  }
+  if (!isPeriodic) next = landOnLayers(next, p.id, compId, lotId, layers, capitalized);
   const entryId = postGroupEntry(next, lc, group, { capitalized, expensed, isPeriodic }, compId);
   if (entryId) { next = entryId.db; entryIds.push(entryId.id); }
   if (!isPeriodic && capitalized) {

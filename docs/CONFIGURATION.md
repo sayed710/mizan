@@ -44,6 +44,12 @@ The server reads these environment variables. The list lives in `server/config.j
 | `MIZAN_ETA_DOCUMENT_STATUS_PATH` | text | `/api/v1.0/documents/{uuid}/details` | ETA get-document status path (`{uuid}` is replaced with the document UUID). |
 | `MIZAN_ETA_SEARCH_DOCUMENTS_PATH` | text | `/api/v1.0/documents/search` | ETA document search path used to reconcile lost submission replies. |
 | `MIZAN_ETA_RECENT_DOCUMENTS_PATH` | text | `/api/v1.0/documents/recent` | ETA recent documents lookup path used to reconcile lost submission replies. |
+| `MIZAN_FLICK_API_KEY` | secret |  | Flick Network API key for UAE e-invoices (sent in the `X-Flick-Auth-Key` header). |
+| `MIZAN_FLICK_PARTICIPANT_ID` | text |  | UUID of the active Flick participant (the onboarded seller) the e-invoices are sent from. |
+| `MIZAN_FLICK_SELLER_ID` | text |  | TRN (15 digits) or TIN (10 digits) of the company the Flick participant belongs to; documents of other sellers are refused. |
+| `MIZAN_FLICK_API_URL` | url | `https://sb-ae-api.flick.network` | Flick UAE API base URL; the default is the sandbox, production needs the address Flick gives. |
+| `MIZAN_FLICK_TIMEOUT_MS` | int | `30000` | Milliseconds to wait for Flick before a send counts as not confirmed. |
+| `MIZAN_FLICK_REPLAY_MAX_HOURS` | int | `24` | Hours after it started that a Flick send whose answer was lost is still replayed with its Idempotency-Key; older ones wait for a manual reconciliation. |
 | `MIZAN_SHIPPING_TOKEN` | secret |  | Token for carrier rate APIs. |
 | `MIZAN_MARKETPLACE_TOKEN` | secret |  | Token for marketplace order feeds. |
 | `MIZAN_PAYMENT_WEBHOOK_SECRET` | secret |  | HMAC-SHA256 shared secret used to sign and verify payment provider webhooks. |

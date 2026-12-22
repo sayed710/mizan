@@ -46,7 +46,10 @@ test('AST-9 wizard uses selected loss account and saves notes for disposal and p
   assert.ok(fields.some((f) => f.name === 'gain_account_id'));
   const loss = accountId(db, '680000');
   const done = disposeAsset(db, read(db, 'account.asset', id), { date: '2026-02-01', lossAccountId: loss, note: 'Scrapped' });
-  assert.ok(read(done, 'account.move', read(done, 'account.asset', id).disposal_move_id).line_ids.some((l) => l.account_id === loss && l.debit === 1000));
+  // January is depreciated up to the disposal date first; the loss is what is left of the 1000.
+  const accrued = read(done, 'account.asset', id).depreciation_ids.filter((l) => l.posted).reduce((sum, l) => sum + l.amount, 0);
+  assert.ok(accrued > 0);
+  assert.ok(read(done, 'account.move', read(done, 'account.asset', id).disposal_move_id).line_ids.some((l) => l.account_id === loss && Math.abs(l.debit - (1000 - accrued)) < 0.005));
   assert.ok(done.messages.some((m) => m.res_id === id && m.body === 'Scrapped'));
   const pause = buttons.find((b) => b.label === 'Pause');
   const resume = buttons.find((b) => b.label === 'Resume');
