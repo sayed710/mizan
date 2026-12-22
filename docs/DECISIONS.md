@@ -47,4 +47,23 @@ ETA submission needs:
 - the taxpayer's API credentials;
 - a signing certificate (a USB token or an HSM).
 
-The document format, validation and submission client can be built first. Live submission waits for those credentials.
+The document format, validation and submission client are built first. Live submission waits for those credentials.
+
+Until then `node scripts/eta-simulator.mjs` stands in for ETA and for the signer on this machine. It follows the published contract, signs with a throwaway certificate (real CAdES-BES, openssl 3) and prints the `MIZAN_ETA_*` values to start the server with. Passing against it does not replace the preprod test with the taxpayer's own registration.
+
+## D5. UAE e-invoices (ACC-019): send through Flick Network
+
+UAE invoices and credit notes go to the Peppol network through Flick Network, a UAE-accredited Peppol service provider (Ministry of Finance accreditation 138271). Mizan already builds the PINT AE UBL XML (`src/models/pintAe.js`); `server/flickAe.js` sends that XML to Flick's UAE API (`POST /v3/{participant}/documents`, `X-Flick-Auth-Key`) and reads the status back (`GET /v3/{participant}/documents/{id}`). The design follows the ETA sender (D4).
+
+Why:
+- Flick takes raw UBL XML, so the PINT AE builder stays the one source of the document; there is no second JSON mapping to keep in step.
+- Flick's `Idempotency-Key` makes a resend safe. A send whose answer is lost (timeout, outage, cut connection) is kept as "Not Confirmed" with its key and the exact XML. The refresh button, and the hourly scheduler, replay it with the same key: Flick returns the original document (`is_duplicate: true`) instead of filing a second one. ETA has no such key, which is why its reconciliation searches by invoice number.
+- A validation refusal (HTTP 400) stores nothing at Flick, so the document is marked Rejected with Flick's error lines and can be corrected (reset to draft) and sent again under a new key. A 401, 403 or 404 means the configuration is wrong: nothing is recorded and the error is shown.
+- Once Flick holds a document (Sending, Not Confirmed, Processing, Completed) it cannot be reset to draft; a correction is a credit note, as for ETA. The same holds for any document Flick reports as reported to the tax authority, even when its Peppol delivery failed: it cannot be reset, wiped or sent again.
+- From the moment a send is claimed (any Flick status but Rejected), the invoice fields the PINT AE XML is built from (number, dates, partner, currency and rate, lines, payment terms, cash rounding, narration, reference, payment reference, source document, bank account, credit note reason and origin, e-invoice UUID) cannot change, for anyone, so the stored invoice always matches what was filed. Payments stay possible. Linked records (the customer, products, the company) are not frozen.
+- A lost send is replayed only within `MIZAN_FLICK_REPLAY_MAX_HOURS` (default 24) of its start, because Flick does not say how long it keeps an Idempotency-Key; an older one is marked for a manual reconciliation and the scheduler leaves it alone. A send cut off by a server restart (left in Sending) is picked up by the scheduler and finished through the same replay.
+- A status answer that lacks the document ID or a known lifecycle status is not applied: the stored filing stays as it was and the error is noted.
+
+Flick's docs leave some points open (the 401 answer, error details on a failed document, how long a key is kept, the production URL). Each assumption is listed in one comment at the top of the adapter in `server/flickAe.js`, so a change after the first sandbox run touches one place.
+
+Live use needs, from the owner: a Flick account, an API key, the seller onboarded at Flick as an active participant (its UUID), and Flick's production address. Set them in the `MIZAN_FLICK_*` variables (docs/CONFIGURATION.md). The default address is Flick's sandbox.
