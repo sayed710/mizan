@@ -289,4 +289,7 @@ test('the default body bound sits above the 1 MiB submission limit, which keeps 
   assert.equal((await over.json()).error.code, 'MaximumSizeExceeded');
   const huge = await postChunked(`${sim.url}/sign`, Array.from({ length: 5 }, () => 'h'.repeat(512 * 1024)));
   assert.equal(huge.status, 413);
+  // An upload that goes on for longer than the linger after it was refused still gets its answer.
+  const slow = await postChunked(`${sim.url}/sign`, Array.from({ length: 12 }, () => 'h'.repeat(512 * 1024)), { pauseMs: 200 });
+  assert.equal(slow.status, 413);
 });
