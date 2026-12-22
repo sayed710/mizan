@@ -374,3 +374,83 @@ test('a two-step receipt whose storage rule is automatic: one receipt, its goods
   assert.deepEqual(shape(db, pickings(db, 'purchase_id', id)), [['Vendors', 'WH/Stock', 'Receipts', 'done', [3]]]);
   assert.equal(quantAt(db, 7, wh.lot_stock_id) - before, 3);
 });
+
+test('on sync, a validation whose pushed step is left out, or brought for less, is refused', () => {
+  const { db: base, id } = confirmPurchase(configured({ reception_steps: 'two_steps' }), [{ product_id: 7, qty: 3, price_unit: 10, tax: 0 }]);
+  const [receipt] = pickings(base, 'purchase_id', id);
+  const client = validate(base, receipt.id);
+  const storage = pickings(client, 'purchase_id', id)[1];
+  const without = { ...client, records: { ...client.records, 'stock.picking': client.records['stock.picking'].filter((p) => p.id !== storage.id) } };
+  assert.throws(() => applyDiff(base, diffDb(base, without), KEEPER), /synced without the next step its push rules create/);
+  const less = write(client, 'stock.picking', storage.id, { move_ids: storage.move_ids.map((m) => ({ ...m, qty: 1 })) });
+  assert.throws(() => applyDiff(base, diffDb(base, less), KEEPER), /synced without the next step its push rules create/);
+  // Cancelled by the user in the same diff, the pushed step was still brought.
+  const cancelled = run(client, 'stock.picking', storage.id, 'Cancel');
+  const server = applyDiff(base, diffDb(base, cancelled), KEEPER);
+  assert.equal(read(server, 'stock.picking', storage.id).state, 'cancel');
+});
+
+test('a line no later step takes is pushed on, while the later step made up front still takes its own line', () => {
+  let db = ensureWarehouseLocations(configured({ reception_steps: 'two_steps' }), 1);
+  const wh = mainWh(db);
+  const path = warehouseStepPath(db, wh, 'incoming');
+  const known = new Set(search(db, 'stock.picking').map((p) => p.id));
+  db = createChain(db, [
+    { warehouse_id: wh.id, location_id: path[0], location_dest_id: path[1], picking_type: 'incoming', picking_type_id: wh.in_type_id, move_ids: [{ product_id: 7, qty: 2 }] },
+    { warehouse_id: wh.id, location_id: path[1], location_dest_id: path[2], picking_type: 'internal', picking_type_id: wh.store_type_id, move_ids: [{ product_id: 7, qty: 2 }] },
+  ], { partner_id: 2, origin: 'OLD' });
+  const made = () => search(db, 'stock.picking').filter((p) => !known.has(p.id)).sort((a, b) => a.id - b.id);
+  const [receipt, storage] = made();
+  // A second product added to the receipt by hand: no later step asked for it (in Odoo its move has no next move).
+  db = write(db, 'stock.picking', receipt.id, { move_ids: [...receipt.move_ids, { product_id: 8, qty: 1 }] });
+  db = validate(db, receipt.id);
+  assert.deepEqual(read(db, 'stock.picking', storage.id).move_ids.map((m) => [m.product_id, m.qty]), [[7, 2]], 'the old step takes its own line only');
+  assert.equal(read(db, 'stock.picking', storage.id).state, 'ready');
+  const pushed = made().filter((p) => p.id !== storage.id && p.move_orig_picking_id === receipt.id);
+  assert.deepEqual(shape(db, pushed), [['WH/Input', 'WH/Stock', 'Storage', 'ready', [1]]]);
+  assert.deepEqual(pushed[0].move_ids.map((m) => m.product_id), [8]);
+});
+
+test('pushed moves never join a step that still waits for an undone transfer of the same order', () => {
+  let db = ensureWarehouseLocations(configured({ delivery_steps: 'pick_ship' }), 1);
+  const wh = mainWh(db);
+  let id;
+  ({ db, id } = confirmSale(db, [{ product_id: 7, qty: 1, price_unit: 5, tax: 0 }]));
+  const [pick] = pickings(db, 'sale_id', id);
+  const path = warehouseStepPath(db, wh, 'outgoing');
+  const known = new Set(search(db, 'stock.picking').map((p) => p.id));
+  // A chain of the same sale made up front, before steps were pushed: its delivery waits for its own pick.
+  db = createChain(db, [
+    { warehouse_id: wh.id, location_id: path[0], location_dest_id: path[1], picking_type: 'internal', picking_type_id: wh.pick_type_id, move_ids: [{ product_id: 7, qty: 2, so_line: 0 }] },
+    { warehouse_id: wh.id, location_id: path[1], location_dest_id: path[2], picking_type: 'outgoing', picking_type_id: wh.out_type_id, move_ids: [{ product_id: 7, qty: 2, so_line: 0 }] },
+  ], { partner_id: pick.partner_id, origin: pick.origin, sale_id: id, company_id: 1 });
+  const [oldPick, oldShip] = search(db, 'stock.picking').filter((p) => !known.has(p.id)).sort((a, b) => a.id - b.id);
+  db = validate(db, pick.id);
+  const ship = pickings(db, 'sale_id', id).find((p) => p.move_orig_picking_id === pick.id);
+  assert.notEqual(ship.id, oldShip.id, 'the pushed delivery is a transfer of its own');
+  assert.deepEqual(ship.move_ids.map((m) => m.qty), [1]);
+  assert.deepEqual(read(db, 'stock.picking', oldShip.id).move_ids.map((m) => m.qty), [2]);
+  assert.equal(read(db, 'stock.picking', oldShip.id).state, 'waiting');
+  db = validate(db, oldPick.id);
+  assert.deepEqual(read(db, 'stock.picking', oldShip.id).move_ids.map((m) => m.qty), [2]);
+  assert.deepEqual(read(db, 'stock.picking', ship.id).move_ids.map((m) => m.qty), [1], 'the pushed demand is still there');
+});
+
+test('a waiting step no pushed transfer feeds is released from the step before, not tied to an unrelated push', () => {
+  let db = ensureWarehouseLocations(configured({ delivery_steps: 'pick_ship', reception_steps: 'two_steps' }), 1);
+  const wh = mainWh(db);
+  const known = new Set(search(db, 'stock.picking').map((p) => p.id));
+  // A pick whose waiting later step starts somewhere the pick does not bring the goods (the input), so it takes none.
+  db = createChain(db, [
+    { warehouse_id: wh.id, location_id: wh.lot_stock_id, location_dest_id: wh.wh_output_stock_loc_id, picking_type: 'internal', picking_type_id: wh.pick_type_id, move_ids: [{ product_id: 7, qty: 1 }] },
+    { warehouse_id: wh.id, location_id: wh.wh_input_stock_loc_id, location_dest_id: wh.lot_stock_id, picking_type: 'internal', picking_type_id: wh.store_type_id, move_ids: [{ product_id: 7, qty: 1 }] },
+  ], { partner_id: 1, origin: 'MIXED', company_id: 1 });
+  const made = () => search(db, 'stock.picking').filter((p) => !known.has(p.id)).sort((a, b) => a.id - b.id);
+  const [pick, later] = made();
+  db = validate(db, pick.id);
+  const pushed = made().filter((p) => p.move_orig_picking_id === pick.id && p.id !== later.id);
+  assert.deepEqual(shape(db, pushed), [['WH/Output', 'Customers', 'Delivery Orders', 'ready', [1]]], 'the output push rule adds the delivery');
+  const after = read(db, 'stock.picking', later.id);
+  assert.equal(after.move_orig_picking_id, pick.id, 'the later step is not tied to the delivery');
+  assert.equal(after.state, 'ready');
+});
