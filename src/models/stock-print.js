@@ -3,6 +3,7 @@ import { read } from '../orm.js';
 import { inventoryFeature } from './inventory-features.js';
 import { lineDestination } from './putaway.js';
 import { locationCompleteName } from './location-fields.js';
+import { lineNote } from './product-inventory-info.js';
 import { effectivePickingType, transferWarehouse } from './stock-location.js';
 import { stockUomId } from './uom.js';
 import { resolvePrintPackageNames } from './package-move.js';
@@ -90,7 +91,7 @@ export function deliverySlip(db, picking) {
   const lines = (picking.move_ids ?? []).filter((l) => l.product_id);
   const rows = sumBy(lines.map((l) => {
     const { outerName, innerName } = resolvePrintPackageNames(db, picking, l);
-    return { ...about(db, l.product_id), package: outerName, innerPackage: innerName, lot: withLots ? l.lot_name ?? '' : '', ordered: demand(l), delivered: processed(picking, l) };
+    return { ...about(db, l.product_id), note: lineNote(db, picking, l), package: outerName, innerPackage: innerName, lot: withLots ? l.lot_name ?? '' : '', ordered: demand(l), delivered: processed(picking, l) };
   }), (r) => `${r.product_id}|${r.package}|${r.innerPackage}|${r.lot}`, ['ordered', 'delivered']);
   const postponed = new Map();
   for (const l of later.flatMap((p) => p.move_ids ?? [])) postponed.set(l.product_id, (postponed.get(l.product_id) ?? 0) + demand(l));
@@ -117,7 +118,7 @@ function operationLines(db, picking) {
   return (picking.move_ids ?? []).filter((l) => l.product_id && processed(picking, l) > EPS).map((l) => {
     const toNames = resolvePrintPackageNames(db, picking, { result_package_id: l.result_package_id });
     return {
-      ...about(db, l.product_id), qty: processed(picking, l), lot: l.lot_name ?? '', transfer: picking.name,
+      ...about(db, l.product_id), note: lineNote(db, picking, l), qty: processed(picking, l), lot: l.lot_name ?? '', transfer: picking.name,
       from: placeName(db, l.location_id ?? picking.location_id), to: placeName(db, lineDestination(picking, l)),
       fromPackage: packageName(db, l.package_id), toPackage: toNames.outerName, toInnerPackage: toNames.innerName,
     };
