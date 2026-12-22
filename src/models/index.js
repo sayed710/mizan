@@ -146,6 +146,7 @@ import {
 import { extendPickingForValueAdjustment, valuationAdjustmentsMenu } from './valuation-adjustments.js';
 import { extendPickingForCorrectDone } from './picking-correct-done.js';
 import { viewDiagramButton } from './stock-rules-report.js';
+import { extendPickingForAvailability } from './picking-availability.js';
 
 // Generic entry menus search like Journal Entries, not like invoices.
 const entriesSearch = Object.fromEntries(['searchFields', 'filters', 'groupBys', 'groupByLabels'].filter((k) => k in journalEntriesView).map((k) => [k, journalEntriesView[k]]));
@@ -203,6 +204,10 @@ MODEL_MODULES.productionLocationModels = {
 };
 MODEL_MODULES.quantRelocateModels = { get 'stock.quant'() { return extendQuantForRelocate(quantModels['stock.quant']); } };
 MODEL_MODULES.productStockFigureModels = productStockFigureModels(MODEL_MODULES.productionLocationModels);
+// Last of the stock.picking chain: product availability of deliveries and internal transfers.
+MODEL_MODULES.pickingAvailabilityModels = {
+  get 'stock.picking'() { return extendPickingForAvailability(MODEL_MODULES.inventoryInfoModels['stock.picking']); },
+};
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.

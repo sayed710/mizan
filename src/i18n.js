@@ -6533,6 +6533,15 @@ const ar = {
   'Enter a subject': 'أدخل الموضوع',
   'Enter the email body': 'أدخل نص البريد',
   'Placeholders such as {{ object.partner_id.name }} and {{ object.recalled_lots }} are filled in for each delivery.': 'تُملأ العناصر النائبة مثل {{ object.partner_id.name }} و{{ object.recalled_lots }} لكل تسليم.',
+  // Product availability of transfers (picking-availability.js).
+  'Product Availability': 'توفر المنتجات',
+  'Latest product availability status of the picking': 'آخر حالة لتوفر منتجات التحويل',
+  'Product Availability State': 'حالة توفر المنتجات',
+  'Expected': 'متوقع',
+  'Late Availability': 'توفر متأخر',
+  'Forecast Availability': 'التوفر المتوقع',
+  'Exp {date}': 'متوقع {date}',
+  'Forecasted Report': 'تقرير التوقعات',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
