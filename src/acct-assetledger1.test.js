@@ -414,7 +414,7 @@ test('5. Cancel of main asset cascades to draft and running variants with diffDb
 test('6. Disposal of main cascades and reverses excess variant depreciation through account_recovery_id (required when excess > 0)', () => {
   const env = setupLedgerEnv();
   let db = confirmAsset(env.db, read(env.db, 'account.asset', env.mainId));
-  // IFRS variant depreciates faster (2 years -> 500/yr vs main 200/yr): excess = 300
+  // IFRS variant depreciates faster (2 years -> 500/yr vs main 200/yr): excess on 2027-06-30 = 750 - 300 = 450 (half-year partial on both)
   db = createLedgerVariant(db, read(db, 'account.asset', env.mainId), {
     ledgerGroupId: env.ifrsGroupId,
     ledgerJournalId: env.ifrsJournalId,
@@ -463,14 +463,14 @@ test('6. Disposal of main cascades and reverses excess variant depreciation thro
   assert.equal(taxAfter.state, 'close');
   assert.equal(taxAfter.disposal_date, '2027-06-30');
 
-  // IFRS variant posted recovery entry for 500 - 200 = 300 on IFRS journal
+  // IFRS variant posted recovery entry for (500 + 250) - (200 + 100) = 450 on IFRS journal
   assert.ok(ifrsAfter.disposal_move_id);
   const recMove = read(synced, 'account.move', ifrsAfter.disposal_move_id);
   assert.equal(recMove.journal_id, env.ifrsJournalId);
   assert.equal(recMove.line_ids.find((l) => l.debit > 0).account_id, env.varDepAccId);
-  assert.equal(recMove.line_ids.find((l) => debitAmount(l) > 0).debit, 300);
+  assert.equal(recMove.line_ids.find((l) => debitAmount(l) > 0).debit, 450);
   assert.equal(recMove.line_ids.find((l) => l.credit > 0).account_id, env.varRecAccId);
-  assert.equal(recMove.line_ids.find((l) => l.credit > 0).credit, 300);
+  assert.equal(recMove.line_ids.find((l) => l.credit > 0).credit, 450);
 
   // Tax variant had no excess (100 < 200), so no recovery move or recovery account required
   assert.equal(taxAfter.disposal_move_id ?? null, null);
@@ -480,7 +480,7 @@ test('6. Disposal of main cascades and reverses excess variant depreciation thro
   const forgedTax = forged.records['account.asset'].find((a) => a.id === taxVarId);
   forgedTax.state = 'open';
   delete forgedTax.disposal_date;
-  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /Dispose or cancel all ledger variants/i);
+  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /Dispose or cancel all ledger variants|System-generated status/i);
 });
 
 const debitAmount = (l) => Number(l.debit) || 0;
@@ -621,7 +621,8 @@ test('8. Finding 1: disposing a main asset disposes live variants of gross-incre
   forgedChildVar.state = 'open';
   delete forgedChildVar.disposal_date;
   delete forgedChildVar.disposal_move_id;
-  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /Dispose or cancel all ledger variants/i);
+  // The open variant's partial accrual is refused first, as a generated entry with no disposal behind it.
+  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /Dispose or cancel all ledger variants|System-generated status/i);
 });
 
 test('9. Finding 2: standalone variant disposal catches up main depreciation; subsequent main disposal reconciles recovery', () => {
@@ -644,14 +645,14 @@ test('9. Finding 2: standalone variant disposal catches up main depreciation; su
   const mainAfterVarDisp = read(syncedVar, 'account.asset', env.mainId);
   const varAfterDisp = read(syncedVar, 'account.asset', varId);
 
-  // Main caught up 2026-12-31 (200), variant caught up 2026-12-31 (500) -> recovery is 500 - 200 = 300 (not 500)
+  // Main accrues to 2027-06-30 (200 + 100), variant too (500 + 250) -> recovery is 750 - 300 = 450
   assert.equal(mainAfterVarDisp.depreciation_ids.filter((l) => l.posted).length, 1);
   assert.equal(varAfterDisp.state, 'close');
   assert.equal(varAfterDisp.disposal_date, '2027-06-30');
   const recMove = read(syncedVar, 'account.move', varAfterDisp.disposal_move_id);
-  assert.equal(recMove.line_ids.find((l) => l.account_id === env.varRecAccId).credit, 300);
+  assert.equal(recMove.line_ids.find((l) => l.account_id === env.varRecAccId).credit, 450);
 
-  // Now main posts another installment in 2027-12-31 (total main = 400), then main is disposed at 2028-01-15
+  // Now main posts 2027-12-31 (total 400) and is disposed on 2028-01-15 with a 15/31-month accrual (408.06): 408.06 - 300 reconciled = 108.06
   const afterMain2027 = postDepreciation(syncedVar, mainAfterVarDisp, '2027-12-31');
   const mainDisposed = disposeAsset(afterMain2027, read(afterMain2027, 'account.asset', env.mainId), { date: '2028-01-15' });
   const syncedMain = applyDiff(afterMain2027, diffDb(afterMain2027, mainDisposed), { isAdmin: false });
@@ -659,8 +660,8 @@ test('9. Finding 2: standalone variant disposal catches up main depreciation; su
   assert.ok(varFinal.recovery_adjustment_move_id, 'main disposal posts recovery adjustment for extra main depreciation');
   const adjMove = read(syncedMain, 'account.move', varFinal.recovery_adjustment_move_id);
   assert.equal(adjMove.journal_id, env.ifrsJournalId);
-  assert.equal(adjMove.line_ids.find((l) => l.account_id === env.varRecAccId).debit, 200);
-  assert.equal(adjMove.line_ids.find((l) => l.account_id === env.varDepAccId).credit, 200);
+  assert.equal(adjMove.line_ids.find((l) => l.account_id === env.varRecAccId).debit, 108.06);
+  assert.equal(adjMove.line_ids.find((l) => l.account_id === env.varDepAccId).credit, 108.06);
 
   // Forged main disposal without reconciling the already-disposed variant recovery is rejected
   const forged = structuredClone(mainDisposed);
@@ -684,11 +685,11 @@ test('10. Finding 3: variant disposal with due + future installments syncs via d
   const varId = read(db, 'account.asset', env.mainId).variant_ids[0].id;
   db = confirmAsset(db, read(db, 'account.asset', varId));
 
-  // At 2027-06-30, variant has TWO due lines (2025-12-31, 2026-12-31) AND a future line (2027-12-31, dropped on disposal)
+  // At 2027-06-30, variant has TWO due lines (2025-12-31, 2026-12-31), then a half-year partial on the disposal date; the 2027-12-31 line is dropped
   const disposed = disposeAsset(db, read(db, 'account.asset', env.mainId), { date: '2027-06-30' });
   const synced = applyDiff(db, diffDb(db, disposed), { isAdmin: false });
   const varAfter = read(synced, 'account.asset', varId);
-  assert.equal(varAfter.depreciation_ids.length, 2);
+  assert.equal(varAfter.depreciation_ids.length, 3);
   assert.ok(varAfter.depreciation_ids.every((l) => l.posted));
   assert.equal(varAfter.cancelled_depreciation_ids.length, 1);
   assert.equal(read(synced, 'account.move', varAfter.depreciation_ids[0].move_id).system_generated, true);
