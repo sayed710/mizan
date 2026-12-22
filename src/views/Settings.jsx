@@ -377,6 +377,9 @@ export function validateCompanySettingWrite(db, company, vals) {
   if (vals.days_to_purchase !== undefined && vals.days_to_purchase !== null && (!Number.isInteger(vals.days_to_purchase) || vals.days_to_purchase < 0)) {
     return 'Days to purchase must be a nonnegative integer';
   }
+  if (vals.security_lead !== undefined && vals.security_lead !== null && (!Number.isInteger(vals.security_lead) || vals.security_lead < 0)) {
+    return 'Security lead time must be a nonnegative integer';
+  }
   if (vals.annual_inventory_month !== undefined && vals.annual_inventory_month !== null && vals.annual_inventory_month !== '' && !ANNUAL_MONTH_OPTIONS.some(([key]) => key === vals.annual_inventory_month)) {
     return 'Select a valid annual inventory month';
   }

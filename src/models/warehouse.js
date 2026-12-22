@@ -219,7 +219,9 @@ export function createOrderTransfers(db, { type, partner_id, origin, lines, link
       const route = type === 'outgoing' && order ? routeAction(db, product, l, { company_id: order.company_id, warehouse_id: order.warehouse_id }) : 'stock';
       return { product_id: l.product_id, qty: lineToStockQty(db, l, product), ...(route !== 'stock' || productSupplyKind(db, product) !== 'stock' ? { procurement_route: route } : {}), ...lineOf(l),
         // A purchase move keeps its line's expected arrival (Odoo's move date), so a backorder is scheduled on its own lines.
-        ...(link?.purchase_id && l.date_planned ? { date: l.date_planned } : {}) };
+        ...(link?.purchase_id && l.date_planned ? { date: l.date_planned } : {}),
+        // A sale move due on another day than its transfer (lead times by line, sale-lead-time.js) keeps its date.
+        ...(link?.sale_id && l.move_date ? { date: l.move_date } : {}) };
     });
   if (!moves.length) return db;
   const company = order?.company_id ?? (warehouse_id ? warehouse(db, warehouse_id).company_id : null) ?? getActiveCompany() ?? 1;

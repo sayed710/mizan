@@ -24,6 +24,7 @@ import { dueDate } from './terms.js';
 import { convert, convertPrice, uomForLegacy } from './uom.js';
 import { rateAt } from './currency.js';
 import { fiscalPositionFor, isSectionOrNote, productTax, replaceTaxSnapshot, taxSnapshot } from './taxes.js';
+import { commitmentWarning, orderExpectedDate, productSaleDelay, saleProcurementDates } from './sale-lead-time.js';
 import { LANDED_SPLIT_METHODS, SHIPPING_POLICIES, addDays, amounts, amountFields, monthFilters, pad, parseAmount, productLines, today } from './common.js';
 import { invoiceConversionDate, invoiceCurrencyRate, mapLineAccount, resolveDocumentJournal } from './ledger.js';
 import { productProperty } from './productconfig-helpers.js';
@@ -456,11 +457,14 @@ export function invoiceSelectedSalesOrders(db, ids) {
 
 const orderLines = (label, priceField = 'list_price') => {
   const base = productLines(label, priceField);
+  const sale = priceField === 'list_price';
   return { ...base, onchange: (line, key, db, record) => {
     const updated = base.onchange(line, key, db, record);
-    return priceField === 'list_price' && read(db, 'product', updated.product_id)?.type === 'combo'
-      ? { ...updated, price_unit: 0, tax_id: null, tax_ids: [], ...replaceTaxSnapshot(taxSnapshot(null)) } : updated;
-  }, fields: { ...base.fields, invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true }, sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true }, qty_delivered: { type: 'float', label: 'Delivered', readonly: true }, qty_invoiced: { type: 'float', label: 'Invoiced', readonly: true }, route_id: { type: 'many2one', relation: 'stock.route', label: 'Route', domain: (route) => route.sale_selectable === true }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, readonly: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['mto_resupply', 'Resupply on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true } } };
+    // Odoo sale.order.line _compute_customer_lead: a new product brings its Delivery Time.
+    const led = sale && key === 'product_id' ? { ...updated, customer_lead: productSaleDelay(db, updated.product_id) } : updated;
+    return sale && read(db, 'product', led.product_id)?.type === 'combo'
+      ? { ...led, price_unit: 0, tax_id: null, tax_ids: [], ...replaceTaxSnapshot(taxSnapshot(null)) } : led;
+  }, fields: { ...base.fields, ...(sale ? { customer_lead: { type: 'integer', label: 'Lead Time', optional: 'hide', help: 'Number of days between the order confirmation and the shipping of the products to the customer', placeholder: 'From product' } } : {}), invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true }, sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true }, qty_delivered: { type: 'float', label: 'Delivered', readonly: true }, qty_invoiced: { type: 'float', label: 'Invoiced', readonly: true }, route_id: { type: 'many2one', relation: 'stock.route', label: 'Route', domain: (route) => route.sale_selectable === true }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, readonly: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['mto_resupply', 'Resupply on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true } } };
 };
 const invoiceStatus = (r, confirmed) => {
   if (r.state !== confirmed) return 'no';
@@ -900,6 +904,8 @@ export const salesModels = {
       available_in_pos: { type: 'boolean', label: 'Available in POS' },
       can_be_expensed: { type: 'boolean', label: 'Can be Expensed' },
       invoice_policy: { type: 'selection', label: 'Invoicing Policy', options: [['order', 'Ordered quantities'], ['delivery', 'Delivered quantities']] },
+      // Odoo 20 sale product.template sale_delay: the days promised to the customer between confirmation and delivery.
+      sale_delay: { type: 'integer', label: 'Delivery Time', help: "Delivery lead time, in days. It's the number of days, promised to the customer, between the confirmation of the sales order and the delivery.", hideWhen: (r) => r?.sale_ok === false || r?.type !== 'goods' },
       sale_line_warn_msg: { type: 'text', label: 'Warning on Sales Orders and Customer Invoices', placeholder: 'Type a warning message…', showLabel: true, hideWhen: (r, db) => db?.settings?.group_warning_sale !== true || !!r?.variant_of },
       sale_tax: { type: 'float', label: 'Sales Tax %', hidden: true },
       purchase_tax: { type: 'float', label: 'Purchase Tax %', hidden: true },
@@ -1059,7 +1065,7 @@ export const salesModels = {
         { label: 'On Hand', model: 'stock.quant', field: 'product_id', target: 'inventory/physical-inventory', sum: 'quantity', format: 'number', when: (r) => r.type === 'goods' },
         { label: 'Putaway Rules', model: 'stock.putaway.rule', field: 'product_id', target: 'inventory/putaway-rules' },
         { label: 'Reordering Rules', model: 'stock.warehouse.orderpoint', field: 'product_id', target: 'inventory/replenishment' }],
-      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'lot_valuated', 'landed_cost_ok', 'split_method_landed_cost', 'landed_cost_on_product_ids', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route_ids', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
+      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'sale_delay', 'tracking', 'lot_valuated', 'landed_cost_ok', 'split_method_landed_cost', 'landed_cost_on_product_ids', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route_ids', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
       tabs: [{ label: 'Accounting', groups: [{ title: 'Cost and Revenue', fields: ['property_account_income_id', 'property_account_expense_id'] }, { title: 'Egypt E-Invoicing', fields: ['eta_item_type', 'eta_item_code'] }] }, { label: 'Internal Notes', fields: ['description'] }],
       chatter: true,
     },
@@ -1104,6 +1110,8 @@ export const salesModels = {
       picking_policy: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, help: 'It specifies goods to be delivered partially or all at once' },
       date_order: { type: 'date', label: 'Order Date' },
       commitment_date: { type: 'date', label: 'Promised Delivery' },
+      // Odoo sale.order expected_date: the earliest (or, shipping all at once, the latest) line date by lead time.
+      expected_date: { type: 'date', label: 'Expected Date', readonly: true, compute: (r, db) => orderExpectedDate(db, r), help: 'Delivery date you can promise to the customer, computed from the minimum lead time of the order lines.' },
       note: { type: 'text', label: 'Terms and Conditions' },
       invoice_status: { type: 'selection', label: 'Invoice Status', options: INVOICE_STATUS, compute: saleInvoiceStatus },
       validity_date: { type: 'date', label: 'Expiration' },
@@ -1221,8 +1229,16 @@ export const salesModels = {
               return product?.type === 'goods' ? { ...l, procurement_route: routeAction(db, product, l, { company_id: r.company_id, warehouse_id: r.warehouse_id }) } : l;
             });
             const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines });
-            const { db: procured, stockLines } = procure(confirmed, read(confirmed, 'sale.order', r.id));
-            return { db: createPicking(procured, { type: 'outgoing', partner_id: r.partner_shipping_id ?? r.partner_id, origin: r.name, lines: stockLines, link: { sale_id: r.id }, carrier_id: r.carrier_id ?? null, scheduled_date: r.commitment_date }) };
+            const order = read(confirmed, 'sale.order', r.id);
+            const { db: procured, stockLines } = procure(confirmed, order);
+            // Odoo sale_stock _prepare_procurement_values: due on the promised date or by the lines' lead times, planned
+            // the Security Lead Time earlier; a line due on another day than the transfer keeps its own date.
+            const { scheduled, lineDates } = saleProcurementDates(procured, order, today());
+            const dated = stockLines.map((l) => {
+              const day = lineDates[order.order_line.indexOf(l)];
+              return day && day !== scheduled ? { ...l, move_date: day } : l;
+            });
+            return { db: createPicking(procured, { type: 'outgoing', partner_id: r.partner_shipping_id ?? r.partner_id, origin: r.name, lines: dated, link: { sale_id: r.id }, carrier_id: r.carrier_id ?? null, scheduled_date: scheduled ?? r.commitment_date }) };
           },
         },
         { label: 'Create Invoice', primary: true, unavailable: 'Nothing left to invoice: Create Invoice is not available for this record in its current state', when: (r, db) => r.state === 'sale' && (r.invoice_status ?? saleInvoiceStatus(r, db)) === 'to_invoice',
@@ -1249,8 +1265,8 @@ export const salesModels = {
       title: 'name',
       // Evaluated for the record on screen only: it scans the partner's receivables.
       warning: (r, db) => creditWarning(db, r.partner_invoice_id ?? r.partner_id, uninvoicedAmount(db, r), r),
-      warnings: (r, db) => saleCustomerWarnings(db, r),
-      groups: [['partner_id', 'partner_invoice_id', 'partner_shipping_id', 'pricelist_id', 'carrier_id', 'incoterm_id', 'incoterm_location', 'picking_policy'], ['date_order', 'validity_date', 'payment_term_id', 'commitment_date', 'user']],
+      warnings: (r, db) => [...saleCustomerWarnings(db, r), ...[commitmentWarning(db, r)].filter(Boolean)],
+      groups: [['partner_id', 'partner_invoice_id', 'partner_shipping_id', 'pricelist_id', 'carrier_id', 'incoterm_id', 'incoterm_location', 'picking_policy'], ['date_order', 'validity_date', 'payment_term_id', 'commitment_date', 'expected_date', 'user']],
       tabs: [{ label: 'Order Lines', fields: ['order_line'] }, { label: 'Notes', fields: ['note'] }],
       footer: ['amount_untaxed', 'amount_tax', 'amount_total'],
       chatter: true,
