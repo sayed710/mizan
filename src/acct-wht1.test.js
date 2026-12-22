@@ -1157,3 +1157,27 @@ test('Qodo 5: per-document source_move_id attribution tracks each bill own withh
 function wh3Fallback(db) {
   return search(db, 'account.tax').find((t) => t.name === '3% WH S D' && (!t.company_id || t.company_id === 1));
 }
+
+test('a group payment that withholds is booked even when the company allows payments without entry', () => {
+  let { db } = setupWhCompany();
+  const whSale = createWhTax(db, { name: '10% No Entry WH', type_tax_use: 'sale', amount: -10, accountCode: '118900', baseTagName: '+NE Base', taxTagName: '-NE Tax' });
+  db = write(whSale.db, 'res.company', 1, { payments_without_entry: true, outstanding_receipts_account_id: null });
+  const invoice = (price) => {
+    const made = create(db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: 1, invoice_date: '2035-06-01', invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: price, ...taxSnapshot(read(db, 'account.tax', whSale.id), db) }] });
+    db = postMove(made.db, made.id);
+    return made.id;
+  };
+  const ids = [invoice(600), invoice(400)];
+  const before = new Set(search(db, 'account.payment').map((p) => p.id));
+  const paid = registerPayments(db, ids, { date: '2035-06-12', journal_id: journalId(db, 'BNK1') }).db;
+  const withheld = models['account.move'].fields.withholding_deducted_amount_currency;
+  for (const [id, amount] of [[ids[0], 60], [ids[1], 40]]) {
+    assert.equal(read(paid, 'account.move', id).amount_residual, 0);
+    assert.equal(withheld.compute(read(paid, 'account.move', id), paid), amount);
+  }
+  const payments = search(paid, 'account.payment').filter((p) => !before.has(p.id));
+  assert.ok(payments.length && payments.every((p) => p.move_id));
+  // Paying without withholding is still possible without an entry.
+  const plain = registerPayments(db, ids, { date: '2035-06-12', journal_id: journalId(db, 'BNK1'), withhold: 'payment' }).db;
+  assert.ok(search(plain, 'account.payment').filter((p) => !before.has(p.id)).every((p) => p.move_id == null));
+});
