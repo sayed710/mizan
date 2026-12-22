@@ -23,5 +23,6 @@ export function replayScrap(db, { scrap }, staged = null) {
   const pending = { ...scrap, state: 'draft', move_id: null, scrap_value: 0, scrap_picking_id: null, lot_id: serverLot?.id ?? null, lot_name: lotName };
   const rest = (db.records['stock.scrap'] ?? []).filter((row) => row.id !== scrap.id);
   const seeded = { ...db, records: { ...db.records, 'stock.scrap': [...rest, pending] }, seq: { ...db.seq, 'stock.scrap': Math.max(db.seq?.['stock.scrap'] ?? 0, scrap.id) } };
-  return validateScrap(seeded, pending, scrap.date_done);
+  // The client scrapped it: past the Insufficient Quantity warning when the location held less.
+  return validateScrap(seeded, pending, scrap.date_done, { confirmInsufficient: true });
 }

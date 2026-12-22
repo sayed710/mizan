@@ -755,11 +755,14 @@ test('Finding 2 regression: disposing an asset closes and cancels scheduled depr
   assert.equal((childClosed.depreciation_ids ?? []).filter((l) => !l.posted).length, 0);
   assert.ok((childClosed.cancelled_depreciation_ids ?? []).length > 0);
 
-  // Disposal move must clear both parent and child fixed asset accounts and book total remaining book value as loss (1000 + 200 = 1200)
+  // Disposal move must clear both parent and child fixed asset accounts and book the remaining book value as loss:
+  // 1000 + 200, less the depreciation both accrue up to the disposal date.
+  const accrued = [parentClosed, childClosed].flatMap((a) => a.depreciation_ids ?? []).filter((l) => l.posted).reduce((sum, l) => sum + l.amount, 0);
+  assert.ok(accrued > 0);
   const dispMove = read(disposedDb, 'account.move', parentClosed.disposal_move_id);
   assert.ok(dispMove.line_ids.some((l) => l.account_id === childClosed.account_asset_id && l.credit === 200));
   assert.ok(dispMove.line_ids.some((l) => l.account_id === parentClosed.account_asset_id && l.credit === 1000));
-  assert.ok(dispMove.line_ids.some((l) => l.account_id === lossAcc && l.debit === 1200));
+  assert.ok(dispMove.line_ids.some((l) => l.account_id === lossAcc && Math.abs(l.debit - (1200 - accrued)) < 0.005));
 });
 
 test('Finding 3 regression: disposal integrity rejects entries debiting sale accounts more than selected invoice amounts', async () => {

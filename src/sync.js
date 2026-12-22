@@ -1311,7 +1311,9 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       if (model === 'account.move' && cleaned.state === 'draft' && cleaned.posting_order != null && (!submitted || submitted.posting_order === undefined)) delete cleaned.posting_order;
       if (companies) scopeNestedCompanyArrays(model, cleaned, companies, { prior, submitted, write: true });
       // Server-owned values (e.g. currency rate write_date) are recomputed from the stored record, never trusted from the client.
-      const rec = models[model]?.finalizeWrite?.(db, cleaned, prior) ?? cleaned;
+      const finalized = models[model]?.finalizeWrite?.(db, cleaned, prior) ?? cleaned;
+      // Who changed a cost is the signed-in user, whatever name the client sent.
+      const rec = model === 'stock.valuation.layer' && !prior && author && finalized.new_value != null ? { ...finalized, done_by: author } : finalized;
       const denied = companyError(model, rec, current.get(rec.id), storedRecord(model, rec.id));
       if (denied) throw new Error(denied);
       const old = current.get(rec.id);
