@@ -990,7 +990,7 @@ test('13. Account & working-file delete protection, cross-company cascade auth, 
     code: '688900',
     account_type: 'expense',
     company_id: null,
-    allowed_company_ids: [1, c2Id],
+    company_ids: [1, c2Id],
   });
   db = sharedAcc.db;
 

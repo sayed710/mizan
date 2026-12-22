@@ -890,6 +890,8 @@ const repartitionField = (label) => ({
   label,
   shouldTrack: shouldTrackRepartitionChange,
   fields: {
+    // Move lines record the row they came from (tax_repartition_line_id), so each row keeps its id.
+    id: { type: 'integer', label: 'ID', hidden: true, copy: false },
     factor_percent: { type: 'float', label: '%', required: true },
     repartition_type: { type: 'selection', label: 'Based On', options: [['base', 'Base'], ['tax', 'of Tax']], required: true },
     account_id: { type: 'many2one', relation: 'account.account', label: 'Account' },
@@ -1387,6 +1389,11 @@ export const taxModels = {
         newLine: () => ({ account_src_id: null, account_dest_id: null }),
       },
       excluded_tax_ids: { type: 'many2many', relation: 'account.tax', label: 'Excluded Taxes' },
+      // Targeting text kept by the country migration when it matched no country or state; auto-apply skips the
+      // position until it is repaired, and the legacy text still matches a partner's legacy country/state text.
+      country: { type: 'char', label: 'Legacy Country', hidden: true },
+      states: { type: 'json', label: 'Legacy States', hidden: true },
+      unresolved_targeting: { type: 'boolean', label: 'Unresolved Targeting', hidden: true },
     },
     defaults: () => ({ sequence: 10, auto_apply: false, vat_required: false, active: true, state_ids: [], account_ids: [], excluded_tax_ids: [] }),
     sort: (a, b) => (a.sequence ?? 10) - (b.sequence ?? 10) || (a.id ?? 0) - (b.id ?? 0),

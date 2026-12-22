@@ -780,7 +780,7 @@ test('scheduler posting two partial invoices for one line validates in posting o
   const picking = read(f.db, 'stock.picking', f.pick);
   let db = write(f.db, 'stock.picking', f.pick, { move_ids: picking.move_ids.map((line) => ({ ...line, quantity: 2 })) });
   db = run(db, 'stock.picking', f.pick, 'Validate');
-  db = write(db, 'product', f.product, { cost: 25, standard_price: 25 });
+  db = write(db, 'product', f.product, { cost: 25 });
   db = run(db, 'sale.order', f.sale, 'Create Invoice');
   const first = search(db, 'account.move').find((move) => move.sale_id === f.sale);
   const lines = first.invoice_line_ids.map((line) => ({ ...line, qty: 2 }));
@@ -823,7 +823,7 @@ test('an older shared delivery and a newer line delivery are each costed once ac
 test('catch-up posting costs a spawned recurrence before a later due invoice, also through sync', () => {
   const f = postingFixture();
   let db = run(f.db, 'stock.picking', f.pick, 'Validate');
-  db = write(db, 'product', f.product, { cost: 25, standard_price: 25 });
+  db = write(db, 'product', f.product, { cost: 25 });
   db = run(db, 'sale.order', f.sale, 'Create Invoice');
   const first = search(db, 'account.move').find((move) => move.sale_id === f.sale);
   const lines = first.invoice_line_ids.map((line) => ({ ...line, qty: 2 }));
