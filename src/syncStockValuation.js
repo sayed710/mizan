@@ -9,6 +9,7 @@ import { isScrapLayer, replayScrap, validatedScraps } from './syncStockScraps.js
 import { landedOutcome, replayLandedCost, validatedLandedCosts } from './syncLandedCosts.js';
 import { costingEdits, editPosition, newLayersByProduct, replayCostingEdit } from './syncCostingEdits.js';
 import { correctionOutcome, pickingCorrections, replayCorrection } from './syncPickingCorrections.js';
+import { consignedStockError } from './syncConsignment.js';
 
 const MISMATCH = 'Stock valuation of transfer {1} does not match the server computation';
 const COST_MISMATCH = 'The stock revaluation of {1} does not match the server computation';
@@ -171,7 +172,9 @@ function validateAgain(db, original, staged, rec, date) {
     const lotName = line.lot_name || (lot_id ? read(staged, 'stock.lot', lot_id)?.name : '') || '';
     return { ...line, ...(lotName ? { lot_name: lotName } : {}) };
   });
-  const pending = { ...(before ?? rec), state: before?.state === 'waiting' ? 'waiting' : 'ready', date_done: null, move_ids };
+  // Assign Owner may be set in the same diff as the validation: the goods are then the owner's and are not valued.
+  const owner = before?.owner_id || rec.owner_id ? { owner_id: rec.owner_id ?? null } : {};
+  const pending = { ...(before ?? rec), ...owner, state: before?.state === 'waiting' ? 'waiting' : 'ready', date_done: null, move_ids };
   const list = db.records['stock.picking'] ?? [];
   const seeded = { ...db, records: { ...db.records, 'stock.picking': before ? list.map((item) => (item.id === rec.id ? pending : item)) : [...list, pending] } };
   return validate.run(seeded, pending, undefined, { date, confirmExpired: true }).db;
@@ -250,6 +253,8 @@ function missesCompany(replay, original, costed, companies) {
  * these operations touches their products, or when the user posts no entries themself; such a user's entries must match in every field. Returns the error message, or null, and the journal entries this verified.
  */
 export function verifySyncedValuation(original, staged, changed, { companies = null, postsEntries = true } = {}) {
+  const consignedError = consignedStockError(original, staged, changed);
+  if (consignedError) return { error: consignedError, verified: new Set() };
   const done = completedTransfers(original, staged, changed);
   const layersOf = newLayersByProduct(original, staged);
   const { edits, products: costed } = costingEdits(original, staged, changed, layersOf);
