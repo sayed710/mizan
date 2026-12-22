@@ -152,7 +152,7 @@ test('validating a delivery beyond stock leaves the source quant negative; an in
   assert.equal(read(db, 'product', p.id).qty_available, 0);
 });
 
-test('stock reserved by another transfer is still refused, so only a true shortage goes negative', () => {
+test('stock reserved by another transfer is taken from it when a set quantity ships it', () => {
   const p = goods('fifo');
   let db = received(p.db, p.id, 3).db;
   const first = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: [{ product_id: p.id, qty: 3 }] });
@@ -161,7 +161,11 @@ test('stock reserved by another transfer is still refused, so only a true shorta
   const second = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: [{ product_id: p.id, qty: 2 }] });
   db = run(second.db, 'stock.picking', second.id, 'Mark as Todo');
   db = write(db, 'stock.picking', second.id, { move_ids: read(db, 'stock.picking', second.id).move_ids.map((l) => ({ ...l, quantity: 2 })) });
-  assert.throws(() => run(db, 'stock.picking', second.id, 'Validate', [], { date }), /reserved for other operations/);
+  // Odoo's _free_reservation: the first delivery keeps the one unit left and waits for the rest.
+  db = run(db, 'stock.picking', second.id, 'Validate', [], { date });
+  assert.equal(read(db, 'product', p.id).qty_available, 1);
+  const kept = read(db, 'stock.picking', first.id);
+  assert.deepEqual([kept.state, kept.move_ids.map((l) => [l.qty, l.quantity, l.auto_qty])], ['ready', [[3, 1, 1]]]);
 });
 
 test('a done-quantity correction beyond stock goes negative and the next receipt settles it', () => {
@@ -376,14 +380,17 @@ test('a serial number is short by one unit at most per location, whatever packag
   assert.throws(() => run(move.db, 'stock.picking', move.id, 'Validate', [], { date }), /Serial S1 is already out of stock/);
 });
 
-test('validation: reserved stock stays refused beyond the stock on hand, and a line left at its demand is weighed by itself', () => {
+test('validation: reserved stock is freed beyond the stock on hand, and a line left at its demand is weighed by itself', () => {
   const p = goods('fifo');
   let db = received(p.db, p.id, 5).db;
   const held = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: [{ product_id: p.id, qty: 1 }] });
   db = run(held.db, 'stock.picking', held.id, 'Mark as Todo');
-  // Eight of five, one of them held for another delivery: shipping it would leave that reservation without stock.
-  assert.throws(() => shipped(db, p.id, 8), /reserved for other operations/);
-  assert.equal(read(shipped(db, p.id, 4).db, 'product', p.id).qty_available, 1);
+  // Eight of five, one of them held for another delivery: that delivery gives its unit up and waits.
+  const over = shipped(db, p.id, 8).db;
+  assert.equal(read(over, 'product', p.id).qty_available, -3);
+  assert.equal(read(over, 'stock.picking', held.id).state, 'waiting');
+  const within = shipped(db, p.id, 4).db;
+  assert.deepEqual([read(within, 'product', p.id).qty_available, read(within, 'stock.picking', held.id).state], [1, 'ready']);
 
   // Nothing reserved, nothing on hand: a line left at its demand is told to set its quantity, not that stock is reserved.
   const q = goods('fifo');

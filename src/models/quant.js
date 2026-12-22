@@ -10,6 +10,7 @@ import { closedYearLock, lockDateFor } from './finance.js';
 import { uomForLegacy } from './uom.js';
 import { arrivalOrder, childLocationIds, removalOrder } from './location-strategy.js';
 import { quantReservationMap, reserveArrivals } from './picking.js';
+import { freeTakenReservations } from './free-reservation.js';
 import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
@@ -292,6 +293,8 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
         next = write(next, 'stock.quant', q.id, { last_count_date: date, inventory_date: nextQuantInventoryDate(next, q.location_id, q.company_id, date) });
         if (difference > 0) found.push(q);
       }
+      // A count below what operations reserved takes the stock from under them: they give back what it no longer covers.
+      next = freeTakenReservations(db, next, { company: companyOf(db) });
       return found.length ? reserveArrivals(next, companyOf(db), found) : next;
     });
   } finally { setActiveCompany(previousCompany); }
