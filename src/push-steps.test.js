@@ -344,3 +344,20 @@ test('the pushed step keeps the order links, the carrier and the reordering rule
     [id, pick.partner_id, pick.origin, pick.carrier_id ?? null, pick.company_id ?? 1]);
   assert.deepEqual(ship.move_ids.map((m) => [m.product_id, m.qty, m.so_line]), [[7, 1, 0]]);
 });
+
+test('on sync, a pick, pack and ship delivery validated step by step, or all in one diff, matches the server replay', () => {
+  let { db: server, id } = confirmSale(configured({ delivery_steps: 'pick_pack_ship' }), [{ product_id: 7, qty: 2, price_unit: 5, tax: 0 }]);
+  for (let i = 0; i < 3; i += 1) {
+    const ready = pickings(server, 'sale_id', id).find((p) => p.state === 'ready');
+    server = applyDiff(server, diffDb(server, validate(server, ready.id)), KEEPER);
+  }
+  assert.deepEqual(pickings(server, 'sale_id', id).map((p) => p.state), ['done', 'done', 'done']);
+  assert.equal(read(server, 'sale.order', id).order_line[0].qty_delivered, 2);
+  let base;
+  ({ db: base, id } = confirmSale(server, [{ product_id: 7, qty: 1, price_unit: 5, tax: 0 }]));
+  let client = base;
+  for (let i = 0; i < 3; i += 1) client = validate(client, pickings(client, 'sale_id', id).find((p) => p.state === 'ready').id);
+  server = applyDiff(base, diffDb(base, client), KEEPER);
+  assert.deepEqual(shape(server, pickings(server, 'sale_id', id)), shape(client, pickings(client, 'sale_id', id)));
+  assert.equal(read(server, 'sale.order', id).order_line[0].qty_delivered, 1);
+});
