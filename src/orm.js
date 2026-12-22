@@ -191,6 +191,7 @@ function stripComputed(model, vals) {
 let author = 'Admin';
 /** Name stamped on chatter messages created by this client/process. */
 export const setAuthor = (name) => { author = name; };
+export const currentAuthor = () => author;
 
 const message = (model, resId, body, kind, record, source, meta = null) => ({
   id: crypto.randomUUID(),

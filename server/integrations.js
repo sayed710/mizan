@@ -4,6 +4,7 @@
 //   SMS (Twilio):     MIZAN_TWILIO_SID, MIZAN_TWILIO_TOKEN, MIZAN_TWILIO_FROM
 //   Shipping APIs:    MIZAN_SHIPPING_TOKEN (sent as Bearer to each carrier's Rate API URL)
 //   Marketplaces:     feed URL on each connector record; MIZAN_MARKETPLACE_TOKEN sent as Bearer
+//   UAE e-invoices:   MIZAN_FLICK_API_KEY, MIZAN_FLICK_PARTICIPANT_ID, MIZAN_FLICK_SELLER_ID (server/flickAe.js)
 import Anthropic from '@anthropic-ai/sdk';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
@@ -25,6 +26,7 @@ export function integrationStatus(env = process.env) {
     whatsapp: !!(env.MIZAN_WHATSAPP_TOKEN && env.MIZAN_WHATSAPP_PHONE_ID),
     sms: !!(env.MIZAN_TWILIO_SID && env.MIZAN_TWILIO_TOKEN && env.MIZAN_TWILIO_FROM),
     eta: !!(env.MIZAN_ETA_CLIENT_ID?.trim() && env.MIZAN_ETA_CLIENT_SECRET?.trim() && env.MIZAN_ETA_TAXPAYER_ID?.trim() && env.MIZAN_ETA_SIGNER_URL?.trim()),
+    flick: !!(env.MIZAN_FLICK_API_KEY?.trim() && env.MIZAN_FLICK_PARTICIPANT_ID?.trim() && env.MIZAN_FLICK_SELLER_ID?.trim()),
     shipping_api: true,
     marketplace: true,
   };

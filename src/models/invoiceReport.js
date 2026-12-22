@@ -172,7 +172,7 @@ export const invoiceReportModels = {
         type: 'selection',
         label: 'Payment Status',
         readonly: true,
-        options: [['not_paid', 'Not Paid'], ['partial', 'Partially Paid'], ['paid', 'Paid'], ['unavailable', 'Unavailable']],
+        options: [['not_paid', 'Not Paid'], ['partial', 'Partially Paid'], ['in_payment', 'In Payment'], ['paid', 'Paid'], ['unavailable', 'Unavailable']],
       },
       fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Fiscal Position', readonly: true },
       account_id: { type: 'many2one', relation: 'account.account', label: 'Revenue/Expense Account', readonly: true },
