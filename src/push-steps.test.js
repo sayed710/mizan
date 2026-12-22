@@ -493,3 +493,17 @@ test('on sync, pushed moves that join the open step of the same order are accept
   const zero = write(client, 'stock.picking', storage.id, { move_ids: joined.move_ids.map((m, i) => (i === 1 ? { ...m, qty: 0 } : m)) });
   assert.throws(() => applyDiff(base, diffDb(base, zero), KEEPER), /synced without the next step its push rules create/);
 });
+
+test('on sync, two receipts of one order validated in the same diff share the step the first one created', () => {
+  const { db: base, id } = confirmPurchase(configured({ reception_steps: 'two_steps' }), [{ product_id: 7, qty: 10, price_unit: 10, tax: 0 }]);
+  const [receipt] = pickings(base, 'purchase_id', id);
+  let client = validate(doneQuantities(base, receipt.id, [4]), receipt.id, { backorder: true });
+  const [, backorder, storage] = pickings(client, 'purchase_id', id);
+  client = validate(client, backorder.id);
+  assert.deepEqual(read(client, 'stock.picking', storage.id).move_ids.map((m) => m.qty), [4, 6]);
+  const server = applyDiff(base, diffDb(base, client), KEEPER);
+  assert.deepEqual(read(server, 'stock.picking', storage.id).move_ids.map((m) => m.qty), [4, 6]);
+  // The second receipt's part cannot be left out.
+  const short = write(client, 'stock.picking', storage.id, { move_ids: read(client, 'stock.picking', storage.id).move_ids.slice(0, 1) });
+  assert.throws(() => applyDiff(base, diffDb(base, short), KEEPER), /synced without the next step its push rules create/);
+});

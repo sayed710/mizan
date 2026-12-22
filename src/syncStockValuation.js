@@ -227,13 +227,13 @@ function replayTransfer(db, original, staged, rec, bills) {
 /**
  * The first transfer whose pushed moves the diff does not bring, or null. The server repeats a client's validation
  * without pushing (the client's pushed steps come with the diff), so each move pushing would add must be in the diff,
- * in a step that follows that very transfer: a transfer the diff creates with it as the step before, or an open
- * transfer of the same order (sale, purchase or reordering rule) the moves were added to, as pushed moves join one
- * (push-steps.js joinable). The step must have the same places and operation type, and its added moves of that product
- * must bring at least the pushed quantity. Less is accepted only when that step was itself validated in the diff and
- * the server repeated and verified its validation (`replayed`: done for less, without a backorder); a staged done
- * state alone proves nothing. A cancelled step still counts: the user may cancel it. Each step's moves are counted for
- * one validated transfer only.
+ * in a step that follows that very transfer: a transfer the diff creates with it as the step before, or a transfer of
+ * the same order (sale, purchase or reordering rule) the moves were added to, as pushed moves join one (push-steps.js
+ * joinable), open before the diff or created in it by another transfer it validates. The step must have the same places
+ * and operation type, and its added moves of that product must bring at least the pushed quantity. Less is accepted
+ * only when that step was itself validated in the diff and the server repeated and verified its validation (`replayed`:
+ * done for less, without a backorder); a staged done state alone proves nothing. A cancelled step still counts: the
+ * user may cancel it. Each step's moves are counted for one validated transfer only.
  */
 function missingPush(original, staged, pushes, replayed) {
   const keyOf = (move) => JSON.stringify([move.location_id, move.location_dest_id, move.picking_type_id ?? null, move.product_id]);
@@ -245,6 +245,7 @@ function missingPush(original, staged, pushes, replayed) {
   }
   if (!needs.size) return null;
   const orderOf = (p) => [p.sale_id ?? null, p.purchase_id ?? null, p.orderpoint_id ?? null];
+  const pushed = new Set(pushes.map((move) => move.from.id));
   const pools = [];
   for (const picking of staged.records['stock.picking'] ?? []) {
     const before = read(original, 'stock.picking', picking.id);
@@ -257,10 +258,9 @@ function missingPush(original, staged, pushes, replayed) {
       const key = keyOf({ ...line, location_id: picking.location_id, location_dest_id: picking.location_dest_id, picking_type_id: picking.picking_type_id });
       added.set(key, (added.get(key) ?? 0) + qty);
     }
-    const order = before ? orderOf(before) : null;
-    const follows = before
-      ? (from) => from.id !== picking.id && order.some((ref) => ref != null) && JSON.stringify(order) === JSON.stringify(orderOf(read(original, 'stock.picking', from.id) ?? from))
-      : (from) => picking.move_orig_picking_id === from.id;
+    const order = orderOf(before ?? picking);
+    const joins = (from) => from.id !== picking.id && order.some((ref) => ref != null) && JSON.stringify(order) === JSON.stringify(orderOf(read(original, 'stock.picking', from.id) ?? from));
+    const follows = (from) => (before ? joins(from) : picking.move_orig_picking_id === from.id || (pushed.has(picking.move_orig_picking_id) && joins(from)));
     const settled = picking.state === 'done' && replayed.has(picking.id);
     for (const [key, qty] of added) pools.push({ key, qty, follows, settled });
   }
