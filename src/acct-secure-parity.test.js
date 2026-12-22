@@ -364,10 +364,11 @@ test('account tags: applicability accounts on account.account, applicability tax
   db = write(db, 'account.account', account.id, { tag_ids: [accTag.id] });
   assert.deepEqual(read(db, 'account.account', account.id).tag_ids, [accTag.id]);
 
-  // Assign to tax
+  // Assign to tax: as in Odoo, tax grids sit on the tax's repartition lines
   const tax = search(db, 'account.tax')[0];
-  db = write(db, 'account.tax', tax.id, { tag_ids: [taxTag.id] });
-  assert.deepEqual(read(db, 'account.tax', tax.id).tag_ids, [taxTag.id]);
+  const tagTaxRow = (lines) => lines.map((l) => (l.repartition_type === 'tax' ? { ...l, tag_ids: [taxTag.id] } : l));
+  db = write(db, 'account.tax', tax.id, { invoice_repartition_line_ids: tagTaxRow(tax.invoice_repartition_line_ids) });
+  assert.deepEqual(read(db, 'account.tax', tax.id).invoice_repartition_line_ids.find((l) => l.repartition_type === 'tax').tag_ids, [taxTag.id]);
 });
 
 test('depreciation models: asset template and bill-to-asset automatic creation', () => {

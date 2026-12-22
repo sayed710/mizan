@@ -580,14 +580,15 @@ test('account.account.tag: defaults are correct', () => {
 
 test('account.account.tag can be created and read', () => {
   let db = seed();
+  const egypt = db.records['res.country'].find((c) => c.code === 'EG').id;
   const { db: db1, id } = create(db, 'account.account.tag', {
-    name: 'Tax Group A', applicability: 'taxes', color: 3, active: true, country: 'EG', balance_negate: false,
+    name: 'Tax Group A', applicability: 'taxes', color: 3, active: true, country_id: egypt, balance_negate: false,
   });
   const tag = read(db1, 'account.account.tag', id);
   assert.equal(tag.name, 'Tax Group A');
   assert.equal(tag.applicability, 'taxes');
   assert.equal(tag.color, 3);
-  assert.equal(tag.country, 'EG');
+  assert.equal(tag.country_id, egypt);
 });
 
 test('account.account has tag_ids field for account applicability tags', () => {
