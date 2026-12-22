@@ -248,7 +248,6 @@ test('a unit-bearing line rounds to its unit step even in the stock unit', async
 
 test('the next step of a routed receipt starts with no done quantity and validates after its demand is cut', async () => {
   const { warehouseModels, ensureMainWarehouse, createOrderTransfers } = await import('./models/warehouse.js');
-  Object.assign(models, warehouseModels);
   let db = ensureMainWarehouse(seed());
   const wh = search(db, 'stock.warehouse').find((w) => w.code === 'WH').id;
   db = write(db, 'stock.warehouse', wh, { reception_steps: 'two_steps' });

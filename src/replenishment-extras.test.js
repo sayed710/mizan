@@ -9,6 +9,7 @@ import { apps, findLeaf, models, readOnlyForApps, writableModelsForApps } from '
 import { today, addDays } from './models/common.js';
 import { setupDom } from './test-support/dom.js';
 import { ensureMainWarehouse } from './models/warehouse.js';
+import { lineToStockQty } from './models/uom.js';
 import { setActor } from './models/actor.js';
 import { refreshReplenishment } from './models/orderpoint-auto.js';
 import { computeSnoozeEndDate, computeSnoozeInfo, snoozeWizardSpec, snoozeOrderpoint, unsnoozeOrderpoint } from './models/orderpoint-snooze.js';
@@ -41,7 +42,8 @@ function makeScenario({ leadDays = 3, horizonDays = 365 } = {}) {
   const wh = db.records['stock.warehouse'].find((w) => (w.company_id ?? 1) === 1 && w.active !== false);
   return { db, c1: read(db, 'res.company', 1), wh, vendor, seller, prod, cust };
 }
-function addPick(db, type, wh, partner, prod, qty, date, extra = {}) {
+// Like the app's order transfers, a move holds its quantity in the product's stock unit: `uom_id` only says what unit `qty` is given in.
+function addPick(db, type, wh, partner, prod, qty, date, { uom_id: uomId, ...extra } = {}) {
   const loc = (u) => db.records['stock.location'].find((l) => l.usage === u)?.id ?? null;
   const isOut = type === 'outgoing';
   return create(db, 'stock.picking', {
@@ -49,7 +51,7 @@ function addPick(db, type, wh, partner, prod, qty, date, extra = {}) {
     location_id: extra.location_id ?? (isOut ? wh.lot_stock_id : loc('supplier')),
     location_dest_id: extra.location_dest_id ?? (isOut ? loc('customer') : wh.lot_stock_id),
     partner_id: partner?.id ?? null, company_id: wh.company_id ?? 1, scheduled_date: date, state: extra.state ?? 'ready',
-    move_ids: [{ product_id: prod.id, qty, uom_id: extra.uom_id ?? prod.uom_id, date }], ...extra,
+    move_ids: [{ product_id: prod.id, qty: uomId ? lineToStockQty(db, { qty, uom_id: uomId }, prod) : qty, date }], ...extra,
   }).db;
 }
 const addRfq = (db, wh, vendor, prod, qty, date, state = 'draft') => create(db, 'purchase.order', {
@@ -138,7 +140,7 @@ test('A edge cases: 2 companies, 2 warehouses, transfer, non-storable, UoM, manu
   db = addPick(addPick(db, 'outgoing', base.wh, base.cust, cons, 4, at), 'outgoing', base.wh, base.cust, svc, 4, at);
   db = create(db, 'stock.warehouse', { name: 'WH2', code: 'WH2', company_id: 1 }).db;
   const wh2 = db.records['stock.warehouse'].at(-1);
-  db = create(db, 'stock.location', { name: 'Bin A', usage: 'internal', location_id: wh2.lot_stock_id, company_id: 1 }).db;
+  db = create(db, 'stock.location', { name: 'Bin A', usage: 'internal', parent_id: wh2.lot_stock_id, company_id: 1 }).db;
   const childLoc = db.records['stock.location'].at(-1);
   db = addPick(db, 'internal', base.wh, null, base.prod, 5, at, { location_id: base.wh.lot_stock_id, location_dest_id: childLoc.id });
   db = create(db, 'res.company', { name: 'Company 2', horizon_days: 365 }).db;
@@ -623,7 +625,7 @@ test('a custom snooze must end after today', () => {
 test('a buy-on-order product with a bill of materials gets a buy rule and is bought', () => {
   const { db: base, wh, prod, cust } = makeScenario();
   let db = write(base, 'product', prod.id, { route: 'mto_buy' });
-  db = create(db, 'mrp.bom', { name: 'BoM Bolt', product_id: prod.id, product_qty: 1, company_id: 1, bom_line_ids: [{ product_id: db.records.product[0].id, product_qty: 1 }] }).db;
+  db = create(db, 'mrp.bom', { name: 'BoM Bolt', product_id: prod.id, product_qty: 1, company_id: 1, components: [{ product_id: db.records.product[0].id, qty: 1 }] }).db;
   db = addPick(db, 'outgoing', wh, cust, prod, 7, today());
   db = refreshReplenishment(db);
   const rule = read(db, 'stock.warehouse.orderpoint', db.records['stock.warehouse.orderpoint'].find((r) => r.product_id === prod.id).id);

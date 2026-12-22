@@ -250,7 +250,7 @@ test('Part 3: Receipt own-layer & FIFO/standard/lot/periodic valuation, lock dat
 
   // 5. Internal transfer moves quantity between places only, without value
   const stockLoc = search(db, 'stock.location').find((l) => l.usage === 'internal' && (l.company_id ?? 1) === 1);
-  const shelfRes = create(db, 'stock.location', { name: 'Shelf B', usage: 'internal', company_id: 1, location_id: stockLoc.id });
+  const shelfRes = create(db, 'stock.location', { name: 'Shelf B', usage: 'internal', company_id: 1, parent_id: stockLoc.id });
   db = shelfRes.db;
   const intPick = doTransfer(db, 'internal', [{ product_id: prod.id, qty: 2 }], { location_id: stockLoc.id, location_dest_id: shelfRes.id });
   db = intPick.db;
