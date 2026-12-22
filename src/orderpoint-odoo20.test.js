@@ -317,11 +317,9 @@ test('A3: Multiple rounding (Dozen + demand 13 -> 24; blank Multiple on Buy -> v
   );
 
   // Product.packaging should NOT cause rounding anymore
-  const prodPkg = create(db, 'product', {
-    name: 'Packaged Prod', type: 'goods', cost: 10, vendor_id: vendorId,
-    packaging: [{ name: 'Box of 10', qty: 10 }],
-  });
-  const opPkg = create(prodPkg.db, 'stock.warehouse.orderpoint', {
+  const prodPkg = create(db, 'product', { name: 'Packaged Prod', type: 'goods', cost: 10, vendor_id: vendorId });
+  const boxPkg = create(prodPkg.db, 'product.packaging', { name: 'Box of 10', product_id: prodPkg.id, qty: 10 });
+  const opPkg = create(boxPkg.db, 'stock.warehouse.orderpoint', {
     product_id: prodPkg.id, warehouse_id: wh.id, location_id: stockLocId,
     product_min_qty: 5, product_max_qty: 5, trigger: 'manual', route_id: 'buy', company_id: 1,
   });
