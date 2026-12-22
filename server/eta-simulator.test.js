@@ -1,10 +1,11 @@
 // ETA filing over real HTTP against scripts/eta-simulator.mjs, with real CAdES-BES signatures.
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { register } from 'node:module';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
@@ -218,10 +219,18 @@ test('an invoice line that cannot be read is a structural rejection, and later r
 });
 
 test('a simulator that cannot start leaves no signing key behind', options, async () => {
-  const folders = () => readdirSync(tmpdir()).filter((name) => name.startsWith('mizan-eta-sim-')).sort();
-  const before = folders();
-  await assert.rejects(startEtaSimulator({ openssl, port: Number(new URL(sim.url).port) }), { code: 'EADDRINUSE' });
-  assert.deepEqual(folders(), before);
+  // Its own temp folder, so simulators other test runs start at the same time do not count.
+  const own = mkdtempSync(join(tmpdir(), 'mizan-eta-test-'));
+  const names = ['TMPDIR', 'TEMP', 'TMP'];
+  const saved = names.map((name) => process.env[name]);
+  try {
+    for (const name of names) process.env[name] = own;
+    await assert.rejects(startEtaSimulator({ openssl, port: Number(new URL(sim.url).port) }), { code: 'EADDRINUSE' });
+    assert.deepEqual(readdirSync(own), []);
+  } finally {
+    names.forEach((name, i) => { if (saved[i] === undefined) delete process.env[name]; else process.env[name] = saved[i]; });
+    rmSync(own, { recursive: true, force: true });
+  }
 });
 
 test('an issue date that does not exist on the calendar is refused', options, async () => {
