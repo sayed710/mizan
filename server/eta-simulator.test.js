@@ -79,7 +79,7 @@ test('an invoice and its credit note are signed, filed and validated', options, 
   assert.equal(moveOf(ctx, id).eta_uuid, sent.uuid);
   await assert.rejects(submitEtaDocument(sim.env, store, { id }), /already been accepted/);
 
-  const credit = creditNote(ctx.db, moveOf(ctx, id));
+  const credit = creditNote(ctx.db, moveOf(ctx, id), { date: '2026-03-12' });
   ctx.db = postMove(credit.db, credit.id);
   await submitEtaDocument(sim.env, store, { id: credit.id });
   assert.equal((await refreshEtaStatus(sim.env, store, { id: credit.id })).state, 'valid', moveOf(ctx, credit.id).eta_error);
