@@ -289,7 +289,7 @@ test('6. write-off and early payment discount settlements link exact lines and s
   db = partner.db;
   const woAcc = create(db, 'account.account', { code: '659001', name: 'Bad Debt WO', account_type: 'expense', company_id: 1 });
   const discExpAcc = create(woAcc.db, 'account.account', { code: '449001', name: 'Early Discount', account_type: 'expense', company_id: 1 });
-  db = write(discExpAcc.db, 'res.company', 1, { early_pay_discount_loss_account_id: discExpAcc.id });
+  db = write(discExpAcc.db, 'res.company', 1, { expense_early_payment_discount_account_id: discExpAcc.id });
   const term = create(db, 'account.payment.term', {
     name: '2% 10d Net 30',
     early_discount: true,
