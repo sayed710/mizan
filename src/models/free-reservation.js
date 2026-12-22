@@ -15,16 +15,21 @@ const RESERVING = ['outgoing', 'internal'];
 const recorded = (value) => value !== null && value !== undefined && value !== '';
 
 /**
- * Per product, the company's locations whose stock went down between two states of the database. A product without
- * quants before kept its stock on the product, in the company's stock location.
+ * Per product, the stock that went down between two states of the database: each company location, lot and package
+ * whose quantity is lower (Odoo frees the move lines reserved on that quant). A product without quants before kept its
+ * stock on the product, in the company's stock location.
  */
 function takenStock(before, after, company) {
+  const keyOf = (q) => `${q.location_id}|${q.lot_id ?? ''}|${q.package_id ?? ''}`;
   const sums = (db) => {
     const byProduct = new Map();
     for (const q of db.records['stock.quant'] ?? []) {
       if ((q.company_id ?? 1) !== company) continue;
       const places = byProduct.get(q.product_id) ?? new Map();
-      places.set(q.location_id, (places.get(q.location_id) ?? 0) + (Number(q.quantity) || 0));
+      const key = keyOf(q);
+      const place = places.get(key) ?? { location: q.location_id, lotId: q.lot_id ?? null, packageId: q.package_id ?? null, qty: 0 };
+      place.qty += Number(q.quantity) || 0;
+      places.set(key, place);
       byProduct.set(q.product_id, places);
     }
     return byProduct;
@@ -32,15 +37,21 @@ function takenStock(before, after, company) {
   const was = sums(before);
   const now = sums(after);
   const main = defaultStockLocationId(before, company);
+  const lotName = (id) => (id ? read(after, 'stock.lot', id)?.name ?? read(before, 'stock.lot', id)?.name ?? null : null);
   const taken = new Map();
   for (const [productId, places] of now) {
     let had = was.get(productId);
     if (!had) {
       const p = read(before, 'product', productId);
-      had = new Map(p && (p.company_id ?? 1) === company ? [[main, Number(p.qty_available) || 0]] : []);
+      had = new Map(p && (p.company_id ?? 1) === company ? [[`${main}||`, { location: main, lotId: null, packageId: null, qty: Number(p.qty_available) || 0 }]] : []);
     }
-    const lower = [...new Set([...had.keys(), ...places.keys()])].filter((loc) => (places.get(loc) ?? 0) < (had.get(loc) ?? 0) - EPS);
-    if (lower.length) taken.set(productId, new Set(lower));
+    const lower = [...new Set([...had.keys(), ...places.keys()])]
+      .filter((key) => (places.get(key)?.qty ?? 0) < (had.get(key)?.qty ?? 0) - EPS)
+      .map((key) => {
+        const { location, lotId, packageId } = had.get(key) ?? places.get(key);
+        return { location, lot: lotName(lotId), packageId };
+      });
+    if (lower.length) taken.set(productId, lower);
   }
   return taken;
 }
@@ -48,35 +59,52 @@ function takenStock(before, after, company) {
 /**
  * The operations holding a product where stock was taken, in the order Odoo unreserves them
  * (`_get_outdated_candidate_sort_key`): the transfer of the move itself first, then the latest scheduled, then the
- * newest. Lines whose quantity the user set are left alone, as Odoo leaves picked move lines, and so are manufacturing
- * orders whose consumption of the product is recorded.
+ * newest. A transfer comes with the lines that may hold that stock (`_get_outdated_move_lines_domain`): their place
+ * reaches the location, and the lot and package they name, if any, are the ones taken. Lines whose quantity the user
+ * set are left alone, as Odoo leaves picked move lines, and so are manufacturing orders whose consumption of the
+ * product is recorded.
  */
 function candidates(db, productId, company, places, { exceptPickingId, exceptMoId, first }) {
   const main = defaultStockLocationId(db, company);
+  const tracked = ['lot', 'serial'].includes(read(db, 'product', productId)?.tracking);
   const reach = new Map();
-  const touches = (loc) => {
+  const within = (loc) => {
     const at = loc ?? main;
-    if (!reach.has(at)) reach.set(at, [...childLocationIds(db, at)].some((id) => places.has(id)));
+    if (!reach.has(at)) reach.set(at, childLocationIds(db, at));
     return reach.get(at);
   };
+  const holdsTaken = (loc, l) => places.some((place) => within(loc).has(place.location)
+    && (!tracked || !l.lot_name || place.lot === l.lot_name) && (!l.package_id || place.packageId === l.package_id));
   const found = [];
   for (const p of db.records['stock.picking'] ?? []) {
     if (p.id === exceptPickingId || (p.company_id ?? 1) !== company || !RESERVING.includes(p.picking_type) || !['waiting', 'ready'].includes(p.state)) continue;
-    const holds = (p.move_ids ?? []).some((l) => l.product_id === productId && !typedDone(l) && heldQty(p, l) > EPS && touches(l.location_id ?? p.location_id));
-    if (holds) found.push({ kind: 'picking', id: p.id, date: String(p.scheduled_date ?? ''), first: p.id === first });
+    const lines = new Set();
+    (p.move_ids ?? []).forEach((l, i) => {
+      if (l.product_id === productId && !typedDone(l) && heldQty(p, l) > EPS && holdsTaken(l.location_id ?? p.location_id, l)) lines.add(i);
+    });
+    if (lines.size) found.push({ kind: 'picking', id: p.id, lines, date: String(p.scheduled_date ?? ''), first: p.id === first });
   }
   for (const mo of db.records['mrp.production'] ?? []) {
     if (mo.id === exceptMoId || (mo.company_id ?? 1) !== company || !['confirmed', 'progress'].includes(mo.state) || mo.components_availability !== 'available') continue;
     const holds = (mo.move_raw ?? []).some((m) => m.product_id === productId && Number(m.to_consume) > EPS && !recorded(m.consumed));
-    if (holds && touches(main)) found.push({ kind: 'mo', id: mo.id, date: String(mo.date_start ?? ''), first: false });
+    if (holds && places.some((place) => within(main).has(place.location))) found.push({ kind: 'mo', id: mo.id, date: String(mo.date_start ?? ''), first: false });
   }
   return found.sort((a, b) => Number(b.first) - Number(a.first) || b.date.localeCompare(a.date) || b.id - a.id);
 }
 
-/** A line that says itself how much it holds, so that a transfer can hold some of its lines and not the others. */
+/**
+ * A line that says itself how much it holds, so that a transfer can hold some of its lines and not the others. A
+ * quantity the user set stays theirs, marked as reserveMoveLines marks it: held in full, it keeps no mark (or the
+ * whole demand, above its quantity); held in part, the part, which is below its quantity. Either way the mark never
+ * equals the quantity, which would read as the reservation's own.
+ */
 function withHeld(db, l, held) {
   if (partlyHeld(l) || !isGoods(db, l)) return l;
-  return typedDone(l) ? { ...l, auto_qty: held } : { ...l, quantity: held, auto_qty: held };
+  if (!typedDone(l)) return { ...l, quantity: held, auto_qty: held };
+  const demand = Number(l.qty) || 0;
+  const quantity = Number(l.quantity) || 0;
+  if (held < Math.min(demand, quantity) - EPS) return { ...l, auto_qty: held };
+  return quantity < demand - EPS ? { ...l, auto_qty: demand } : l;
 }
 
 /** A line without the marks a reservation put on it. */
@@ -113,36 +141,49 @@ function packaged(db, r, marked) {
 /** The state and lines of a transfer from lines that each say what they hold. */
 function settled(db, picking, marked) {
   const goods = marked.filter((l) => isGoods(db, l) && Number(l.qty) > 0);
-  const holds = (l) => (partlyHeld(l) ? Number(l.auto_qty) || 0 : 0);
+  // Unmarked, a line the user set is held in full (withHeld).
+  const holds = (l) => (partlyHeld(l) ? Number(l.auto_qty) || 0 : typedDone(l) ? Number(l.qty) || 0 : 0);
   if (goods.every((l) => holds(l) >= (Number(l.qty) || 0) - EPS)) return { state: 'ready', move_ids: marked.map(unmarked) };
   if (!goods.some((l) => holds(l) > EPS)) return { state: 'waiting', move_ids: marked.map(unmarked) };
   return { state: shippingPolicy(db, picking) === 'one' ? 'waiting' : 'ready', move_ids: marked };
 }
 
-/** Give back what a transfer holds of a product; its other products, and lines the user set, keep what they hold. */
-function releasePicking(db, id, productId) {
+/**
+ * Give back what the given lines of a transfer hold (Odoo unlinks the outdated move lines alone); its other lines,
+ * those of the product at places that kept their stock included, and lines the user set keep what they hold.
+ * Returns the database and the positions of the lines given back, for reservePickingLines.
+ */
+function releasePicking(db, id, productId, chosen) {
   const r = read(db, 'stock.picking', id);
   const lines = r.move_ids ?? [];
-  const freed = (l) => l.product_id === productId && isGoods(db, l) && !typedDone(l);
+  const freed = (l, i) => chosen.has(i) && l.product_id === productId && isGoods(db, l) && !typedDone(l);
   const at = lines.findIndex(freed);
-  if (at < 0) return db;
+  if (at < 0) return { db, given: new Set() };
   const given = joinHeld(releasePlaces(lines.filter(freed).map(released))).map((l) => withHeld(db, l, 0));
-  const marked = lines.flatMap((l, i) => (i === at ? given : freed(l) ? [] : [withHeld(db, l, heldQty(r, l))]));
+  // Every line before the first one freed is kept, one for one: the lines given back follow them.
+  const marked = lines.flatMap((l, i) => (i === at ? given : freed(l, i) ? [] : [withHeld(db, l, heldQty(r, l))]));
   const { lines: move_ids } = packaged(db, r, marked);
-  return clearTransferPlannedLinks(write(db, 'stock.picking', id, settled(db, r, move_ids)), r, move_ids);
+  return {
+    db: clearTransferPlannedLinks(write(db, 'stock.picking', id, settled(db, r, move_ids)), r, move_ids),
+    given: new Set(given.map((_, k) => at + k)),
+  };
 }
 
-/** Reserve again what is free for a product of a transfer (Odoo's `_action_assign` on the freed moves). */
-function reservePickingProduct(db, id, productId) {
+/**
+ * Reserve again what is free for the lines of a transfer that were given back (Odoo's `_action_assign` on the freed
+ * moves). They look for stock as a transfer of their own, so that what the transfer's other lines still hold is not
+ * free to them.
+ */
+function reservePickingLines(db, id, given) {
   const r = read(db, 'stock.picking', id);
-  if (!r || !['waiting', 'ready'].includes(r.state)) return db;
+  if (!r || !['waiting', 'ready'].includes(r.state) || !given.size) return db;
   const lines = r.move_ids ?? [];
-  if (lines.every((l) => l.product_id === productId)) return reservePicking(db, r);
-  const found = reserveMoveLines(db, { ...r, move_ids: lines.filter((l) => l.product_id === productId) });
+  if (lines.every((l, i) => given.has(i) || !isGoods(db, l))) return reservePicking(db, r);
+  const found = reserveMoveLines(db, { ...r, id: null, move_ids: lines.filter((_, i) => given.has(i)) });
   if (!('whole' in found) || !found.move_ids.some((l) => heldQty({ state: 'ready' }, l) > EPS)) return db;
   const now = found.move_ids.map((l) => withHeld(db, l, Number(l.qty) || 0));
-  const at = lines.findIndex((l) => l.product_id === productId);
-  const marked = lines.flatMap((l, i) => (i === at ? now : l.product_id === productId ? [] : [withHeld(db, l, heldQty(r, l))]));
+  const at = lines.findIndex((_, i) => given.has(i));
+  const marked = lines.flatMap((l, i) => (i === at ? now : given.has(i) ? [] : [withHeld(db, l, heldQty(r, l))]));
   const { whole, lines: kept } = packaged(db, r, marked);
   return applyPackageReservation(write(db, 'stock.picking', id, settled(db, r, kept)), id, lines, whole);
 }
@@ -180,11 +221,12 @@ export function freeTakenReservations(before, after, { company, exceptPickingId 
     if (!over()) continue;
     const freed = [];
     for (const c of candidates(db, productId, comp, places, { exceptPickingId, exceptMoId, first })) {
-      db = c.kind === 'mo' ? releaseMo(db, c.id) : releasePicking(db, c.id, productId);
+      if (c.kind === 'mo') db = releaseMo(db, c.id);
+      else ({ db, given: c.given } = releasePicking(db, c.id, productId, c.lines));
       freed.push(c);
       if (!over()) break;
     }
-    for (const c of freed.reverse()) db = c.kind === 'mo' ? reserveMo(db, c.id) : reservePickingProduct(db, c.id, productId);
+    for (const c of freed.reverse()) db = c.kind === 'mo' ? reserveMo(db, c.id) : reservePickingLines(db, c.id, c.given);
   }
   return db;
 }

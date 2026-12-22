@@ -13,6 +13,7 @@ import { validateScrap } from './models/scrap.js';
 import { confirmMo, produce } from './models/more.js';
 import { correctDoneQuantities } from './models/picking-correct-done.js';
 import { reservationShortfall } from './models/picking.js';
+import { defaultStockLocationId } from './models/stock-location.js';
 import { applyDiff, diffDb } from './sync.js';
 
 const date = today();
@@ -219,4 +220,59 @@ test('sync: a manufacturing order that frees reservations is accepted by the ser
   const made = produce(confirmed, read(confirmed, 'mrp.production', mo.id)).db;
   const maker = { ...STOCK, apps: ['inventory', 'manufacturing', 'accounting'], allowed: writableModelsForApps(['inventory', 'manufacturing', 'accounting']), readOnly: null };
   assert.deepEqual(holding(sync(confirmed, made, maker), held.id), ['waiting', [[1, null]]]);
+});
+
+test('a lot taken frees only the delivery that holds that lot; one holding another lot keeps it', () => {
+  const p = goods({ tracking: 'lot' });
+  let db = received(p.db, p.id, 2, { lot_name: 'L1' });
+  db = received(db, p.id, 2, { lot_name: 'L2' });
+  const early = reserved(db, [{ product_id: p.id, qty: 2 }], { scheduled_date: '2035-01-05' });
+  const late = reserved(early.db, [{ product_id: p.id, qty: 2 }], { scheduled_date: '2035-01-20' });
+  const lotOf = (d, t) => pick(d, t.id).move_ids.map((l) => [l.lot_name ?? null, l.qty, l.auto_qty ?? null]);
+  assert.deepEqual([lotOf(late.db, early), lotOf(late.db, late)], [[['L1', 2, null]], [['L2', 2, null]]]);
+  // L1 shipped by a quantity the user set: the later delivery holds L2, which was not taken, and keeps it; the one
+  // that held L1 finds nothing free and waits.
+  db = forced(late.db, p.id, 2, { lot_name: 'L1' }).db;
+  assert.equal(pick(db, late.id).state, 'ready');
+  assert.deepEqual(lotOf(db, late), [['L2', 2, null]]);
+  assert.equal(pick(db, early.id).state, 'waiting');
+  assert.equal(reservationShortfall(db, p.id, 1), 0);
+});
+
+test('stock taken from one shelf frees only the lines on that shelf; the transfer keeps the other shelf', () => {
+  const p = goods();
+  const stock = defaultStockLocationId(p.db, 1);
+  const a = create(p.db, 'stock.location', { name: 'Freed shelf A', usage: 'internal', parent_id: stock });
+  const b = create(a.db, 'stock.location', { name: 'Freed shelf B', usage: 'internal', parent_id: stock });
+  let db = received(b.db, p.id, 3, {}, { location_dest_id: a.id });
+  db = received(db, p.id, 2, {}, { location_dest_id: b.id });
+  const early = reserved(db, [{ product_id: p.id, qty: 1 }], { scheduled_date: '2035-01-05' });
+  const late = reserved(early.db, [{ product_id: p.id, qty: 4 }], { scheduled_date: '2035-01-20' });
+  const places = (d, t) => pick(d, t.id).move_ids.map((l) => [l.location_id ?? null, l.qty, l.auto_qty ?? null]);
+  assert.deepEqual(places(late.db, early), [[a.id, 1, null]]);
+  assert.deepEqual(places(late.db, late), [[a.id, 2, null], [b.id, 2, null]]);
+  // Shelf A emptied: both deliveries lose what they held there, but the later one keeps shelf B, which the earlier one
+  // cannot take from it when it reserves again.
+  const away = create(late.db, 'stock.picking', { picking_type: 'outgoing', state: 'ready', location_id: a.id, move_ids: [{ product_id: p.id, qty: 3, quantity: 3 }] });
+  db = run(away.db, 'stock.picking', away.id, 'Validate', [], { backorder: false, date });
+  assert.equal(pick(db, early.id).state, 'waiting');
+  assert.equal(pick(db, late.id).state, 'ready');
+  assert.deepEqual(places(db, late), [[null, 2, 0], [b.id, 2, 2]]);
+  assert.equal(reservationShortfall(db, p.id, 1), 0);
+});
+
+test('a line the user set stays theirs when another product of its transfer is freed, and is not freed later', () => {
+  const p = goods();
+  const other = create(p.db, 'product', { name: 'Set by hand', type: 'goods', cost: 5, qty_available: 0, cost_method: 'fifo', valuation: 'real_time' });
+  let db = received(received(other.db, p.id, 2), other.id, 2);
+  const both = reserved(db, [{ product_id: p.id, qty: 2 }, { product_id: other.id, qty: 2 }]);
+  // The user sets the second line to its whole demand.
+  db = write(both.db, 'stock.picking', both.id, { move_ids: pick(both.db, both.id).move_ids.map((l, i) => (i === 1 ? { ...l, quantity: 2 } : l)) });
+  db = forced(db, p.id, 2).db;
+  assert.deepEqual(holding(db, both.id), ['ready', [[2, 0], [2, null]]]);
+  assert.equal(pick(db, both.id).move_ids[1].quantity, 2);
+  // Its product taken in turn: the line the user set is left alone, as Odoo leaves a picked move line.
+  db = forced(db, other.id, 2).db;
+  assert.deepEqual(holding(db, both.id), ['ready', [[2, 0], [2, null]]]);
+  assert.equal(pick(db, both.id).move_ids[1].quantity, 2);
 });

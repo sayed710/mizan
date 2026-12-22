@@ -280,7 +280,9 @@ export function correctDoneQuantities(db, picking, quantities, { date = today() 
     }))];
     next = write(next, 'stock.picking', r.id, { move_ids, corrections });
     // A done quantity raised takes more stock: what other operations reserved of it is freed (Odoo's write on a done
-    // move line calls `_free_reservation`).
+    // move line calls `_free_reservation`). A lowered receipt frees nothing, as in Odoo: the write undoes the done line at
+    // its destination without `_free_reservation`, which checks only the source, and re-reserves only the chained next
+    // steps (updateNextSteps below).
     if (r.picking_type !== 'incoming') next = freeTakenReservations(db, next, { company: compId, exceptPickingId: r.id });
     next = updateOrderQuantities(next, r, changes);
     next = updateNextSteps(next, r, changes);
