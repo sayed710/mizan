@@ -51,7 +51,7 @@ const stepWarehouse = (db, rule, destId) => rule.warehouse_id ?? typeOf(db, rule
  * goods where they are needed: while the move has not reached `finalId`, the push
  * rule from its destination adds a step from there to the rule's destination (or to `finalId` once that is inside
  * it), dated the rule's lead time later; an automatic rule (auto = transparent) adds no step and sends the move itself
- * on to the rule's destination.
+ * on to the rule's destination. Returns the steps and where the goods end (`end`).
  */
 function pushSteps(db, productId, first, finalId, values) {
   const steps = [];
@@ -83,17 +83,14 @@ function pushSteps(db, productId, first, finalId, values) {
     steps.push(step);
     current = step;
   }
-  return steps;
+  return { steps, end: current.location_dest_id };
 }
 
-/** Whether the last step brings the goods where they are needed. */
-const reaches = (db, steps, finalId) => {
-  const last = steps.at(-1)?.location_dest_id;
-  return Boolean(last) && (last === finalId || locationChildOf(db, finalId, last));
-};
-
 /** Whether `first`, carried on by the push rules once done, brings the goods to `finalId`. */
-const pushedReaches = (db, productId, first, finalId, values) => reaches(db, [first, ...pushSteps(db, productId, first, finalId, values)], finalId);
+const pushedReaches = (db, productId, first, finalId, values) => {
+  const { end } = pushSteps(db, productId, first, finalId, values);
+  return Boolean(end) && (end === finalId || locationChildOf(db, finalId, end));
+};
 
 /**
  * The chain of steps `productId` takes to `needId` (a location), as the rules give it. `values`: { route_ids,

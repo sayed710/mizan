@@ -361,3 +361,16 @@ test('on sync, a pick, pack and ship delivery validated step by step, or all in 
   assert.deepEqual(shape(server, pickings(server, 'sale_id', id)), shape(client, pickings(client, 'sale_id', id)));
   assert.equal(read(server, 'sale.order', id).order_line[0].qty_delivered, 1);
 });
+
+test('a two-step receipt whose storage rule is automatic: one receipt, its goods end in stock, no step added', () => {
+  let db = configured({ reception_steps: 'two_steps' });
+  const wh = mainWh(db);
+  db = setRules(db, wh.reception_route_id, (r) => (r.action === 'push' ? { auto: 'transparent' } : {}));
+  let id;
+  ({ db, id } = confirmPurchase(db, [{ product_id: 7, qty: 3, price_unit: 10, tax: 0 }]));
+  assert.deepEqual(shape(db, pickings(db, 'purchase_id', id)), [['Vendors', 'WH/Input', 'Receipts', 'ready', [3]]], 'the rules still serve the order');
+  const before = quantAt(db, 7, wh.lot_stock_id);
+  db = validate(db, pickings(db, 'purchase_id', id)[0].id);
+  assert.deepEqual(shape(db, pickings(db, 'purchase_id', id)), [['Vendors', 'WH/Stock', 'Receipts', 'done', [3]]]);
+  assert.equal(quantAt(db, 7, wh.lot_stock_id) - before, 3);
+});
