@@ -176,6 +176,8 @@ const reportLine = (kind, replenishment, qty, rest = {}) => ({
 /** What a line says about the document that needs the goods, and the transfers its Reserve and Unreserve act on. */
 const usedBy = (d, refDate) => ({
   usedBy: d.docName, usedById: d.id, usedByHref: d.docHref, deliveryDate: d.date, deliveryLate: Boolean(d.date && dayOf(d.date) < refDate),
+  // Which line of which document the goods are for (picking-availability.js reads a transfer line's forecast from them).
+  usedByKind: d.kind, usedByLine: d.lineIndex,
   ...(d.kind === 'picking' ? { transferId: d.id, priority: d.priority, holderId: d.holderId, sourceId: d.sourceId } : {}),
 });
 
