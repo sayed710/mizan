@@ -8,8 +8,7 @@ import { refundOrder } from './pos.js';
 import { invoiceCounterpartAccount, partnerAccount, paymentJournal, postEntry } from './ledger.js';
 import { lineToStockQty } from './uom.js';
 import { freeQty, isShort, reserveArrivals, reservePicking } from './picking.js';
-import { defaultStockLocationId } from './stock-location.js';
-import { childLocationIds } from './location-strategy.js';
+import { freeTakenReservations } from './free-reservation.js';
 import { round as round2 } from '../money.js';
 import { expenseDebits } from './expense-accounts.js';
 import { computeLineTaxes, productTax, taxSnapshot } from './taxes.js';
@@ -104,44 +103,14 @@ const produceButton = (db, mo) => {
   return produce(db, mo, { allowUnderConsumption: allow });
 };
 
-/** Units of a named lot an MO can consume: those in its company's stock location and the shelves below it (null: no such lot). */
-function lotOnHand(db, productId, lotName, company) {
-  const lot = findLotByName(db, productId, lotName, company);
-  if (!lot) return null;
-  const quants = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId);
-  if (!quants.length) return Number(lot.qty) || 0;
-  const stock = defaultStockLocationId(db, company);
-  const places = stock ? childLocationIds(db, stock) : new Set();
-  return quants.filter((q) => (q.company_id ?? 1) === company && q.lot_id === lot.id && places.has(q.location_id) && read(db, 'stock.location', q.location_id)?.usage !== 'transit')
-    .reduce((sum, q) => sum + (Number(q.quantity) || 0), 0);
-}
-
 export function produce(db, mo, { allowUnderConsumption = false } = {}) {
   if (['done', 'cancel'].includes(mo.state)) throw new Error('This manufacturing order is already processed');
   const { moves, planned, producing, ratio, used } = consumption(db, mo);
   const short = underConsumed(db, mo);
   if (short.length && !allowUnderConsumption) throw new Error(`Less than the bill of materials is consumed for ${short.map((c) => read(db, 'product', c.product_id)?.name).join(', ')}; confirm to produce anyway`);
-  const needed = new Map();
-  for (const c of used) needed.set(c.product_id, (needed.get(c.product_id) ?? 0) + c.qty);
-  const missing = [...needed].map(([product_id, qty]) => ({ product_id, qty })).find((c) => {
-    const p = read(db, 'product', c.product_id);
-    return p?.type === 'goods' && freeQty(db, p.id, null, mo.id) < c.qty;
-  });
-  if (missing) throw new Error(`Not enough ${read(db, 'product', missing.product_id).name} in stock`);
-  // Consumption still refuses a shortage (it never leaves stock negative), lot by lot too: a named lot must hold what
-  // its lines take, even when other lots of the product would cover them.
-  const company = mo.company_id ?? 1;
-  const perLot = new Map();
-  for (const c of used) {
-    if (!c.lot_name || !(c.qty > 0) || read(db, 'product', c.product_id)?.type !== 'goods') continue;
-    const key = JSON.stringify([c.product_id, c.lot_name]);
-    perLot.set(key, { ...c, qty: (perLot.get(key)?.qty ?? 0) + c.qty });
-  }
-  const shortLot = [...perLot.values()].find((c) => {
-    const held = lotOnHand(db, c.product_id, c.lot_name, company);
-    return held != null && held < c.qty - 1e-8;
-  });
-  if (shortLot) throw new Error(`Not enough ${shortLot.lot_name} of ${read(db, 'product', shortLot.product_id).name} in stock`);
+  // Components are consumed like any done move (Odoo's raw moves go through stock.move._action_done): what is not on
+  // hand, of the product or of a named lot, leaves the stock negative, and stock other operations reserved is taken
+  // from them (freeTakenReservations below).
   const product = read(db, 'product', mo.product_id);
   if (product?.tracking && product.tracking !== 'none' && !mo.lot_name) throw new Error(`Set a lot/serial number for ${product.name}`);
   if (product?.tracking === 'serial' && producing !== 1) throw new Error('Serial-tracked products are produced one at a time');
@@ -173,6 +142,7 @@ export function produce(db, mo, { allowUnderConsumption = false } = {}) {
     move_raw: moves.map((m, i) => ({ ...m, to_consume: round2((Number(m.to_consume) || 0) * ratio), consumed: used[i].qty })),
     workorders: (mo.workorders ?? []).map((w) => ({ ...w, state: 'done', duration: Number(w.duration) || Number(w.duration_expected) || 0 })),
   });
+  closed = freeTakenReservations(db, closed, { company: mo.company_id ?? 1, exceptMoId: mo.id });
   if (mo.sale_id) for (const waiting of search(closed, 'stock.picking').filter((p) => p.sale_id === mo.sale_id && isShort(p) && !p.move_orig_picking_id)) closed = reservePicking(closed, waiting);
   closed = reserveArrivals(closed, mo.company_id ?? 1, finished.map((l) => ({ product_id: l.product_id, location_id: l.location_id })));
   if (producing >= planned) return { db: closed };
