@@ -1,5 +1,5 @@
 // Pure reporting helpers for Moves History (stock.picking lines) and Stock by Location (stock.quant).
-import { getActiveCompany } from '../orm.js';
+import { getActiveCompany, read } from '../orm.js';
 import { dayOf, today } from './common.js';
 import { pastRemoval } from './location-strategy.js';
 import { heldQty, quantReservationMap } from './picking.js';
@@ -263,6 +263,9 @@ export function stockByLocation(db, options = {}) {
       categoryName: categoryOf(product),
       lotId: lot?.id ?? null,
       lotName: lot?.name ?? '',
+      // Consignment: whose goods these are (Odoo stock.quant owner_id).
+      ownerId: q.owner_id ?? null,
+      ownerName: q.owner_id ? (read(db, 'res.partner', q.owner_id)?.name ?? '') : '',
       expirationDate: lot?.expiration_date || '',
       removalDate: lot?.removal_date || '',
       isExpired: expired,
@@ -282,6 +285,7 @@ function stockGroupSpec(row, groupBy) {
     case 'product': return { key: String(row.productId), label: row.productName };
     case 'category': return { key: String(row.categId ?? (row.categoryName || 'none')), label: row.categoryName || 'Undefined' };
     case 'lot': return { key: String(row.lotId ?? 'none'), label: row.lotName || 'No Lot' };
+    case 'owner': return { key: String(row.ownerId ?? 'none'), label: row.ownerName || 'No Owner' };
     default: return { key: 'all', label: '' };
   }
 }

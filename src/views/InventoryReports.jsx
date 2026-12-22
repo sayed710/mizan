@@ -223,14 +223,15 @@ export function InventoryMovesReport({ leaf, params }) {
   );
 }
 
-const STOCK_GROUPS = [['location', 'Location'], ['product', 'Product'], ['category', 'Category'], ['lot', 'Lot/Serial Number'], ['', 'None']];
-const stockHeaders = (showLot) => ['Location', 'Product', ...(showLot ? ['Lot/Serial Number', 'Expiration Date', 'Removal Date'] : []), 'On Hand', 'Reserved', 'Available', 'Unit', 'History'];
+const STOCK_GROUPS = [['location', 'Location'], ['product', 'Product'], ['category', 'Category'], ['lot', 'Lot/Serial Number'], ['owner', 'Owner'], ['', 'None']];
+const stockHeaders = (showLot, showOwner) => ['Location', 'Product', ...(showOwner ? ['Owner'] : []), ...(showLot ? ['Lot/Serial Number', 'Expiration Date', 'Removal Date'] : []), 'On Hand', 'Reserved', 'Available', 'Unit', 'History'];
 
-function StockRow({ row, showLot }) {
+function StockRow({ row, showLot, showOwner }) {
   return (
     <tr>
       <td>{row.locationName}</td>
       <td><a href={`#/inventory/products/${row.productId}`}>{row.productName}</a></td>
+      {showOwner && <td>{row.ownerName}</td>}
       {showLot && <td>{row.lotName}</td>}
       {showLot && <td>{day(row.expirationDate)}</td>}
       {showLot && <td>{day(row.removalDate)}</td>}
@@ -243,13 +244,13 @@ function StockRow({ row, showLot }) {
   );
 }
 
-function StockTable({ tableRef, rows, grouped, showLot, limit, more }) {
-  const qtyIdx = showLot ? 5 : 2;
+function StockTable({ tableRef, rows, grouped, showLot, showOwner = false, limit, more }) {
+  const qtyIdx = (showLot ? 5 : 2) + (showOwner ? 1 : 0);
   const cols = qtyIdx + 5;
-  const renderRows = (list) => list.map((r) => <StockRow key={r.id} row={r} showLot={showLot} />);
+  const renderRows = (list) => list.map((r) => <StockRow key={r.id} row={r} showLot={showLot} showOwner={showOwner} />);
   return (
     <div className="list-wrap"><table className="list report" ref={tableRef}>
-      <thead><tr>{stockHeaders(showLot).map((h, i) => <th key={h} className={i >= qtyIdx && i <= qtyIdx + 2 ? 'num' : undefined}>{t(h)}</th>)}</tr></thead>
+      <thead><tr>{stockHeaders(showLot, showOwner).map((h, i) => <th key={h} className={i >= qtyIdx && i <= qtyIdx + 2 ? 'num' : undefined}>{t(h)}</th>)}</tr></thead>
       <tbody>
         {grouped.groups ? limitedGroups(grouped.groups, limit).map(({ group: g, rows: shown }) => (
           <Fragment key={g.key}>
@@ -292,7 +293,8 @@ export function StockByLocationReport({ leaf }) {
   const grouped = useMemo(() => groupStockByLocation(rows, groupBy), [rows, groupBy]);
   const { company, companies } = printCtx(db, isPrinting);
   const showLot = inventoryFeature(db, 'group_stock_production_lot') || rows.some((r) => r.lotName);
-  const colTypes = ['text', 'text', ...(showLot ? ['text', 'date', 'date'] : []), 'quantity', 'quantity', 'quantity', 'text', 'text'];
+  const showOwner = inventoryFeature(db, 'group_stock_tracking_owner') || rows.some((r) => r.ownerId);
+  const colTypes = ['text', 'text', ...(showOwner ? ['text'] : []), ...(showLot ? ['text', 'date', 'date'] : []), 'quantity', 'quantity', 'quantity', 'text', 'text'];
 
   const controls = (
     <div className="control-panel">
@@ -302,19 +304,19 @@ export function StockByLocationReport({ leaf }) {
       <label className="inline-select">
         {t('Group By')}
         <select aria-label={t('Group By')} value={groupBy} onChange={(e) => setGroupBy(e.target.value)}>
-          {STOCK_GROUPS.map(([v, l]) => <option key={v} value={v}>{t(l)}</option>)}
+          {STOCK_GROUPS.filter(([v]) => v !== 'owner' || showOwner).map(([v, l]) => <option key={v} value={v}>{t(l)}</option>)}
         </select>
       </label>
       <span className="spacer" />
       <button type="button" className="btn sm" onClick={() => setIsPrinting(true)}>{t('Print')}</button>
-      <button type="button" className="btn sm" onClick={whole(() => exportCsvFile(tableRef.current, 'stock_by_location', 10))}>{t('Download CSV')}</button>
+      <button type="button" className="btn sm" onClick={whole(() => exportCsvFile(tableRef.current, 'stock_by_location', 10 + (showOwner ? 1 : 0)))}>{t('Download CSV')}</button>
       <button type="button" className="btn sm" onClick={whole(() => exportXlsxFile(tableRef.current, 'stock_by_location', leaf?.label || 'Locations', colTypes, db))}>{t('Export XLSX')}</button>
     </div>
   );
 
   return (
     <ReportPrintView active={isPrinting} company={company} companies={companies} title={t(leaf?.label || 'Locations')} subtitle="" controls={controls} onBack={() => setIsPrinting(false)}>
-      <StockTable tableRef={tableRef} rows={rows} grouped={grouped} showLot={showLot} limit={limit} more={more} />
+      <StockTable tableRef={tableRef} rows={rows} grouped={grouped} showLot={showLot} showOwner={showOwner} limit={limit} more={more} />
     </ReportPrintView>
   );
 }
