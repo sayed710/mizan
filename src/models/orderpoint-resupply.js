@@ -9,6 +9,7 @@ import { ruleLeadDays } from './rule-lead-days.js';
 import { quantReservationMap } from './picking.js';
 import { resupplyChain } from './resupply.js';
 import { createChain } from './warehouse.js';
+import { stepForecast } from './rule-steps.js';
 import { defaultStockLocationId } from './stock-location.js';
 import { uomForLegacy } from './uom.js';
 
@@ -69,6 +70,7 @@ export function pullOrderpoint(db, op, chain, qty, at, { supplied = false } = {}
     warehouse_id: s.warehouse_id ?? op.warehouse_id, location_id: s.location_id, location_dest_id: s.location_dest_id,
     picking_type: CODE_KIND[read(db, 'stock.picking.type', s.picking_type_id)?.code] ?? 'internal',
     ...(s.picking_type_id ? { picking_type_id: s.picking_type_id } : {}),
+    ...stepForecast(db, s),
     ...(shifted ? { scheduled_date: addDays(at, s.offset) } : {}),
     move_ids: [{ product_id: op.product_id, qty }],
   }));

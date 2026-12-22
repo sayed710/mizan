@@ -153,14 +153,16 @@ test('changing the policy of a partly reserved delivery moves it between ready a
   assert.equal(pick(write(full.db, 'stock.picking', full.id, { move_type: 'one' }), full.id).state, 'ready');
 });
 
-test('a later step holds nothing until the step before it is done, then its own goods before anyone else', () => {
+test('a later step comes only once the step before it is done, then holds its own goods before anyone else', () => {
   const e = env(10);
   let db = write(e.db, 'stock.warehouse', e.wh.id, { delivery_steps: 'pick_ship' });
   db = createOrderTransfers(db, { type: 'outgoing', origin: 'TWO', partner_id: 2, lines: [{ product_id: e.a, qty: 14 }] });
   const step = (x, origin, type) => search(x, 'stock.picking').find((p) => p.origin === origin && p.picking_type === type);
-  const [first, ship] = [step(db, 'TWO', 'internal'), step(db, 'TWO', 'outgoing')];
-  assert.deepEqual([holds(db, first.id), holds(db, ship.id)], [['ready', 10], ['waiting', 0]]);
+  const first = step(db, 'TWO', 'internal');
+  assert.deepEqual([holds(db, first.id), step(db, 'TWO', 'outgoing')], [['ready', 10], undefined]);
   db = press(db, first.id, 'Validate', { backorder: true });
+  const ship = step(db, 'TWO', 'outgoing');
+  assert.equal(ship.move_orig_picking_id, first.id);
   assert.deepEqual(holds(db, ship.id), ['ready', 10]);
   const rest = search(db, 'stock.picking').find((p) => p.backorder_id === first.id);
   assert.deepEqual(holds(db, rest.id), ['waiting', 0]);

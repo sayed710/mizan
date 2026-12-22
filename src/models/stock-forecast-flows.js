@@ -4,7 +4,7 @@ import { warehouseOfLocation } from './forecast-pool.js';
 import { childLocationIds } from './location-strategy.js';
 import { componentMoves } from './orderpoint-forecast.js';
 import { heldQty } from './picking.js';
-import { lineDestination } from './putaway.js';
+import { forecastDestination } from './putaway.js';
 import { defaultStockLocationId } from './stock-location.js';
 
 const EPS = 1e-8;
@@ -50,7 +50,7 @@ export function forecastScope(db, company, warehouseId = null, locationIds = nul
 /** 1 for a transfer line that brings goods into the scope, -1 for one that takes them out, 0 for any other. */
 export function boundarySign(picking, line, scope) {
   const fromId = line.location_id ?? picking.location_id ?? null;
-  const toId = lineDestination(picking, line);
+  const toId = forecastDestination(picking, line);
   const fromIn = fromId ? scope.places.has(fromId) : scope.holdsMain && ['outgoing', 'internal'].includes(picking.picking_type);
   const toIn = toId ? scope.places.has(toId) : scope.holdsMain && ['incoming', 'internal'].includes(picking.picking_type);
   return Number(toIn) - Number(fromIn);
@@ -113,7 +113,7 @@ function collectPickingFlows(db, productId, company, scope, demands, supplies) {
       const sign = boundarySign(p, m, scope);
       const from = m.location_id ?? p.location_id ?? mainStock;
       const fromWarehouse = warehouseOfLocation(db, from);
-      const toWarehouse = warehouseOfLocation(db, lineDestination(p, m));
+      const toWarehouse = warehouseOfLocation(db, forecastDestination(p, m));
       // Goods on their way between two warehouses leave one and arrive in the other.
       const between = !scope.warehouseId && !sign && fromWarehouse && toWarehouse && fromWarehouse !== toWarehouse;
       if (!sign && !between) return;

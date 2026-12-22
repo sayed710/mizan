@@ -712,18 +712,21 @@ test('a multi-step warehouse counts each routed delivery and receipt once, at th
   const made = (before, after) => search(after, 'stock.picking').filter((p) => !read(before, 'stock.picking', p.id)).sort((a, b) => a.id - b.id);
 
   const bought = createOrderTransfers(db, { type: 'incoming', origin: 'IN', lines: [{ product_id: prodId, qty: 10 }] });
-  const [receipt, storage] = made(db, bought);
-  assert.equal(getForecast(bought, rule(bought)), 10);
+  const [receipt, ...later] = made(db, bought);
+  assert.deepEqual(later, [], 'the storage step is pushed once the receipt is done');
+  assert.equal(getForecast(bought, rule(bought)), 10, 'the receipt brings its goods to the stock: its forecasted location');
   const received = validate(bought, receipt.id);
   assert.deepEqual([getOnHand(received, rule(received)), getForecast(received, rule(received))], [0, 10], 'still in Input');
+  const [storage] = made(bought, received);
   const stored = validate(received, storage.id);
   assert.deepEqual([getOnHand(stored, rule(stored)), getForecast(stored, rule(stored))], [10, 10]);
 
   const sold = createOrderTransfers(stored, { type: 'outgoing', origin: 'OUT', lines: [{ product_id: prodId, qty: 6 }] });
-  const [pick, ship] = made(stored, sold);
+  const [pick] = made(stored, sold);
   assert.equal(getForecast(sold, rule(sold)), 4);
   const picked = validate(sold, pick.id);
   assert.deepEqual([getOnHand(picked, rule(picked)), getForecast(picked, rule(picked))], [4, 4], 'the goods left the stock once');
+  const [ship] = made(sold, picked);
   const shipped = validate(picked, ship.id);
   assert.equal(getForecast(shipped, rule(shipped)), 4);
   assert.equal(opField(shipped, op.id, 'qty_to_order'), 0);

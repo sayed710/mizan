@@ -6,6 +6,7 @@ import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { addDays, today } from './models/common.js';
 import { companyRouteId } from './models/orderpoint-route.js';
+import { createChain } from './models/warehouse.js';
 
 const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
 const ADMIN = { isAdmin: true, login: 'admin', author: 'Admin' };
@@ -17,6 +18,29 @@ const sync = (base, next, user = CLERK) => applyDiff(base, diffDb(base, next), u
 const pickings = (db, id) => search(db, 'stock.picking').filter((p) => p.purchase_id === id);
 const field = (db, id, name) => models['purchase.order'].fields[name].compute(read(db, 'purchase.order', id), db);
 const filter = (id) => models['purchase.order'].filters.flat().find((f) => f.id === id);
+/**
+ * A warehouse whose receipts are planned as Mizan planned them before push steps waited for the step before: every step
+ * made up front, waiting (the planner's fixed path, with the reception route's push rules archived). Transfers made that
+ * way keep working as they were made: these tests follow their later steps.
+ */
+const upFront = (db, warehouseId) => {
+  const wh = read(db, 'stock.warehouse', warehouseId);
+  return search(db, 'stock.rule').filter((r) => r.route_id === wh.reception_route_id && r.action === 'push').reduce((acc, r) => write(acc, 'stock.rule', r.id, { active: false }), db);
+};
+/**
+ * Confirm an order as Mizan confirmed it before push steps waited for the step before: its receipt and, waiting for
+ * it, the step that stores the goods (as the planner made it, carrying the receipt's moves and date).
+ */
+const confirmUpFront = (db, po) => {
+  let next = run(db, 'purchase.order', po, 'Confirm Order');
+  for (const receipt of pickings(next, po).filter((p) => p.picking_type === 'incoming')) {
+    const wh = read(next, 'stock.warehouse', receipt.warehouse_id);
+    next = createChain(next, [{ warehouse_id: wh.id, location_id: receipt.location_dest_id, location_dest_id: wh.lot_stock_id, picking_type: 'internal',
+      picking_type_id: wh.store_type_id, move_ids: receipt.move_ids.map(({ quantity: _q, ...m }) => m) }],
+    { partner_id: receipt.partner_id, origin: receipt.origin, purchase_id: po, scheduled_date: receipt.scheduled_date, company_id: receipt.company_id ?? 1 }, receipt.id);
+  }
+  return next;
+};
 
 function setup(order = {}) {
   const start = seed();
@@ -538,7 +562,7 @@ test("a two-step receipt's backorder and its new internal step are scheduled on 
   let { start, db, po, early, late } = twoLineOrder();
   db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
   let base = db = sync(start, db, ADMIN);
-  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = confirmUpFront(db, po);
   base = db = sync(base, db);
   const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
   const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
@@ -619,7 +643,9 @@ test('replenishment prices and plans a quote from the same company vendor line',
 
 const buyOnOrder = (saleLines = [{ product_id: 4, qty: 5, price_unit: 35, tax: 0 }], steps = 'one_step') => {
   let db = write(seed(), 'product', 4, { route: 'mto_buy', vendor_id: 2 });
-  db = write(db, 'stock.warehouse', search(db, 'stock.warehouse').find((w) => w.code === 'WH').id, { reception_steps: steps });
+  const whId = search(db, 'stock.warehouse').find((w) => w.code === 'WH').id;
+  db = write(db, 'stock.warehouse', whId, { reception_steps: steps });
+  if (steps !== 'one_step') db = upFront(db, whId);
   const sale = create(db, 'sale.order', { partner_id: 1, order_line: saleLines });
   db = models['sale.order'].form.buttons.find((b) => b.label === 'Confirm').run(sale.db, read(sale.db, 'sale.order', sale.id)).db;
   const rfq = search(db, 'purchase.order').find((p) => p.sale_id === sale.id);
@@ -751,7 +777,7 @@ test("a reschedule of a waiting internal step survives a partial receipt, on bot
   let { start, db, po } = twoLineOrder();
   db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
   let base = db = sync(start, db, ADMIN);
-  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = confirmUpFront(db, po);
   const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
   const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
   const moved = addDays(today(), 30);
@@ -852,7 +878,7 @@ test("a routed backorder step is scheduled on an undated move's own step date wh
   db = write(db, 'purchase.order', po, { order_line: [...first, { product_id: goods, qty: 3, price_unit: 41, tax: 0, date_planned: late }] });
   db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
   let base = db = sync(start, db, ADMIN);
-  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = confirmUpFront(db, po);
   const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
   const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
   const soon = addDays(today(), 5);
@@ -876,7 +902,7 @@ test('splitting one order line into lots: each released and backorder move keeps
   db = write(db, 'product', goods, { tracking: 'lot' });
   db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
   let base = db = sync(start, db, ADMIN);
-  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = confirmUpFront(db, po);
   const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
   const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
   const [move] = input.move_ids;
@@ -902,7 +928,7 @@ const lotSplit = (stockLots, reschedule) => {
   db = write(db, 'product', goods, { tracking: 'lot' });
   db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
   const base = db = sync(start, db, ADMIN);
-  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = confirmUpFront(db, po);
   const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
   const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
   const [move] = input.move_ids;

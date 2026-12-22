@@ -156,6 +156,14 @@ test('U3: Split moves zero-quantity line whole, splits twice, and works with lot
   assert.equal(split2.state, 'ready');
 });
 
+/**
+ * A warehouse whose deliveries are planned with every step up front, as Mizan planned them before push steps waited for
+ * the step before (the planner's fixed path, the delivery route's push rules archived): their later steps exist, wait
+ * and can be split. Transfers made that way keep working as they were made.
+ */
+const upFront = (db, wh) => search(db, 'stock.rule').filter((r) => r.route_id === read(db, 'stock.warehouse', wh.id).delivery_route_id && r.action === 'push')
+  .reduce((acc, r) => write(acc, 'stock.rule', r.id, { active: false }), db);
+
 test('Lifecycle: split of sale delivery, purchase receipt (then bill), and 2-step delivery pick', () => {
   let db = ensureMainWarehouse(seed());
   const prod = goods(db);
@@ -193,17 +201,19 @@ test('Lifecycle: split of sale delivery, purchase receipt (then bill), and 2-ste
   const so2 = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: prod.id, qty: 3, price_unit: 50, tax: 0 }] });
   db = run(so2.db, 'sale.order', so2.id, 'Confirm');
   const pick1 = search(db, 'stock.picking').find((p) => p.sale_id === so2.id && p.picking_type === 'internal');
-  const ship1 = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === pick1.id);
   db = write(db, 'stock.picking', pick1.id, { move_ids: pick1.move_ids.map((m) => ({ ...m, quantity: 1 })) });
   db = run(db, 'stock.picking', pick1.id, 'Split');
   const pick2 = search(db, 'stock.picking').find((p) => p.backorder_id === pick1.id);
-  const ship2 = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === pick2.id);
-  assert.ok(ship2);
-  assert.equal(read(db, 'stock.picking', ship1.id).move_ids[0].qty, 1);
-  assert.equal(ship2.move_ids[0].qty, 2);
+  assert.equal(read(db, 'stock.picking', pick1.id).move_ids[0].qty, 1);
+  assert.equal(pick2.move_ids[0].qty, 2);
+  // Each part pushes its own ship step once validated.
   db = run(db, 'stock.picking', pick1.id, 'Validate');
+  const ship1 = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === pick1.id);
+  assert.equal(ship1.move_ids[0].qty, 1);
   db = run(db, 'stock.picking', ship1.id, 'Validate');
   db = run(db, 'stock.picking', pick2.id, 'Validate');
+  const ship2 = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === pick2.id);
+  assert.equal(ship2.move_ids[0].qty, 2);
   db = run(db, 'stock.picking', ship2.id, 'Validate');
   assert.equal(read(db, 'sale.order', so2.id).order_line[0].qty_delivered, 3);
 });
@@ -467,7 +477,7 @@ test('splitting a step divides every transfer that waits for it, lot by lot', ()
   let db = ensureMainWarehouse(seed());
   const p = stockProduct(db, { name: 'Branches', qty: 10 });
   const wh = search(p.db, 'stock.warehouse').find((w) => w.code === 'WH');
-  db = write(p.db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' });
+  db = upFront(write(p.db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' }), wh);
   const so = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: p.id, qty: 5, price_unit: 10, tax: 0 }] });
   db = run(so.db, 'sale.order', so.id, 'Confirm');
   const pick = search(db, 'stock.picking').find((x) => x.sale_id === so.id && x.picking_type === 'internal');
@@ -519,7 +529,7 @@ test('a draft return has no exchange, whoever sends it', () => {
 test('a pick validated short without a backorder cancels the waiting delivery that gets nothing', () => {
   const p = stockProduct(ensureMainWarehouse(seed()), { name: 'Short', qty: 10 });
   const wh = search(p.db, 'stock.warehouse').find((w) => w.code === 'WH');
-  let db = write(p.db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' });
+  let db = upFront(write(p.db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' }), wh);
   const so = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: p.id, qty: 5, price_unit: 10, tax: 0 }] });
   db = run(so.db, 'sale.order', so.id, 'Confirm');
   const typed = (id, quantity) => write(db, 'stock.picking', id, { move_ids: read(db, 'stock.picking', id).move_ids.map((m) => ({ ...m, quantity })) });
@@ -537,7 +547,7 @@ test('a wave that takes one line of a pick moves every delivery part waiting for
   const a = stockProduct(db, { name: 'Wave A' });
   const b = stockProduct(a.db, { name: 'Wave B' });
   const wh = search(b.db, 'stock.warehouse').find((w) => w.code === 'WH');
-  db = write(b.db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' });
+  db = upFront(write(b.db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' }), wh);
   const so = create(db, 'sale.order', { partner_id: 1, order_line: [a, b].map((p) => ({ product_id: p.id, qty: 5, price_unit: 10, tax: 0 })) });
   db = run(so.db, 'sale.order', so.id, 'Confirm');
   const pick = search(db, 'stock.picking').find((x) => x.sale_id === so.id && x.picking_type === 'internal');

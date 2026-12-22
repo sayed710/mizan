@@ -386,8 +386,9 @@ test('Part 3b: Quants (place/lot/package), PO/SO lines, returns, and refusals', 
   const rPo = create(rDb, 'purchase.order', { partner_id: vendor.id, warehouse_id: wh.id, order_line: [{ product_id: rProd.id, qty: 10, price_unit: 10 }] });
   rDb = run(rPo.db, 'purchase.order', rPo.id, 'Confirm Order');
   const step1 = search(rDb, 'stock.picking').find((p) => p.purchase_id === rPo.id && !p.move_orig_picking_id);
-  const step2 = search(rDb, 'stock.picking').find((p) => p.move_orig_picking_id === step1.id);
   rDb = validateWarehousePicking(rDb, step1);
+  // The storage step is pushed from the done receipt.
+  const step2 = search(rDb, 'stock.picking').find((p) => p.move_orig_picking_id === step1.id);
   assert.equal(read(rDb, 'stock.picking', step2.id).state, 'ready');
   // Correct step1 10 -> 12 while step2 is ready -> step2 demand becomes 12
   rDb = correctDoneQuantities(rDb, read(rDb, 'stock.picking', step1.id), [12]);

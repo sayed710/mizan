@@ -21,7 +21,7 @@ export const routeRules = (db, routeId, { includeArchived = false } = {}) => all
 
 
 /** A location and its parents, nearest first. */
-function locationChain(db, locationId) {
+export function locationChain(db, locationId) {
   const chain = [];
   for (let loc = locationId && read(db, 'stock.location', locationId); loc && !chain.includes(loc.id); loc = loc.parent_id && read(db, 'stock.location', loc.parent_id)) chain.push(loc.id);
   return chain;

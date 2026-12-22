@@ -6405,6 +6405,7 @@ const ar = {
   "Take From Stock: the products will be taken from the available stock of the source location.\nTrigger Another Rule: the system will try to find a stock rule to bring the products in the source location. The available stock will be ignored.\nTake From Stock, if Unavailable, Trigger Another Rule: the products will be taken from the available stock of the source location.If there is no stock available, the system will try to find a  rule to bring the products in the source location.": "الأخذ من المخزون: تؤخذ المنتجات من المخزون المتاح في موقع المصدر.\nتشغيل قاعدة أخرى: يبحث النظام عن قاعدة مخزون تجلب المنتجات إلى موقع المصدر، مع تجاهل المخزون المتاح.\nالأخذ من المخزون، وإن لم يتوفر تشغيل قاعدة أخرى: تؤخذ المنتجات من المخزون المتاح في موقع المصدر، وإن لم يتوفر مخزون يبحث النظام عن قاعدة تجلبها إلى موقع المصدر.",
   "The 'Manual Operation' value will create a stock move after the current one. With 'Automatic No Step Added', the location is replaced in the original move.": "تُنشئ القيمة 'عملية يدوية' حركة مخزون بعد الحركة الحالية. ومع 'تلقائي دون إضافة خطوة' يُستبدل الموقع في الحركة الأصلية.",
   "When set to True the destination location of the stock.move will be the rule.Otherwise, it takes it from the picking type.": "عند التفعيل يكون موقع وجهة حركة المخزون هو موقع القاعدة، وإلا يؤخذ من نوع العملية.",
+  'Forecasted Location': 'الموقع المتوقع',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
