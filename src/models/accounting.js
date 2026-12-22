@@ -1848,7 +1848,7 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
     const noEntryName = draftName && draftName !== '/' ? draftName : nextName(db, 'account.payment', `P${journal.code}/${date.slice(0, 4)}/`);
     const record = { state: 'posted', company_id: companyId, currency_id: isForeignPayment ? payCurrId : (r.currency_id ?? null), move_id: null, outstanding_account_id: null, journal_id: via.id, ...(methodLineId ? { payment_method_line_id: methodLineId } : {}), invoice_id: r.id, partner_id: r.partner_id, amount: enteredTotal, unapplied: 0, date, payment_type: sale ? 'inbound' : 'outbound', partner_type: isPurchase(r) ? 'supplier' : 'customer', memo: memo !== undefined ? memo : (r.name || ''), withhold: 'payment', withholding_line_ids: [], name: noEntryName, ...(checkNumber != null ? { check_number: checkNumber } : {}), ...(recipientBankId ? { partner_bank_id: recipientBankId } : {}) };
     const saved = paymentId ? write(db, 'account.payment', paymentId, record) : create(db, 'account.payment', record).db;
-    return postNote(saved, 'account.move', id, `Payment ${noEntryName} of ${money(enteredTotal)} registered without a journal entry`);
+    return postNote(saved, 'account.move', id, `Payment ${noEntryName} of ${documentMoney(db, record, enteredTotal)} registered without a journal entry`);
   }
   const outstanding = withholdOnly || directBank || liquidityAccountId ? null : outstandingAccount(db, journal, companyId, sale, methodLineId);
   const liquidity = withholdOnly ? null : (liquidityAccountId ?? outstanding ?? via.accountId);
