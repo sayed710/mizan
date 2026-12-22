@@ -38,7 +38,7 @@ test('producing part of an MO consumes proportionally and leaves a confirmed bac
   assert.equal(search(all.db, 'mrp.production').filter((m) => m.backorder_of === rest.id).length, 0);
 });
 
-test('scrap writes stock off at cost with a balanced entry, and refuses more than on hand', () => {
+test('scrap writes stock off at cost with a balanced entry, and asks before scrapping more than on hand', () => {
   const { db, b } = setup();
   const sc = create(db, 'stock.scrap', { product_id: b, scrap_qty: 3, reason: 'Damaged' });
   const done = validateScrap(sc.db, read(sc.db, 'stock.scrap', sc.id));
@@ -49,8 +49,10 @@ test('scrap writes stock off at cost with a balanced entry, and refuses more tha
   assert.ok(isBalanced(entry.line_ids));
   assert.equal(entry.line_ids.find((l) => l.credit).account_id, accountId(done, '110100'));
   assert.throws(() => validateScrap(done, s), /already done/);
+  // Odoo's Insufficient Quantity To Scrap warning: declined, the draft stays; confirmed, the stock goes negative.
   const big = create(db, 'stock.scrap', { product_id: b, scrap_qty: 1000 });
-  assert.throws(() => validateScrap(big.db, read(big.db, 'stock.scrap', big.id)), /in stock/);
+  assert.equal(read(validateScrap(big.db, read(big.db, 'stock.scrap', big.id), undefined, { confirmInsufficient: false }), 'stock.scrap', big.id).state, 'draft');
+  assert.equal(read(validateScrap(big.db, read(big.db, 'stock.scrap', big.id), undefined, { confirmInsufficient: true }), 'product', b).qty_available, -900);
 });
 
 test('scrap action records a virtual Scrap destination without appearing in deliveries', () => {

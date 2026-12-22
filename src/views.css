@@ -375,7 +375,7 @@ html[dir='rtl'] .tooltip { transform: translate(50%, calc(-100% - 10px)); }
   border-radius: 0;
 }
 html[dir='rtl'] .ribbon { transform: rotate(-45deg); }
-.ribbon-paid, .ribbon-received { background: var(--success); }
+.ribbon-paid, .ribbon-received, .ribbon-in-payment { background: var(--success); }
 .ribbon-partial { background: var(--warn); }
 .totals { margin: 16px 0 0; margin-inline-start: auto; width: min(320px, 100%); display: flex; flex-direction: column; gap: 4px; }
 .totals div { display: flex; justify-content: space-between; gap: 16px; }
