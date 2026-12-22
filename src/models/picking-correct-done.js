@@ -3,7 +3,7 @@ import { getActiveCompany, postNote, read, setActiveCompany, write } from '../or
 import { round } from '../money.js';
 import { currentActor, employeeFor } from './actor.js';
 import { today } from './common.js';
-import { findLotByName, lotStockQuantity, resolveLotId } from './lot-valuation.js';
+import { findLotByName, resolveLotId } from './lot-valuation.js';
 import { doneQty } from './picking.js';
 import {
   CORRECTABLE_TYPES, checkChangesAllowed, checkTransferEligible, lotNameOf, updateNextSteps, updateOrderQuantities,
@@ -14,7 +14,7 @@ import { transferQuants } from './quant.js';
 import { moveStock } from './sales.js';
 import { defaultStockLocationId } from './stock-location.js';
 import {
-  addLayer, consume, costMethod, layers, ownedQuantity, prepare, settleCost, stockQuantity, valueOf, writeCost,
+  addLayer, averageAfterIn, consume, costMethod, layers, ownedQuantity, prepare, settleCost, valueOf, writeCost,
 } from './valuation.js';
 
 const EPS = 1e-8;
@@ -70,9 +70,10 @@ function updateLotQuantity(db, p, move, compId, signedDelta) {
   const lot = move.lot_id ? read(db, 'stock.lot', move.lot_id) : findLotByName(db, p.id, name, compId);
   if (!lot) return db;
   const qty = (Number(lot.qty) || 0) + signedDelta;
-  if (qty < -EPS) throw new Error(`Lot ${name} has only ${lot.qty} units`);
+  // As at validation, a lot may go negative and a serial number no further than -1.
+  if (p.tracking === 'serial' && qty < -1 - EPS) throw new Error(`Serial ${name} is already out of stock`);
   if (p.tracking === 'serial' && qty > 1 + EPS) throw new Error(`Serial ${name} is already in stock`);
-  return write(db, 'stock.lot', lot.id, { qty: Math.max(0, qty) });
+  return write(db, 'stock.lot', lot.id, { qty: Math.abs(qty) < EPS ? 0 : qty });
 }
 
 function stockLineFor(db, picking, move, qty, compId, sign) {
@@ -102,10 +103,7 @@ function receiptIncrease(db, picking, change, { date, compId, lotId, method, des
   const cost = method === 'standard' ? stdCost : (firstIn ? (Number(firstIn.unit_cost) || 0) : stdCost);
   const value = round(qty * cost);
   let next = db;
-  if (method === 'average' && !p.lot_valuated) {
-    const owned = ownedQuantity(next, p, compId);
-    next = writeCost(next, p.id, (valueOf(layers(next, p.id, compId)) + value) / (owned + qty));
-  }
+  if (method === 'average' && !p.lot_valuated) next = writeCost(next, p.id, averageAfterIn(next, p, compId, value, qty));
   const sl = stockLineFor(next, picking, move, qty, compId, 1);
   next = moveStock(next, [{ ...sl, ...(lotId != null ? { lot_id: lotId } : {}) }], 1);
   next = updateLotQuantity(next, p, move, compId, qty);
@@ -118,12 +116,17 @@ function receiptIncrease(db, picking, change, { date, compId, lotId, method, des
   return settleCost(next, p.id, lotId, compId, method);
 }
 
+/** The units an outgoing correction took beyond the stock on hand stay open on its layer, at the value they left with. */
+function openShortfall(used, extra = 0) {
+  if (!(used?.shortQty > EPS)) return {};
+  return { remaining_qty: -used.shortQty, remaining_value: -round(used.shortValue + extra) };
+}
+
 function receiptDecrease(db, picking, change, { date, compId, lotId, method, desc, role }, { ownIn, stdCost, effCost }) {
   const { move, product: p, delta } = change;
   const qty = Math.abs(delta);
-  const avail = lotId != null ? lotStockQuantity(db, p, compId, lotId) : stockQuantity(db, p, compId);
-  if (qty > avail + EPS) throw new Error('Not enough stock to deliver');
-  let next = db, left = qty, value = 0;
+  // Taking back more than is on hand leaves the stock negative, as a delivery would (Odoo 20).
+  let next = db, left = qty, value = 0, short = {};
   for (const l of ownIn.filter((l) => l.remaining_qty > EPS).sort((a, b) => a.id - b.id)) {
     if (left <= EPS) break;
     const take = Math.min(left, l.remaining_qty);
@@ -136,6 +139,7 @@ function receiptDecrease(db, picking, change, { date, compId, lotId, method, des
     const used = consume(next, p.id, left, method, compId, lotId);
     next = used.db;
     value += used.value;
+    short = used;
   }
   const finalVal = method === 'standard' ? round(qty * stdCost) : round(value);
   const sl = stockLineFor(next, picking, move, qty, compId, 1);
@@ -147,7 +151,7 @@ function receiptDecrease(db, picking, change, { date, compId, lotId, method, des
   }
   next = addLayer(next, {
     product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), date, reference: picking.name, description: desc,
-    quantity: -qty, unit_cost: qty ? finalVal / qty : 0, value: -finalVal,
+    quantity: -qty, unit_cost: qty ? finalVal / qty : 0, value: -finalVal, ...openShortfall(short, finalVal - value),
     price_difference: method === 'standard' ? -(round(qty * effCost) - finalVal) : 0,
     kind: 'out', picking_id: picking.id, picking_line: change.idx, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
   }, role);
@@ -176,7 +180,7 @@ function applyDeliveryCorrection(db, picking, change, { date, compId, lotId, met
     next = updateLotQuantity(next, p, move, compId, -qty);
     next = addLayer(next, {
       product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), date, reference: picking.name, description: desc,
-      quantity: -qty, unit_cost: used.value / qty, value: -used.value,
+      quantity: -qty, unit_cost: used.value / qty, value: -used.value, ...openShortfall(used),
       kind: 'out', picking_id: picking.id, picking_line: change.idx, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
     }, role);
     return settleCost(next, p.id, lotId, compId, method);
@@ -188,10 +192,7 @@ function applyDeliveryCorrection(db, picking, change, { date, compId, lotId, met
   const cost = method === 'standard' ? stdCost : (netQty > EPS ? netVal / netQty : stdCost);
   const value = round(qty * cost);
   let next = db;
-  if (method === 'average' && !p.lot_valuated) {
-    const owned = ownedQuantity(next, p, compId);
-    next = writeCost(next, p.id, (valueOf(layers(next, p.id, compId)) + value) / (owned + qty));
-  }
+  if (method === 'average' && !p.lot_valuated) next = writeCost(next, p.id, averageAfterIn(next, p, compId, value, qty));
   const sl = stockLineFor(next, picking, move, qty, compId, -1);
   next = moveStock(next, [{ ...sl, ...(lotId != null ? { lot_id: lotId } : {}) }], 1);
   next = updateLotQuantity(next, p, move, compId, qty);
