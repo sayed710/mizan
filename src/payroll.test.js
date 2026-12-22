@@ -72,15 +72,16 @@ test('bracket rules calculate progressive annual tax and return the monthly dedu
 });
 
 test('payslip compute passes worked days and inputs to the new salary rule types', () => {
+  const base = seed();
+  const taxPayable = search(base, 'account.account').find((a) => a.code === '250100').id;
   const rules = [
     { sequence: 1, code: 'BASIC', name: 'Basic', category: 'basic', amount_type: 'prorata' },
     { sequence: 2, code: 'BONUS', name: 'Bonus', category: 'allowance', amount_type: 'input', base: 'BONUS' },
     { sequence: 3, code: 'OT', name: 'Overtime', category: 'allowance', amount_type: 'overtime', value: 1.5 },
     { sequence: 4, code: 'GROSS', name: 'Gross', category: 'gross', amount_type: 'wage' },
-    { sequence: 5, code: 'TAX', name: 'Tax', category: 'deduction', amount_type: 'brackets', base: 'GROSS', brackets: '0-40000:0;40000-55000:10;55000-70000:15;70000-:20', account: '250100' },
+    { sequence: 5, code: 'TAX', name: 'Tax', category: 'deduction', amount_type: 'brackets', base: 'GROSS', brackets: '0-40000:0;40000-55000:10;55000-70000:15;70000-:20', account_credit_id: taxPayable },
     { sequence: 6, code: 'NET', name: 'Net', category: 'net', amount_type: 'wage' },
   ];
-  const base = seed();
   const { db: withStructure, id: structureId } = create(base, 'hr.payroll.structure', { name: 'Parity Structure', rules });
   const { db: withContract } = create(withStructure, 'hr.contract', {
     name: 'Parity Contract', employee_id: 1, structure_id: structureId, wage: 5000, state: 'running', date_start: '2000-01-01', work_days: '0,1,2,3,4',

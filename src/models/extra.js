@@ -363,6 +363,8 @@ export const extraModels = {
       billing_invoiced: { type: 'boolean', label: 'Invoiced', readonly: true, compute: (r, db) => billedRental(db, r) },
       legacy_billing_review: { type: 'boolean', label: 'Legacy Billing Needs Review', readonly: true },
       legacy_billing_review_note: { type: 'text', label: 'Legacy Billing Review Note', readonly: true },
+      // Audit trail of the counters the legacy billing review replaced.
+      legacy_billing_before_review: { type: 'json', label: 'Billing Before Review', readonly: true, hidden: true },
     },
     defaults: (id) => ({ name: 'R' + pad(id), qty: 1, state: 'quotation', pickup_date: today(), return_date: addDays(today(), 3), price_per_day: 0, late_fee_factor: 1.5, deposit: 0, invoiced: false }),
     filters: [
