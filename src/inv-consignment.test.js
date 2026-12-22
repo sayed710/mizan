@@ -196,6 +196,7 @@ test('owner fields are hidden while the setting is off', () => {
   const on = applyInventoryFeatureSettings(off, { group_stock_tracking_owner: true });
   assert.equal(fields.owner_id.hideWhen({ picking_type: 'incoming' }, on), false);
   assert.equal(fields.owner_id.hideWhen({ picking_type: 'outgoing' }, on), true, 'Assign Owner shows on receipts, as in Odoo');
+  assert.ok(models['stock.picking'].form.groups.flat().includes('owner_id'), 'the transfer form shows Assign Owner');
   assert.equal(models['stock.quant'].fields.owner_id.hideColumnWhen(off, []), true);
   assert.equal(models['stock.quant'].fields.owner_id.groupByWhen(on), true);
   const columns = (db, type) => fields.move_ids.columnsFor({ picking_type: type, move_ids: [] }, db).map(([k]) => k);

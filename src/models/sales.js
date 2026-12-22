@@ -908,7 +908,7 @@ export const salesModels = {
       ],
       title: 'name',
       warnings: (r, db) => pickingInstructions(db, r),
-      groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'priority', 'move_type', 'carrier_id', 'carrier_tracking_ref', 'delivery_email', 'delivery_sms', 'backorder_id', 'return_of']],
+      groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'owner_id', 'priority', 'move_type', 'carrier_id', 'carrier_tracking_ref', 'delivery_email', 'delivery_sms', 'backorder_id', 'return_of']],
       tabs: [{ label: 'Operations', fields: ['move_ids'] }, { label: 'Note', fields: ['note'] }],
       ribbon: (r) => (r.state === 'waiting' ? (r.display_state === 'waiting_another' ? 'Waiting Another Operation' : 'Waiting') : null),
       chatter: true,
