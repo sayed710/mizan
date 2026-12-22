@@ -271,15 +271,15 @@ export function correctLotValuatedMethodChange(db, productId, fromMethod, { date
       const lotCost = to === 'standard' ? lotPrice : (newLotQty > 1e-8 ? target / newLotQty : lot?.cost ?? 0);
       if (lot) next = setLotCost(next, lotId, lotCost);
       const diff = round(target - lotRemVal);
-      if (diff) changes.push({ company, lot_id: lotId, value: diff, unit_cost: lotCost });
+      if (diff) changes.push({ company, lot_id: lotId, value: diff, unit_cost: lotCost, figures: ops.costChange(newLotQty, lotRemVal, target, lotCost) });
     }
   }
   const cost = to === 'standard' ? productPrice : round(totals('remaining_value')) / totals('remaining_qty');
   next = ops.writeCost(next, productId, cost);
-  for (const { company, lot_id, value, unit_cost } of changes) {
+  for (const { company, lot_id, value, unit_cost, figures } of changes) {
     next = ops.addLayer(next, {
       product_id: productId, lot_id, date, quantity: 0, unit_cost, value, method_change: true,
-      description: `Costing method changed from ${fromMethod} to ${to}`, kind: 'revaluation', company_id: company,
+      description: `Costing method changed from ${fromMethod} to ${to}`, kind: 'revaluation', company_id: company, ...figures,
     });
   }
   return next;
