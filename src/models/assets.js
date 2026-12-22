@@ -1737,17 +1737,20 @@ export function assetStepCents(db, asset) {
 /** Partial-period depreciation cents derived from the next pending line and its own active period `[start, line.date]`. */
 export function partialDepreciationCents(asset, date, stepCents = 1) {
   if (asset.method === 'no_depreciation') return 0;
-  const computation = assetProrataComputation(asset);
-  if (computation === 'none') return 0;
+  // Odoo measures a No Prorata partial period the constant-periods way, from the start of that period.
+  const noProrata = assetProrataComputation(asset) === 'none';
+  const computation = noProrata ? 'constant_periods' : assetProrataComputation(asset);
   const cutoff = partialCutoff(asset, date);
   if (!cutoff) return 0;
   if ((asset.depreciation_ids ?? []).some((l) => l.date === cutoff)) return 0;
   const remaining = remainingDepreciableCents(asset);
   if (!(remaining > 0)) return 0;
   const posted = (asset.depreciation_ids ?? []).filter((l) => l.posted);
-  const start = posted.length ? addDays(posted.at(-1).date, 1) : (asset.prorata_date || asset.acquisition_date);
-  if (!start || cutoff < start) return 0;
   const nextLine = (asset.depreciation_ids ?? []).find((l) => !l.posted);
+  // A No Prorata schedule starts on its period start (Odoo's prorata date); a resume may shift board dates, not that start.
+  const firstStart = asset.prorata_date || (noProrata ? defaultProrataDate(asset.acquisition_date, asset.method_period, 'none') : asset.acquisition_date);
+  const start = posted.length ? addDays(posted.at(-1).date, 1) : firstStart;
+  if (!start || cutoff < start) return 0;
   if (!nextLine || cutoff >= nextLine.date) return 0;
   const earnEnd = dailyEarningEnd(asset);
   // A revised schedule no longer ends where the original life did; an end before this period is not its end.

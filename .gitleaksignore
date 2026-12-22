@@ -1,3 +1,5 @@
 # fake test fixtures in server/vendorBillMail.test.js; history cannot be rewritten
 7f417938b8a66b1b89e56c7fa01fa30cc930d312:server/vendorBillMail.test.js:generic-api-key:259
 7f417938b8a66b1b89e56c7fa01fa30cc930d312:server/vendorBillMail.test.js:generic-api-key:390
+# fake Flick API key in server/flick-submit.test.js (renamed since); history is shared on the PR
+e086975015c415499a29777526c7045c5cf5de22:server/flick-submit.test.js:generic-api-key:22
