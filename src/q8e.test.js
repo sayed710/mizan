@@ -51,8 +51,8 @@ test('Qodo 27: a branch view keeps the payment term its invoice was issued with'
   const branch = createCompany(db, { name: 'Q8E branch', parent_id: 1, currency_id: read(db, 'res.company', 1).currency_id });
   db = branch.db;
   const term = search(db, 'account.payment.term').find((t) => (t.company_id ?? 1) === 1 && t.company_id);
-  const termId = term?.id ?? create(db, 'account.payment.term', { name: 'Company 1 term', company_id: 1, line_ids: [{ value: 'balance', days: 30 }] }).id;
-  if (!term) db = create(db, 'account.payment.term', { name: 'Company 1 term', company_id: 1, line_ids: [{ value: 'balance', days: 30 }] }).db;
+  const termId = term?.id ?? create(db, 'account.payment.term', { name: 'Company 1 term', company_id: 1, line_ids: [{ value: 100, value_type: 'balance', nb_days: 30, delay_type: 'days_after' }] }).id;
+  if (!term) db = create(db, 'account.payment.term', { name: 'Company 1 term', company_id: 1, line_ids: [{ value: 100, value_type: 'balance', nb_days: 30, delay_type: 'days_after' }] }).db;
   const legacy = invoice(db, { company_id: branch.id });
   db = force(legacy.db, 'account.move', legacy.id, { invoice_payment_term_id: termId });
   const view = companyViewDb({ ...db, settings: { ...db.settings, current_company_id: branch.id, allowed_company_ids: [branch.id] } });

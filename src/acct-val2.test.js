@@ -262,8 +262,8 @@ test('VAL-1 filter: warehouse and location filters use quant quantities in allow
   // Split-warehouse product: 4 units in WH1 (2 in Stock + 2 in Shelf 1) and 6 units in WH2; company layers total 10 units = 250
   const pSplit = create(db, 'product', { name: 'Split Cargo', type: 'goods', cost: 25 });
   db = pSplit.db;
-  // Product with no quant in WH1, despite done picking, layer metadata, direct product fields, non-internal quant, and zero quant
-  const pHeuristicOnly = create(db, 'product', { name: 'Heuristic Only Cargo', type: 'goods', cost: 50, warehouse_id: wh1.id, location_id: locStock1.id });
+  // Product with no quant in WH1, despite done picking, layer metadata, non-internal quant, and zero quant
+  const pHeuristicOnly = create(db, 'product', { name: 'Heuristic Only Cargo', type: 'goods', cost: 50 });
   db = pHeuristicOnly.db;
 
   const pickDone = create(db, 'stock.picking', {

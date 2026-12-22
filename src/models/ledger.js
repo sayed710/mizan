@@ -282,6 +282,17 @@ export const isBalanced = (lines = [], currency = null) =>
     return Number.isFinite(value) && Math.abs(value - roundCurrency(value, currency)) < 1e-9;
   })) && lines.reduce((s, l) => s + currencyUnits(l.debit, currency) - currencyUnits(l.credit, currency), 0) === 0;
 
+/**
+ * Why `account` cannot be newly selected on a journal item or invoice line: archived (Odoo 20) or
+ * carrying Odoo 18's `deprecated` flag, which Odoo 18 refused exactly like Odoo 20 refuses an archived
+ * account (account.move.line `_check_constrains_account_id_journal_id` / `write`, account.move `_post`).
+ */
+export function retiredLineAccountError(account) {
+  if (account?.active === false) return 'Archived accounts cannot be selected on journal items or invoice lines';
+  if (account?.deprecated) return 'Deprecated accounts cannot be selected on journal items or invoice lines';
+  return null;
+}
+
 /** Accounts legitimately carried by linked posted documents (used when system workflows settle, copy, or reverse them). */
 export function historicalOriginAccounts(db, originIds, { includeCashBasisTargets = false } = {}) {
   const allowed = new Set();
@@ -1331,7 +1342,8 @@ export function postEntry(db, { journal, journal_id = null, date = today(), ref 
     if (!accId) throw new Error(`Account not found: ${l.account}`);
     const acc = read(db, 'account.account', accId);
     if (!acc) throw new Error(`Account not found: ${accId}`);
-    if (acc.active === false && !allowedArchived.has(acc.id)) throw new Error('Archived accounts cannot be selected on journal items or invoice lines');
+    const retired = allowedArchived.has(acc.id) ? null : retiredLineAccountError(acc);
+    if (retired) throw new Error(retired);
     if (company && !accountInCompany(acc, company)) throw new Error(`Account ${acc.code || acc.name} belongs to another company`);
 
     // Keep both columns non-negative: a negative debit is a credit and vice versa.
