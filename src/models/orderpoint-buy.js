@@ -99,6 +99,8 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
     const onDate = existingRfq.date_order || at;
     const lineIdx = dest.move_dest_picking_id ? -1 : lines.findIndex((l) => ownLine(l) && !l.move_dest_picking_id);
     if (lineIdx >= 0) {
+      // Merge into the existing line (Odoo's `_update_purchase_order_line`): quantity and price
+      // only; date_planned stays as it was, so lineDate is deliberately not applied here.
       const line = lines[lineIdx];
       const lineUom = line.uom_id ?? stockUnit;
       const addQty = line.uom_id && stockUnit && line.uom_id !== stockUnit

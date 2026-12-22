@@ -1164,6 +1164,12 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
       {/** Bank & Cash block */}
       <div className="settings-block" data-block="bank_cash">
         <h3>{t('Bank & Cash')}</h3>
+        {hasField('payments_without_entry') && (
+          <SettingRow id="payments_without_entry" label="Payments Without Journal Entry" description="Payments registered without an outstanding account post no journal entry; the bank match of the invoice settles it. Existing outstanding accounts keep booking as before.">
+            <input id="payments_without_entry" type="checkbox" checked={!!company?.payments_without_entry} disabled={readOnly || !company}
+              onChange={(e) => onWriteCompany({ payments_without_entry: e.target.checked })} />
+          </SettingRow>
+        )}
         <SettingRow
           id="bank_feeds"
           label="Bank Feeds"

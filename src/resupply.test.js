@@ -283,8 +283,11 @@ test('MEASURED partial shipping 5 of 8, transit isolation, lots/serials/packages
   // Scrap from transit refused
   const scrap = create(db, 'stock.scrap', { product_id: p, scrap_qty: 1, location_id: transitId });
   assert.throws(() => run(scrap.db, 'stock.scrap', scrap.id, 'Validate'), /internal/i);
-  // moveQuantStock fallback without location_id uses default internal location (not transit)
-  assert.throws(() => moveQuantStock(db, [{ product_id: p, qty: 1 }], -1), /Not enough stock/i);
+  // moveQuantStock fallback without location_id uses default internal location (not transit): it goes negative there
+  const fallback = moveQuantStock(db, [{ product_id: p, qty: 1 }], -1);
+  assert.equal(located(fallback, p, transitId), located(db, p, transitId));
+  const outsideTransit = (d) => search(d, 'stock.quant').filter((q) => q.product_id === p && q.location_id !== transitId).reduce((sum, q) => sum + q.quantity, 0);
+  assert.equal(outsideTransit(fallback), outsideTransit(db) - 1);
 
   // Partial receipt of 2 out of 5 in transit, then remaining 3
   db = write(db, 'stock.picking', rcpt.id, { move_ids: [{ ...readyRcpt.move_ids[0], quantity: 2 }] });

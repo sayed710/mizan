@@ -115,7 +115,7 @@ test('res.partner form fields, Sales & Purchase page, Contacts & Addresses tab, 
   }
 
   const tabs = def.form.tabs;
-  assert.deepEqual(tabs.map((tb) => tb.label), ['Accounting', 'Bank Accounts', 'Contacts & Addresses', 'Sales & Purchase']);
+  assert.deepEqual(tabs.map((tb) => tb.label), ['Accounting', 'Bank Accounts', 'Contacts & Addresses', 'Sales & Purchase', 'UAE E-Invoicing']);
   const contactsTab = tabs.find((tb) => tb.label === 'Contacts & Addresses');
   assert.deepEqual(contactsTab.fields, ['child_ids']);
 

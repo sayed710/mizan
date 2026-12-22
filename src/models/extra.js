@@ -42,10 +42,13 @@ function signDocument(db, r) {
   return { db: name == null ? db : applySignature(db, r, name) };
 }
 
-/** Rented units leave the shelf but stay company stock (qty_rented), so valuation is unchanged. */
+/**
+ * Rented units leave the shelf but stay company stock (qty_rented), so valuation is unchanged. Only units on the shelf
+ * can be handed over: a pickup never takes the stock negative, which would leave a shortfall no valuation layer owes.
+ */
 const rentOut = (db, r, sign) => {
   const p = read(db, 'product', r.product_id);
-  const moved = moveStock(db, [{ product_id: r.product_id, qty: r.qty }], -sign);
+  const moved = moveStock(db, [{ product_id: r.product_id, qty: r.qty }], -sign, { refuseShort: sign > 0 });
   return p?.type === 'goods' ? write(moved, 'product', p.id, { qty_rented: Math.max(0, (Number(p.qty_rented) || 0) + sign * (Number(r.qty) || 0)) }) : moved;
 };
 

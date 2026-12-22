@@ -315,7 +315,7 @@ export function withCompany(models) {
 // Accounting settings shown in General Settings are company controls and can only be changed by administrators over sync.
 const CONTROL_FIELDS = [
   'lock_date', 'sale_lock_date', 'purchase_lock_date', 'tax_lock_date', 'hard_lock_date',
-  'group_analytic_accounting', 'audit_trail', 'three_way_matching', 'autopost_bills', 'invoice_qr', 'quick_edit_mode', 'vat', 'tax_agency_name', 'tan', 'tax_agent_name', 'taan', 'company_iban', 'tax_periodicity', 'tax_start_date', 'account_return_reminder_day', 'account_tax_return_journal_id', 'tax_return_template',
+  'group_analytic_accounting', 'audit_trail', 'payments_without_entry', 'three_way_matching', 'autopost_bills', 'invoice_qr', 'quick_edit_mode', 'vat', 'tax_agency_name', 'tan', 'tax_agent_name', 'taan', 'company_iban', 'tax_periodicity', 'tax_start_date', 'account_return_reminder_day', 'account_tax_return_journal_id', 'tax_return_template',
   'fiscalyear_last_day', 'fiscalyear_last_month',
   'po_lock', 'po_double_validation', 'po_double_validation_amount',
   'currency_id', 'currency_provider', 'currency_interval_unit', 'currency_next_execution_date',
@@ -1254,6 +1254,7 @@ export const companyModels = {
       tax_cash_basis_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Cash Basis Journal' },
       account_storno: { type: 'boolean', label: 'Storno accounting', default: false },
       three_way_matching: { type: 'boolean', label: 'Three-Way Matching' },
+      payments_without_entry: { type: 'boolean', label: 'Payments Without Journal Entry', help: 'Odoo 20 behaviour: a payment whose method line has no outstanding account posts no journal entry; the bank match settles the invoice.' },
       // Purchase approval and lock settings (purchase-order-control.js); unset means one step and editable orders.
       po_lock: { type: 'selection', label: 'Purchase Order Modification', options: PO_LOCK_OPTIONS, help: 'Purchase Order Modification used when you want to purchase order editable after confirm' },
       po_double_validation: { type: 'selection', label: 'Levels of Approvals', options: PO_DOUBLE_VALIDATION_OPTIONS, help: 'Provide a double validation mechanism for purchases' },

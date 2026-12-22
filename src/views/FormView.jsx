@@ -797,7 +797,7 @@ export function FormView({ leaf, id, base, params }) {
   const statusKey = resolve(def.form.statusbarFor ?? def.form.statusbar);
   const statusField = statusKey && def.fields[statusKey];
   const buttons = [...(def.form.buttons ?? []), ...(current.id ? def.form.ruleButtons?.(getDb(), current.id) ?? [] : [])].filter((b) => (!b.admin || !isServer() || getUser()?.isAdmin) && (!b.app || appOpen(getDb(), getUser(), b.app)) && (!b.when || b.when(current, getDb(), getUser())) && (!b.visible || b.visible(current, getDb(), getUser())));
-  const ribbon = current.active === false ? 'Archived' : def.form.ribbon?.(current);
+  const ribbon = current.active === false ? 'Archived' : def.form.ribbon?.(current, db);
   const titleField = def.fields[def.form.title];
   const tabs = resolve(def.form.tabs)?.filter((tb) => !tb.when || tb.when(current, db));
   const groups = resolve(def.form.groups) ?? def.form.groups ?? [];
@@ -906,7 +906,7 @@ export function FormView({ leaf, id, base, params }) {
           {infoRuleId != null && <ReplenishmentInfo db={db} ruleId={infoRuleId} commit={commit} onClose={() => setInfoRuleId(null)} />}
 
           <section className="sheet">
-            {ribbon && <div className={`ribbon ribbon-${ribbon.toLowerCase()}`}>{t(ribbon)}</div>}
+            {ribbon && <div className={`ribbon ribbon-${ribbon.toLowerCase().replace(/\s+/g, '-')}`}>{t(ribbon)}</div>}
             {!isNew && def.form.smart && <SmartButtons db={db} model={model} rec={current} smart={def.form.smart} />}
             {def.form.subtitle && <div className="subtitle">{t(def.form.subtitle(current, db))}</div>}
             {!def.form.hideTitle && <div className="title-field">

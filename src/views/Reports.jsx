@@ -45,7 +45,7 @@ import { UnrealizedCurrencies } from './UnrealizedCurrencies.jsx';
 import { SalesReview } from './SalesReview.jsx';
 import { ForecastReport } from './ForecastReport.jsx';
 import { StockRulesReport } from './StockRulesReport.jsx';
-import { InventoryMovesReport, InventoryOverview, StockByLocationReport } from './InventoryReports.jsx';
+import { InventoryMovesReport, InventoryOverview, StockByLocationReport, UnitCostHistoryReport } from './InventoryReports.jsx';
 import { JournalItems } from './JournalItems.jsx';
 import { LoansAnalysis } from './LoansAnalysis.jsx';
 import { Checks } from './Checks.jsx';
@@ -1780,6 +1780,7 @@ export function Reports({ leaf, id, params }) {
   if (leaf.report === 'inventoryOverview') return <InventoryOverview leaf={leaf} />;
   if (leaf.report === 'inventoryMoves') return <InventoryMovesReport leaf={leaf} params={params} />;
   if (leaf.report === 'stockByLocation') return <StockByLocationReport leaf={leaf} />;
+  if (leaf.report === 'unitCostHistory') return <UnitCostHistoryReport leaf={leaf} params={params} />;
   if (leaf.report === 'forecastReport') return <ForecastReport leaf={leaf} params={params} />;
   if (leaf.report === 'stockRulesReport') return <StockRulesReport leaf={leaf} params={params} />;
   if (leaf.report === 'configurable') return <ConfigurableReportPage id={id} params={params} />;
