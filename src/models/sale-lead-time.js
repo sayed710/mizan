@@ -6,14 +6,26 @@ import { read } from '../orm.js';
 import { addDays, today } from './common.js';
 import { isSectionOrNote } from './taxes.js';
 
+// Writes are checked (leadDaysError), so a stored value is a whole number of days; anything else counts as none, never
+// as days before the confirmation.
 const wholeDays = (value) => {
   const n = Number(value);
-  return Number.isFinite(n) ? Math.trunc(n) : 0;
+  return Number.isInteger(n) && n > 0 ? n : 0;
 };
 const set = (value) => value != null && value !== '';
 
-/** A product's Delivery Time in days (Odoo sale_delay). */
-export const productSaleDelay = (db, productId) => wholeDays(productId ? read(db, 'product', productId)?.sale_delay : 0);
+/** The error for a Delivery Time or Lead Time that is not a whole number of days, zero or more (Odoo Integer fields). */
+export const leadDaysError = (value) => (!set(value) || (Number.isInteger(value) && value >= 0) ? null : 'Lead times must be a whole number of days, zero or more');
+
+/**
+ * A product's Delivery Time in days (Odoo sale_delay). It belongs to the product template in Odoo, so a variant takes
+ * its template's.
+ */
+export function productSaleDelay(db, productId) {
+  const product = productId ? read(db, 'product', productId) : null;
+  const template = product?.variant_of ? read(db, 'product', product.variant_of) : null;
+  return wholeDays((template ?? product)?.sale_delay);
+}
 
 /**
  * A sale line's Lead Time in days (Odoo customer_lead): what the line says, else its product's Delivery Time (Odoo
@@ -24,13 +36,17 @@ export const lineLeadDays = (db, line) => (set(line?.customer_lead) ? wholeDays(
 /** Lines the expected date counts: goods, not sections or notes (Odoo: consumable products, no display type). */
 const deliveredLine = (db, line) => Boolean(line?.product_id) && !isSectionOrNote(line) && read(db, 'product', line.product_id)?.type === 'goods';
 
-/** Odoo sale.order.line _expected_date: the order date of a confirmed order (else today), plus the line's lead time. */
-export const expectedBase = (order) => (order?.state === 'sale' && order.date_order ? order.date_order : today());
+/**
+ * Odoo sale.order.line _expected_date: the order date of a confirmed order (else today), plus the line's lead time.
+ * Odoo moves date_order to the confirmation; Mizan keeps the quotation's date and stores the confirmation day in
+ * date_confirmed, which is what Odoo's date_order then holds (and what the delivery was planned from).
+ */
+export const expectedBase = (order) => (order?.state === 'sale' && (order.date_confirmed || order.date_order) ? (order.date_confirmed || order.date_order) : today());
 
 /** The company's Security Lead Time for Sales in days (Odoo security_lead; 0 while the setting is off). */
 export function securityLeadDays(db, companyId) {
   const company = read(db, 'res.company', companyId ?? 1);
-  return company?.use_security_lead ? Math.max(0, wholeDays(company.security_lead)) : 0;
+  return company?.use_security_lead ? wholeDays(company.security_lead) : 0;
 }
 
 /**
@@ -59,6 +75,17 @@ export function saleProcurementDates(db, order, base = today()) {
   const lineDates = (order?.order_line ?? []).map((l) => (deliveredLine(db, l) ? addDays(deadline(l), -security) : null));
   const due = promised || expected;
   return { scheduled: due ? addDays(due, -security) : null, lineDates };
+}
+
+/**
+ * The scheduled date of a transfer holding `lines` of the order (Odoo stock.picking _compute_scheduled_date: its
+ * moves' earliest date, the latest when shipping all at once), each line on its `lineDates` date (saleProcurementDates).
+ * Null when none of them is goods.
+ */
+export function transferDate(order, lineDates, lines) {
+  const dates = lines.map((l) => lineDates[(order?.order_line ?? []).indexOf(l)]).filter(Boolean).sort();
+  if (!dates.length) return null;
+  return order?.picking_policy === 'one' ? dates.at(-1) : dates[0];
 }
 
 /** Odoo sale.order _onchange_commitment_date: a promised date before the expected date may not be kept. */

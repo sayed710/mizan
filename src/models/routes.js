@@ -1,6 +1,6 @@
 // Procurement routes (make-to-order buy/manufacture, dropship) and storage locations.
 import { create, read, search } from '../orm.js';
-import { today } from './common.js';
+import { addDays, today } from './common.js';
 import { companyCurrencyRecord } from '../money.js';
 import { computeQtyToOrder, hasManualQty, orderOrderpoints } from './orderpoint.js';
 import { rateAt } from './currency.js';
@@ -100,9 +100,13 @@ export function procurementVendor(db, product, { qty = 0, uomId = null, companyI
  * - mto_make: a manufacturing order (with the product's BoM) for the ordered quantity;
  * - mto_resupply: the resupply chain from the supplier warehouse through transit into the order's warehouse;
  * - dropship: an RFQ to the vendor shipped straight to the customer (no delivery from our stock).
+ * `lineDates[i]`: the day sale line i is needed (sale-lead-time.js saleProcurementDates); a line bought on order or
+ * dropshipped is expected from the vendor that day, and the RFQ is due that many vendor lead days earlier (Odoo
+ * purchase_stock _run_buy: the purchase line's date_planned is the procurement's, the order's date_order the earliest
+ * date_planned less the vendor's delay).
  * Returns { db, stockLines } where stockLines still go through our warehouse.
  */
-export function procure(db, order) {
+export function procure(db, order, { lineDates = [] } = {}) {
   let next = db;
   const stockLines = [];
   const rfqs = new Map(); // vendor → lines, for MTO buy and dropship (kept separate)
@@ -114,10 +118,14 @@ export function procure(db, order) {
     const stockUnit = p.uom_id ?? uomForLegacy(next, p.uom || 'unit')?.id;
     const purchasePrice = line.uom_id && stockUnit ? convertPrice(next, Number(p.cost) || 0, stockUnit, line.uom_id) : Number(p.cost) || 0;
     const vendor = ['dropship', 'mto_buy'].includes(route) ? procurementVendor(next, p, { qty: demand, uomId: line.uom_id ?? stockUnit, companyId: order.company_id ?? null }) : null;
+    const needed = lineDates[lineIndex] ?? null;
+    // The vendor's lead days for this product (Odoo values['supplier'].delay; none without a vendor pricelist line).
+    const vendorDelay = () => Number(vendorLine(next, p.id, { partnerId: vendor, qty: demand, uomId: line.uom_id ?? stockUnit, companyId: order.company_id ?? null })?.delay) || 0;
+    const planned = () => (needed ? { date_planned: needed, order_by: addDays(needed, -vendorDelay()) } : {});
     if (route === 'dropship') {
       if (!vendor) throw new Error(`${p.name}: set a vendor to dropship`);
       const key = `drop:${vendor}`;
-      rfqs.set(key, [...(rfqs.get(key) ?? []), { product_id: p.id, qty: line.qty, price_unit: purchasePrice, tax: 14, so_line: lineIndex, ...(line.uom_id ? { uom_id: line.uom_id } : {}) }]);
+      rfqs.set(key, [...(rfqs.get(key) ?? []), { product_id: p.id, qty: line.qty, price_unit: purchasePrice, tax: 14, so_line: lineIndex, ...(line.uom_id ? { uom_id: line.uom_id } : {}), ...planned() }]);
       continue;
     }
     stockLines.push(line);
@@ -125,7 +133,7 @@ export function procure(db, order) {
     if (route === 'mto_buy') {
       if (!vendor) throw new Error(`${p.name}: set a vendor to buy on order`);
       const key = `buy:${vendor}`;
-      rfqs.set(key, [...(rfqs.get(key) ?? []), { product_id: p.id, qty: demand, price_unit: purchasePrice, tax: 14, so_line: lineIndex, ...(line.uom_id ? { uom_id: line.uom_id } : {}) }]);
+      rfqs.set(key, [...(rfqs.get(key) ?? []), { product_id: p.id, qty: demand, price_unit: purchasePrice, tax: 14, so_line: lineIndex, ...(line.uom_id ? { uom_id: line.uom_id } : {}), ...planned() }]);
     } else if (route === 'mto_resupply') {
       // Odoo: the make-to-order delivery rule's source is supplied by the resupply route's transit rules.
       const { route: resupplyRoute } = routeSupply(next, p, { ...line, procurement_route: undefined }, { company_id: order.company_id, warehouse_id: order.warehouse_id });
@@ -140,9 +148,12 @@ export function procure(db, order) {
       next = create(next, 'mrp.production', { product_id: p.id, bom_id: bom.id, product_qty: lineToStockQty(next, line, p), state: 'draft', origin: order.name, sale_id: order.id, so_line: lineIndex, company_id: order.company_id }).db;
     }
   }
-  for (const [key, lines] of rfqs) {
+  for (const [key, planned] of rfqs) {
     const [kind, vendor] = key.split(':');
+    const orderBy = planned.map((l) => l.order_by).filter(Boolean).sort()[0];
+    const lines = planned.map(({ order_by, ...l }) => l);
     next = create(next, 'purchase.order', {
+      ...(orderBy ? { date_order: orderBy } : {}),
       partner_id: Number(vendor), order_line: lines, origin: order.name,
       dropship_partner_id: kind === 'drop' ? (order.partner_shipping_id ?? order.partner_id) : null, sale_id: order.id,
       company_id: order.company_id,

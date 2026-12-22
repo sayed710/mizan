@@ -40,7 +40,9 @@ export function reportRoutes(db, product, warehouseIds, soRouteIds = [], company
 
 /**
  * Where a rule takes goods from and to (Odoo _get_rule_loc): a pull rule ends in its operation type's destination, a
- * Buy rule starts at the vendors (purchase_stock), a Manufacture rule at production (mrp).
+ * Buy rule starts at the vendors (purchase_stock), a Manufacture rule at production (mrp). As in Odoo 20's report
+ * (`rule.location_dest_id if rule.action != "pull" else rule.picking_type_id.default_location_dest_id`), the rule's
+ * location_dest_from_rule setting is not read here, even where the moves themselves follow it (rule-steps.js).
  */
 export function ruleEnds(db, rule) {
   const company = rule.company_id ?? 1;
@@ -120,11 +122,16 @@ export function stockRulesReport(db, productId, { warehouseIds = [], soRouteIds 
   const product = read(db, 'product', productId);
   if (!product) throw new Error('Select a product');
   const routes = reportRoutes(db, product, warehouseIds, soRouteIds, companyId);
-  const relevant = (rule) => !rule.warehouse_id || warehouseIds.includes(rule.warehouse_id);
+  // Odoo: the routes' rules of no warehouse or a chosen one, among those its multi-company rule lets the report read
+  // (a rule of no company or of the report's company), so a shared route never draws another company's rules.
+  const relevant = (rule) => (!rule.warehouse_id || warehouseIds.includes(rule.warehouse_id)) && (rule.company_id == null || rule.company_id === companyId);
   const ends = routes.flatMap((route) => routeRules(db, route.id).filter(relevant).map((rule) => ({ rule, route, ...ruleEnds(db, rule) })))
     .filter((e) => e.source && e.destination);
   const ids = sortLocations(db, ends, warehouseIds);
-  const orderpoints = (db.records['stock.warehouse.orderpoint'] ?? []).filter((op) => op.product_id === product.id && op.active !== false);
+  // Odoo searches the product's reordering rules whatever their warehouse; its multi-company rule keeps them to the
+  // report's company.
+  const opCompany = (op) => op.company_id ?? (op.warehouse_id ? read(db, 'stock.warehouse', op.warehouse_id)?.company_id : null) ?? 1;
+  const orderpoints = (db.records['stock.warehouse.orderpoint'] ?? []).filter((op) => op.product_id === product.id && op.active !== false && opCompany(op) === companyId);
   for (const op of orderpoints) if (op.location_id && !ids.includes(op.location_id)) ids.push(op.location_id);
   const putaways = (db.records['stock.putaway.rule'] ?? []).filter((p) => p.product_id === product.id && p.active !== false);
   const locations = ids.map((id) => ({

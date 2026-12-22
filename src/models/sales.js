@@ -24,7 +24,7 @@ import { dueDate } from './terms.js';
 import { convert, convertPrice, uomForLegacy } from './uom.js';
 import { rateAt } from './currency.js';
 import { fiscalPositionFor, isSectionOrNote, productTax, replaceTaxSnapshot, taxSnapshot } from './taxes.js';
-import { commitmentWarning, orderExpectedDate, productSaleDelay, saleProcurementDates } from './sale-lead-time.js';
+import { commitmentWarning, leadDaysError, orderExpectedDate, productSaleDelay, saleProcurementDates, transferDate } from './sale-lead-time.js';
 import { LANDED_SPLIT_METHODS, SHIPPING_POLICIES, addDays, amounts, amountFields, monthFilters, pad, parseAmount, productLines, today } from './common.js';
 import { invoiceConversionDate, invoiceCurrencyRate, mapLineAccount, resolveDocumentJournal } from './ledger.js';
 import { productProperty } from './productconfig-helpers.js';
@@ -905,7 +905,7 @@ export const salesModels = {
       can_be_expensed: { type: 'boolean', label: 'Can be Expensed' },
       invoice_policy: { type: 'selection', label: 'Invoicing Policy', options: [['order', 'Ordered quantities'], ['delivery', 'Delivered quantities']] },
       // Odoo 20 sale product.template sale_delay: the days promised to the customer between confirmation and delivery.
-      sale_delay: { type: 'integer', label: 'Delivery Time', help: "Delivery lead time, in days. It's the number of days, promised to the customer, between the confirmation of the sales order and the delivery.", hideWhen: (r) => r?.sale_ok === false || r?.type !== 'goods' },
+      sale_delay: { type: 'integer', label: 'Delivery Time', help: "Delivery lead time, in days. It's the number of days, promised to the customer, between the confirmation of the sales order and the delivery.", hideWhen: (r) => r?.sale_ok === false || r?.type !== 'goods' || !!r?.variant_of },
       sale_line_warn_msg: { type: 'text', label: 'Warning on Sales Orders and Customer Invoices', placeholder: 'Type a warning message…', showLabel: true, hideWhen: (r, db) => db?.settings?.group_warning_sale !== true || !!r?.variant_of },
       sale_tax: { type: 'float', label: 'Sales Tax %', hidden: true },
       purchase_tax: { type: 'float', label: 'Purchase Tax %', hidden: true },
@@ -994,6 +994,7 @@ export const salesModels = {
       return {};
     },
     guard: (db, before, r) => {
+      if (before?.sale_delay !== r.sale_delay && leadDaysError(r.sale_delay)) return leadDaysError(r.sale_delay);
       if (r.type === 'combo') {
         if (r.purchase_ok) return 'Combo products cannot be purchased';
         if (r.taxes_id?.length || r.tax_id != null || r.supplier_taxes_id?.length || r.supplier_tax_id != null || Number(r.sale_tax) || Number(r.purchase_tax)) {
@@ -1110,6 +1111,8 @@ export const salesModels = {
       picking_policy: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, help: 'It specifies goods to be delivered partially or all at once' },
       date_order: { type: 'date', label: 'Order Date' },
       commitment_date: { type: 'date', label: 'Promised Delivery' },
+      // The day the order was confirmed (Odoo writes it into date_order; Mizan keeps the quotation's date there).
+      date_confirmed: { type: 'date', label: 'Confirmation Date', readonly: true, hidden: true },
       // Odoo sale.order expected_date: the earliest (or, shipping all at once, the latest) line date by lead time.
       expected_date: { type: 'date', label: 'Expected Date', readonly: true, compute: (r, db) => orderExpectedDate(db, r), help: 'Delivery date you can promise to the customer, computed from the minimum lead time of the order lines.' },
       note: { type: 'text', label: 'Terms and Conditions' },
@@ -1137,7 +1140,13 @@ export const salesModels = {
       return { ...(key === 'partner_id' && p ? { pricelist_id: p.pricelist_id ?? null, payment_term_id: p.property_payment_term_id ?? null, partner_invoice_id: p.id, partner_shipping_id: p.id } : {}), ...(p || key === 'company_id' ? { fiscal_position_id } : {}), ...(r.order_line ? { order_line } : {}) };
     },
     prepareCreate: (db, vals) => ({ db, vals: vals?.picking_policy ? vals : { ...vals, picking_policy: companyPolicy(db, vals?.company_id) } }),
-    guard: (db, before, r) => r.state === 'sale' && (before?.state !== 'sale' || JSON.stringify(comboLines(db, before)) !== JSON.stringify(comboLines(db, r))) ? comboOrderError(db, r, before) : null,
+    guard: (db, before, r) => {
+      // A line's Lead Time is a whole number of days, zero or more (checked when it changes; nested lines included).
+      const leadBefore = new Map((before?.order_line ?? []).map((l, i) => [l.id ?? l.sale_line_key ?? i, l.customer_lead]));
+      const badLead = (r.order_line ?? []).find((l, i) => leadBefore.get(l.id ?? l.sale_line_key ?? i) !== l.customer_lead && leadDaysError(l.customer_lead));
+      if (badLead) return leadDaysError(badLead.customer_lead);
+      return r.state === 'sale' && (before?.state !== 'sale' || JSON.stringify(comboLines(db, before)) !== JSON.stringify(comboLines(db, r))) ? comboOrderError(db, r, before) : null;
+    },
     defaults: (id) => ({ name: 'S' + pad(id), date_order: today(), validity_date: addDays(today(), 30), user: 'Admin', state: 'draft', order_line: [] }),
     filters: [
       [{ id: 'quotations', label: 'Quotations', fn: (r) => ['draft', 'sent'].includes(r.state) }, { id: 'orders', label: 'Sales Orders', fn: (r) => r.state === 'sale' }],
@@ -1228,12 +1237,15 @@ export const salesModels = {
               const product = read(db, 'product', l.product_id);
               return product?.type === 'goods' ? { ...l, procurement_route: routeAction(db, product, l, { company_id: r.company_id, warehouse_id: r.warehouse_id }) } : l;
             });
-            const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines });
+            const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines, date_confirmed: today() });
             const order = read(confirmed, 'sale.order', r.id);
-            const { db: procured, stockLines } = procure(confirmed, order);
-            // Odoo sale_stock _prepare_procurement_values: due on the promised date or by the lines' lead times, planned
-            // the Security Lead Time earlier; a line due on another day than the transfer keeps its own date.
-            const { scheduled, lineDates } = saleProcurementDates(procured, order, today());
+            // Odoo sale_stock _prepare_procurement_values: each line is due on the promised date or by its lead time,
+            // planned the Security Lead Time earlier; what is bought on order or dropshipped is planned for that day too.
+            const { lineDates } = saleProcurementDates(confirmed, order, today());
+            const { db: procured, stockLines } = procure(confirmed, order, { lineDates });
+            // The delivery is dated by the lines it ships (Odoo: the picking's scheduled date from its moves); a line due
+            // on another day than the transfer keeps its own date.
+            const scheduled = transferDate(order, lineDates, stockLines);
             const dated = stockLines.map((l) => {
               const day = lineDates[order.order_line.indexOf(l)];
               return day && day !== scheduled ? { ...l, move_date: day } : l;

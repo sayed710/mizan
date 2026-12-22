@@ -6227,6 +6227,7 @@ const ar = {
   'Margin of error for dates promised to customers. Products will be scheduled for delivery that many days earlier than the promised date, to cope with unexpected delays in the supply chain.': 'هامش خطأ للتواريخ الموعود بها العملاء: تُجدول المنتجات للتسليم قبل التاريخ الموعود بهذا العدد من الأيام لمواجهة التأخيرات غير المتوقعة في سلسلة التوريد.',
   'Margin of error for dates promised to customers. Products will be scheduled for procurement and delivery that many days earlier than the promised date, to cope with unexpected delays in the supply chain.': 'هامش خطأ للتواريخ الموعود بها العملاء: تُجدول المنتجات للتوريد والتسليم قبل التاريخ الموعود بهذا العدد من الأيام لمواجهة التأخيرات غير المتوقعة في سلسلة التوريد.',
   'Security lead time must be a nonnegative integer': 'يجب أن تكون مهلة الأمان عدداً صحيحاً غير سالب',
+  'Lead times must be a whole number of days, zero or more': 'يجب أن تكون مهل التسليم عدداً صحيحاً من الأيام، صفراً أو أكثر',
   'Schedule deliveries earlier to avoid delays': 'جدولة التسليمات مبكراً لتفادي التأخير',
   'Move forward expected delivery dates by': 'تقديم تواريخ التسليم المتوقعة بمقدار',
   'Stock Rules Report': 'تقرير قواعد المخزون',
