@@ -3,7 +3,7 @@
 import { getActiveCompany, read, write } from '../orm.js';
 import { inventoryFeature } from './inventory-features.js';
 import { addDays, dayOf, today } from './common.js';
-import { pastRemoval } from './location-strategy.js';
+import { pastRemoval, productExpiryOn } from './location-strategy.js';
 import { toCustomer } from './return-chain.js';
 import { getLotReceiptDate, logisticsModels, withLotReceiptDate } from './logistics.js';
 import { physicalInventoryModels } from './physical-inventory.js';
@@ -277,15 +277,23 @@ function expiredMovedLots(db, picking, date) {
   return found;
 }
 
+/** Expiry fields of a lot exist only with Expiration Dates (Odoo product_expiry): hidden on forms, lists and group-bys when off. */
+const expiryOnly = {
+  hideWhen: (r, db) => !productExpiryOn(db),
+  hideColumnWhen: (db) => !productExpiryOn(db),
+  groupByWhen: (db) => productExpiryOn(db),
+};
+
 export const lotExpiryModels = {
   get product() {
     const base = physicalInventoryModels.product;
-    const hideTime = (r) => !r?.use_expiration_date || !isTrackedGoods(r);
+    // Expiration Dates off: Odoo has none of product_expiry's product fields.
+    const hideTime = (r, db) => !r?.use_expiration_date || !isTrackedGoods(r) || !productExpiryOn(db);
     return {
       ...base,
       fields: {
         ...base.fields,
-        use_expiration_date: { type: 'boolean', label: 'Expiration Date', hideWhen: (r) => !isTrackedGoods(r), help: 'When this box is ticked, you have the possibility to manage the expiration dates of your products.' },
+        use_expiration_date: { type: 'boolean', label: 'Expiration Date', hideWhen: (r, db) => !isTrackedGoods(r) || !productExpiryOn(db), help: 'When this box is ticked, you have the possibility to manage the expiration dates of your products.' },
         expiration_time: { type: 'integer', label: 'Expiration Time', hideWhen: hideTime, help: 'Number of days after receipt after which the goods expire.' },
         use_time: { type: 'integer', label: 'Best Before Time', hideWhen: hideTime, help: 'Number of days before the Expiration Date after which the goods start deteriorating.' },
         removal_time: { type: 'integer', label: 'Removal Time', hideWhen: hideTime, help: 'Number of days before the Expiration Date after which the goods should be removed from stock.' },
@@ -346,10 +354,12 @@ export const lotExpiryModels = {
         ...base.fields,
         ref: { type: 'char', label: 'Internal Reference' },
         note: { type: 'text', label: 'Description' },
-        use_date: { type: 'date', label: 'Best Before Date' },
-        removal_date: { type: 'date', label: 'Removal Date' },
-        alert_date: { type: 'date', label: 'Alert Date' },
-        product_expiry_alert: { type: 'boolean', label: 'Expiration Alert', compute: isExpiredAlert },
+        expiration_date: { ...base.fields.expiration_date, ...expiryOnly },
+        expired: { ...base.fields.expired, ...expiryOnly },
+        use_date: { type: 'date', label: 'Best Before Date', ...expiryOnly },
+        removal_date: { type: 'date', label: 'Removal Date', ...expiryOnly },
+        alert_date: { type: 'date', label: 'Alert Date', ...expiryOnly },
+        product_expiry_alert: { type: 'boolean', label: 'Expiration Alert', compute: isExpiredAlert, ...expiryOnly },
         last_delivery_partner_id: { type: 'many2one', relation: 'res.partner', label: 'Last Delivery Partner', readonly: true, compute: (r, db) => lastDeliveryPartnerId(db, r) },
         delivery_ids: { type: 'many2many', relation: 'stock.picking', label: 'Deliveries', readonly: true, lazy: true, compute: (r, db) => lotDeliveryIds(db, r) },
         delivery_count: { type: 'integer', label: 'Delivery Count', readonly: true, lazy: true, compute: (r, db) => lotDeliveryIds(db, r).length },
@@ -358,6 +368,12 @@ export const lotExpiryModels = {
         const prepared = base.prepareCreate?.(db, vals);
         const nextDb = prepared?.db ?? db;
         const v = prepared?.vals ?? vals ?? {};
+        // Expiration Dates off: lots have no dates (Odoo has no such fields without product_expiry), so a date left on a
+        // transfer line from before the setting was switched off is not kept on the new lot.
+        if (!productExpiryOn(nextDb)) {
+          const { expiration_date: _e, use_date: _u, removal_date: _r, alert_date: _a, ...rest } = v;
+          return { db: nextDb, vals: rest };
+        }
         const product = v.product_id ? read(nextDb, 'product', v.product_id) : null;
         if (!product?.use_expiration_date) return prepared;
         const baseDate = getLotReceiptDate() ?? today();
@@ -377,7 +393,7 @@ export const lotExpiryModels = {
       onchange: (r, key, db, ctx) => {
         const out = { ...base.onchange?.(r, key, db, ctx) };
         const product = r.product_id ? read(db, 'product', r.product_id) : null;
-        if (key === 'expiration_date') {
+        if (key === 'expiration_date' && productExpiryOn(db)) {
           if (!r.expiration_date) return out;
           const prev = ctx?.previous;
           if (prev?.expiration_date) {
@@ -395,7 +411,7 @@ export const lotExpiryModels = {
         }
         if (key === 'product_id') {
           const costPatch = { cost: product?.lot_valuated ? (Number(product.cost) || 0) : 0 };
-          if (!product?.use_expiration_date) return { ...out, ...costPatch };
+          if (!product?.use_expiration_date || !productExpiryOn(db)) return { ...out, ...costPatch };
           if (!r.expiration_date) {
             const exp = addDays(today(), Number(product.expiration_time) || 0);
             return { ...out, ...costPatch, expiration_date: exp, ...computeFromExpiration(product, exp) };
@@ -413,9 +429,10 @@ export const lotExpiryModels = {
       list: base.list.map((key) => (key === 'expired' ? 'product_expiry_alert' : key)),
       filters: [[
         { id: 'in_stock', label: 'In Stock', fn: (r) => r.qty > 0 },
-        { id: 'expiration_alerts', label: 'Expiration Alerts', fn: (r) => Boolean(r.alert_date && dayOf(r.alert_date) <= today()) },
-        { id: 'expired', label: 'Expired', fn: isExpiredAlert },
+        { id: 'expiration_alerts', label: 'Expiration Alerts', fn: (r) => Boolean(r.alert_date && dayOf(r.alert_date) <= today()), hiddenWhen: (db) => !productExpiryOn(db) },
+        { id: 'expired', label: 'Expired', fn: isExpiredAlert, hiddenWhen: (db) => !productExpiryOn(db) },
       ]],
+      listDecoration: (r, db) => (productExpiryOn(db) ? base.listDecoration?.(r, db) ?? null : null),
       form: {
         ...base.form,
         smart: [
@@ -446,7 +463,8 @@ export const lotExpiryModels = {
       ...b,
       run: (db, r, answers, options = {}) => {
         const date = options.date ?? today();
-        const expired = expiredMovedLots(db, r, date);
+        // Odoo asks about expired lots only with product_expiry (stock.picking _check_expired_lots).
+        const expired = productExpiryOn(db) ? expiredMovedLots(db, r, date) : [];
         if (expired.length) {
           const ok = options.confirmExpired !== undefined
             ? options.confirmExpired
