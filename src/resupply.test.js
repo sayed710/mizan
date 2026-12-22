@@ -185,38 +185,49 @@ test('resupplyChain names, operation types, overview cards, multi-step paths, an
   const valBefore = valuationReport(db)[p]?.value ?? 0;
 
   db = resupplyChain(db, { route, product_id: p, qty: 6, origin: 'OP/00009' });
-  const chain = search(db, 'stock.picking').filter((pk) => pk.origin === 'OP/00009').sort((a, b) => a.id - b.id);
-  assert.equal(chain.length, 6);
   const transitId = transitLocationId(db, 1);
+  const ofChain = () => search(db, 'stock.picking').filter((pk) => pk.origin === 'OP/00009').sort((a, b) => a.id - b.id);
+  // The pulls are created up front: the supplier's pick and the receipt from transit; push rules add the other steps
+  // once the step before is done (Odoo _push_apply).
+  assert.deepEqual(ofChain().map((pk) => [pk.location_id, pk.location_dest_id, pk.picking_type, pk.state]), [
+    [sWh.lot_stock_id, sWh.wh_pack_stock_loc_id, 'internal', 'ready'],
+    [transitId, wWh.wh_input_stock_loc_id, 'internal', 'waiting'],
+  ]);
+
+  // Overview shows W/IN under its card while waiting
+  const overview1 = inventoryOverview(db, { companyId: 1 });
+  assert.equal(overview1.find((c) => c.type.id === wWh.in_type_id).waiting, 1);
+
+  for (let i = 0; i < 6; i += 1) {
+    const ready = ofChain().find((pk) => pk.state === 'ready');
+    if (ready.picking_type_id === sWh.out_type_id) {
+      // Overview shows the pushed S/OUT under its card
+      assert.equal(inventoryOverview(db, { companyId: 1 }).find((c) => c.type.id === sWh.out_type_id).ready, 1);
+    }
+    db = run(db, 'stock.picking', ready.id, 'Validate').db;
+    assert.equal(search(db, 'account.move').length, entriesBefore);
+    assert.equal(search(db, 'stock.valuation.layer').length, layersBefore);
+    assert.equal(ownedQuantity(db, read(db, 'product', p), 1), ownedBefore);
+    assert.equal(valuationReport(db)[p]?.value ?? 0, valBefore);
+  }
+  const byId = new Map(ofChain().map((pk) => [pk.id, pk]));
+  const chain = [ofChain().find((pk) => !pk.move_orig_picking_id)];
+  while (chain.length < byId.size) chain.push(ofChain().find((pk) => pk.move_orig_picking_id === chain.at(-1).id));
   assert.deepEqual(
     chain.map((pk) => [pk.location_id, pk.location_dest_id, pk.picking_type, pk.state]),
     [
-      [sWh.lot_stock_id, sWh.wh_pack_stock_loc_id, 'internal', 'ready'],
-      [sWh.wh_pack_stock_loc_id, sWh.wh_output_stock_loc_id, 'internal', 'waiting'],
-      [sWh.wh_output_stock_loc_id, transitId, 'internal', 'waiting'],
-      [transitId, wWh.wh_input_stock_loc_id, 'internal', 'waiting'],
-      [wWh.wh_input_stock_loc_id, wWh.wh_qc_stock_loc_id, 'internal', 'waiting'],
-      [wWh.wh_qc_stock_loc_id, wWh.lot_stock_id, 'internal', 'waiting'],
+      [sWh.lot_stock_id, sWh.wh_pack_stock_loc_id, 'internal', 'done'],
+      [sWh.wh_pack_stock_loc_id, sWh.wh_output_stock_loc_id, 'internal', 'done'],
+      [sWh.wh_output_stock_loc_id, transitId, 'internal', 'done'],
+      [transitId, wWh.wh_input_stock_loc_id, 'internal', 'done'],
+      [wWh.wh_input_stock_loc_id, wWh.wh_qc_stock_loc_id, 'internal', 'done'],
+      [wWh.wh_qc_stock_loc_id, wWh.lot_stock_id, 'internal', 'done'],
     ],
   );
   assert.equal(chain[2].picking_type_id, sWh.out_type_id);
   assert.match(chain[2].name, /^SUP\/OUT\//);
   assert.equal(chain[3].picking_type_id, wWh.in_type_id);
   assert.match(chain[3].name, /^WH\/IN\//);
-  for (let i = 1; i < chain.length; i += 1) assert.equal(chain[i].move_orig_picking_id, chain[i - 1].id);
-
-  // Overview shows S/OUT and W/IN under their respective cards when ready/waiting
-  const overview1 = inventoryOverview(db, { companyId: 1 });
-  assert.equal(overview1.find((c) => c.type.id === sWh.out_type_id).waiting, 1);
-  assert.equal(overview1.find((c) => c.type.id === wWh.in_type_id).waiting, 1);
-
-  for (const pk of chain) {
-    db = run(db, 'stock.picking', pk.id, 'Validate').db;
-    assert.equal(search(db, 'account.move').length, entriesBefore);
-    assert.equal(search(db, 'stock.valuation.layer').length, layersBefore);
-    assert.equal(ownedQuantity(db, read(db, 'product', p), 1), ownedBefore);
-    assert.equal(valuationReport(db)[p]?.value ?? 0, valBefore);
-  }
   assert.equal(warehouseQty(db, p, s), 4);
   assert.equal(warehouseQty(db, p, w), 6);
 
@@ -486,14 +497,17 @@ test('orderpoint effective route, 0 lead_days, unlimited qty, resupplyOptions, c
   archChain = run(archChain, 'stock.picking', rWait.id, 'Validate').db;
   assert.equal(located(archChain, p, wWh.lot_stock_id), 5);
 
-  // Steps changed while a chain is open: open chain keeps its path
+  // Steps changed while a chain is open: the transfers already made keep their places, and the push rules in force when
+  // a step is done decide what follows it (Odoo _push_apply): receiving in one step, nothing moves the goods on from Input.
   let stepDb = write(db, 'stock.warehouse', w, { reception_steps: 'two_steps' });
   stepDb = resupplyChain(stepDb, { route, product_id: p, qty: 3, origin: 'OP/STEPS' });
   stepDb = write(stepDb, 'stock.warehouse', w, { reception_steps: 'one_step' });
   const stepChain = search(stepDb, 'stock.picking').filter((pk) => pk.origin === 'OP/STEPS').sort((a, b) => a.id - b.id);
-  assert.equal(stepChain.length, 3);
+  assert.equal(stepChain.length, 2);
+  assert.equal(stepChain[1].location_dest_id, wWh.wh_input_stock_loc_id);
   for (const pk of stepChain) stepDb = run(stepDb, 'stock.picking', pk.id, 'Validate').db;
-  assert.equal(located(stepDb, p, wWh.lot_stock_id), 3);
+  assert.equal(search(stepDb, 'stock.picking').filter((pk) => pk.origin === 'OP/STEPS').length, 2);
+  assert.equal(located(stepDb, p, wWh.wh_input_stock_loc_id), 3);
 
   // Ring A <- B <- C <- A: replenish runs once with no endless loop
   let ringDb = cleanSetup().db;

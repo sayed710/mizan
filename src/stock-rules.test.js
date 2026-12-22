@@ -314,7 +314,7 @@ function withoutRules(db) {
     'stock.warehouse': db.records['stock.warehouse'].map((w) => Object.fromEntries(Object.entries(w).filter(([k]) => !links.includes(k)))) } };
 }
 
-test('every existing flow produces the same documents with the generated rules as without them', () => {
+test('every existing flow produces the same documents with the generated rules as without them, push steps once the step before is done', () => {
   const migrated = migrate(legacyDatabase());
   const legacy = withoutRules(migrated);
   const flows = {
@@ -341,8 +341,12 @@ test('every existing flow produces the same documents with the generated rules a
       return replenish(write(next, 'product', 8, { vendor_id: 2 }));
     },
   };
+  // The steps push rules add (from Input, Quality Control, Packing Zone, Output) come once the step before is done
+  // (Odoo _action_done → _push_apply), where the legacy planner made them up front, waiting.
+  const pushed = new Set(migrated.records['stock.rule'].filter((r) => r.action === 'push').map((r) => `${locName(migrated, r.location_src_id)}>${locName(migrated, r.location_dest_id)}`));
   for (const [name, flow] of Object.entries(flows)) {
-    const before = documents(flow(legacy), mark(legacy));
+    const legacyDocs = documents(flow(legacy), mark(legacy));
+    const before = { ...legacyDocs, pickings: legacyDocs.pickings.filter((p) => !pushed.has(`${p[1]}>${p[2]}`)) };
     const after = documents(flow(migrated), mark(migrated));
     assert.deepEqual(after, before, name);
     assert.ok(before.pickings.length + before.purchases.length + before.productions.length > 0, `${name} produced documents`);

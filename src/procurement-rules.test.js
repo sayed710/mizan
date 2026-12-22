@@ -32,6 +32,15 @@ const confirmPurchase = (db, lines, vals = {}) => {
   const po = create(db, 'purchase.order', { partner_id: 2, order_line: lines, ...vals });
   return { db: run(po.db, 'purchase.order', po.id, 'Confirm Order'), id: po.id };
 };
+/** Validate the first ready transfer of an order, `times` times (each validation pushes the next step). */
+const validateSteps = (db, key, id, times, options = {}) => {
+  let next = db;
+  for (let i = 0; i < times; i += 1) {
+    const ready = search(next, 'stock.picking').filter((p) => p[key] === id && p.state === 'ready').sort((a, b) => a.id - b.id)[0];
+    next = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(next, read(next, 'stock.picking', ready.id), undefined, options).db;
+  }
+  return next;
+};
 const setRules = (db, routeId, vals) => routeRules(db, routeId).reduce((acc, r) => write(acc, 'stock.rule', r.id, typeof vals === 'function' ? vals(r) : vals), db);
 
 test('a three-step delivery follows the delivery route rules: the pull takes from stock, push rules add pack and ship', () => {
@@ -39,13 +48,15 @@ test('a three-step delivery follows the delivery route rules: the pull takes fro
   const wh = mainWh(db);
   const customers = search(db, 'stock.location').find((l) => l.usage === 'customer').id;
   const chain = ruleChain(db, 7, customers, { warehouse_id: wh.id, upstream: false });
-  assert.deepEqual(chain.steps.map((s) => [locName(db, s.location_id), locName(db, s.location_dest_id), typeName(db, s.picking_type_id)]), [
-    ['WH/Stock', 'WH/Packing Zone', 'Pick'], ['WH/Packing Zone', 'WH/Output', 'Pack'], ['WH/Output', 'Customers', 'Delivery Orders'],
-  ]);
+  // Only the pull makes a move up front (Odoo _run_pull); the push rules add pack and ship once each step is done.
+  assert.deepEqual(chain.steps.map((s) => [locName(db, s.location_id), locName(db, s.location_dest_id), typeName(db, s.picking_type_id)]), [['WH/Stock', 'WH/Packing Zone', 'Pick']]);
+  assert.equal(chain.steps[0].final_id, customers);
   assert.equal(read(db, 'stock.rule', chain.rule.id).route_id, wh.delivery_route_id);
-  assert.equal(chain.reached, true);
+  assert.equal(chain.reached, true, 'the push rules would bring the goods to the customer');
   const sale = confirmSale(db, [{ product_id: 7, qty: 2, price_unit: 5, tax: 0 }]);
-  assert.deepEqual(transfers(sale.db, 'sale_id', sale.id).map((t) => t.slice(0, 3)), [
+  assert.deepEqual(transfers(sale.db, 'sale_id', sale.id).map((t) => t.slice(0, 3)), [['WH/Stock', 'WH/Packing Zone', 'Pick']]);
+  const shipped = validateSteps(sale.db, 'sale_id', sale.id, 2);
+  assert.deepEqual(transfers(shipped, 'sale_id', sale.id).map((t) => t.slice(0, 3)), [
     ['WH/Stock', 'WH/Packing Zone', 'Pick'], ['WH/Packing Zone', 'WH/Output', 'Pack'], ['WH/Output', 'Customers', 'Delivery Orders'],
   ]);
 });
@@ -53,27 +64,34 @@ test('a three-step delivery follows the delivery route rules: the pull takes fro
 test('rule lead times date each step: a pull step is due its delay earlier, a push step its delay after the step before', () => {
   let db = configured({ delivery_steps: 'pick_ship', reception_steps: 'three_steps' });
   const wh = mainWh(db);
-  // Odoo _get_stock_move_values (date_planned - delay) and _get_push_new_date (move date + delay).
+  // Odoo _get_stock_move_values (date_planned - delay) and _get_push_new_date (move date + delay, the move being done).
   db = setRules(db, wh.delivery_route_id, (r) => ({ delay: r.action === 'pull' ? 2 : 1 }));
   const promised = addDays('2030-03-01', 0);
   const sale = confirmSale(db, [{ product_id: 7, qty: 1, price_unit: 5, tax: 0 }], { commitment_date: promised });
-  assert.deepEqual(transfers(sale.db, 'sale_id', sale.id).map((t) => [t[2], t[3]]), [['Pick', addDays(promised, -2)], ['Delivery Orders', addDays(promised, -1)]]);
+  assert.deepEqual(transfers(sale.db, 'sale_id', sale.id).map((t) => [t[2], t[3]]), [['Pick', addDays(promised, -2)]]);
+  const picked = validateSteps(sale.db, 'sale_id', sale.id, 1, { date: '2030-02-26' });
+  assert.deepEqual(transfers(picked, 'sale_id', sale.id).map((t) => [t[2], t[3]]), [['Pick', addDays(promised, -2)], ['Delivery Orders', '2030-02-27']]);
 
   db = setRules(db, wh.reception_route_id, (r) => ({ delay: locName(db, r.location_dest_id) === 'WH/Quality Control' ? 3 : 0 }));
   const planned = '2030-04-10';
   const po = confirmPurchase(db, [{ product_id: 7, qty: 4, price_unit: 10, tax: 0, date_planned: planned }], { date_planned: planned });
-  const got = search(po.db, 'stock.picking').filter((p) => p.purchase_id === po.id).sort((a, b) => a.id - b.id);
-  assert.deepEqual(got.map((p) => [typeName(po.db, p.picking_type_id), p.scheduled_date]), [['Receipts', planned], ['Quality Control', addDays(planned, 3)], ['Storage', addDays(planned, 3)]]);
-  assert.deepEqual(got.map((p) => p.move_ids[0].date), [planned, addDays(planned, 3), addDays(planned, 3)], 'the moves keep the dates of their steps');
+  let got = search(po.db, 'stock.picking').filter((p) => p.purchase_id === po.id).sort((a, b) => a.id - b.id);
+  assert.deepEqual(got.map((p) => [typeName(po.db, p.picking_type_id), p.scheduled_date]), [['Receipts', planned]]);
+  const received = validateSteps(validateSteps(po.db, 'purchase_id', po.id, 1, { date: '2030-04-11' }), 'purchase_id', po.id, 1, { date: '2030-04-15' });
+  got = search(received, 'stock.picking').filter((p) => p.purchase_id === po.id).sort((a, b) => a.id - b.id);
+  assert.deepEqual(got.map((p) => [typeName(received, p.picking_type_id), p.scheduled_date]), [['Receipts', planned], ['Quality Control', '2030-04-14'], ['Storage', '2030-04-15']]);
+  assert.deepEqual(got.slice(1).map((p) => p.move_ids[0].date), ['2030-04-14', '2030-04-15'], 'the pushed moves carry the dates of their steps');
 });
 
 test('an automatic push rule adds no step: the move goes on to the rule destination itself', () => {
   let db = configured({ reception_steps: 'three_steps' });
   const wh = mainWh(db);
-  // Input → Quality Control becomes transparent: the receipt itself goes to quality control (Odoo _push_apply, auto).
+  // Input → Quality Control becomes transparent: once done, the receipt itself ends in quality control (Odoo _push_apply, auto).
   db = setRules(db, wh.reception_route_id, (r) => (locName(db, r.location_dest_id) === 'WH/Quality Control' ? { auto: 'transparent' } : {}));
   const po = confirmPurchase(db, [{ product_id: 7, qty: 4, price_unit: 10, tax: 0 }]);
-  assert.deepEqual(transfers(po.db, 'purchase_id', po.id).map((t) => t.slice(0, 3)), [
+  assert.deepEqual(transfers(po.db, 'purchase_id', po.id).map((t) => t.slice(0, 3)), [['Vendors', 'WH/Input', 'Receipts']]);
+  const received = validateSteps(po.db, 'purchase_id', po.id, 1);
+  assert.deepEqual(transfers(received, 'purchase_id', po.id).map((t) => t.slice(0, 3)), [
     ['Vendors', 'WH/Quality Control', 'Receipts'], ['WH/Quality Control', 'WH/Stock', 'Storage'],
   ]);
 });
@@ -100,7 +118,10 @@ test("a product's own route serves its lines while the rest of the order takes t
   db = write(categ.db, 'product', 8, { categ_id: categ.id });
   const sale = confirmSale(db, [{ product_id: 7, qty: 1, price_unit: 5, tax: 0 }, { product_id: 8, qty: 2, price_unit: 5, tax: 0 }]);
   assert.deepEqual(transfers(sale.db, 'sale_id', sale.id).map((t) => [t[0], t[1], t[2], t[4]]), [
-    ['WH/Stock', 'WH/Output', 'Pick', [7]], ['WH/Output', 'Customers', 'Delivery Orders', [7]], ['WH/Stock', 'Customers', 'Delivery Orders', [8]],
+    ['WH/Stock', 'WH/Output', 'Pick', [7]], ['WH/Stock', 'Customers', 'Delivery Orders', [8]],
+  ]);
+  assert.deepEqual(transfers(validateSteps(sale.db, 'sale_id', sale.id, 1), 'sale_id', sale.id).map((t) => [t[0], t[1], t[2], t[4]]), [
+    ['WH/Stock', 'WH/Output', 'Pick', [7]], ['WH/Stock', 'Customers', 'Delivery Orders', [8]], ['WH/Output', 'Customers', 'Delivery Orders', [7]],
   ]);
 });
 
@@ -114,15 +135,20 @@ test("a package's route serves the push steps too: its push rule beats the wareh
     location_dest_id: customers, picking_type_id: wh.int_type_id, warehouse_id: wh.id, company_id: 1 });
   db = push.db;
   const plain = ruleChain(db, 7, customers, { warehouse_id: wh.id, upstream: false });
-  assert.deepEqual(plain.steps.map((s) => typeName(db, s.picking_type_id)), ['Pick', 'Delivery Orders']);
+  assert.deepEqual(plain.steps.map((s) => typeName(db, s.picking_type_id)), ['Pick']);
   const packed = ruleChain(db, 7, customers, { warehouse_id: wh.id, upstream: false, package_route_ids: [route.id] });
-  assert.deepEqual(packed.steps.map((s) => typeName(db, s.picking_type_id)), ['Pick', typeName(db, wh.int_type_id)]);
-  assert.equal(packed.steps[1].rule_id, push.id);
-  // The delivery planner passes the line's package route to the whole chain.
+  assert.deepEqual(packed.steps.map((s) => typeName(db, s.picking_type_id)), ['Pick']);
+  assert.equal(packed.reached, true);
   const pkg = create(db, 'stock.quant.package', { name: 'PKG-ROUTE', route_id: route.id });
   db = pkg.db;
   const [chain] = planTransferChains(db, wh.id, 'outgoing', [{ product_id: 7, qty: 1 }], { lineValues: [{ package_id: pkg.id }] });
-  assert.deepEqual(chain.map((s) => s.picking_type_id), [wh.pick_type_id, wh.int_type_id]);
+  assert.deepEqual(chain.map((s) => s.picking_type_id), [wh.pick_type_id]);
+  // The sale line's package brings its route to the push once the pick is done: its push rule beats the warehouse's.
+  const sale = confirmSale(db, [{ product_id: 7, qty: 1, price_unit: 5, tax: 0, package_id: pkg.id }, { product_id: 8, qty: 1, price_unit: 5, tax: 0 }]);
+  const picked = validateSteps(sale.db, 'sale_id', sale.id, 1);
+  const pushed = search(picked, 'stock.picking').filter((p) => p.sale_id === sale.id && p.move_orig_picking_id);
+  assert.deepEqual(pushed.map((p) => [p.picking_type_id, p.move_ids.map((m) => m.product_id)]).sort((a, b) => a[0] - b[0]),
+    [[wh.out_type_id, [8]], [wh.int_type_id, [7]]].sort((a, b) => a[0] - b[0]));
 });
 
 test('a chain the rules leave short of its destination takes the warehouse step path', () => {
@@ -146,13 +172,14 @@ test('a resupply follows its route rules: the supplier picks and ships to transi
   const before = new Set(search(db, 'stock.picking').map((p) => p.id));
   db = resupplyTransfer(db, depot, mainWh(db).id, [{ product_id: 7, qty: 2 }]);
   const made = search(db, 'stock.picking').filter((p) => !before.has(p.id)).sort((a, b) => a.id - b.id);
+  // The pulls are created: the supplier's pick and the receipt from transit; the push rules add the ship and storage steps.
   assert.deepEqual(made.map((p) => [locName(db, p.location_id), locName(db, p.location_dest_id), typeName(db, p.picking_type_id), p.picking_type]), [
-    ['DEP/Stock', 'DEP/Output', 'Pick', 'internal'], ['DEP/Output', 'Inter-warehouse transit', 'Delivery Orders', 'internal'],
-    ['Inter-warehouse transit', 'WH/Input', 'Receipts', 'internal'], ['WH/Input', 'WH/Stock', 'Storage', 'internal'],
+    ['DEP/Stock', 'DEP/Output', 'Pick', 'internal'], ['Inter-warehouse transit', 'WH/Input', 'Receipts', 'internal'],
   ]);
-  assert.deepEqual(made.map((p) => Boolean(p.move_orig_picking_id)), [false, true, true, true], 'one linked chain');
+  assert.deepEqual(made.map((p) => p.move_orig_picking_id ?? null), [null, made[0].id], 'one linked chain');
+  assert.deepEqual(made.map((p) => locName(db, p.forecasted_location_id)), ['Inter-warehouse transit', 'WH/Stock']);
   // The receipt from transit is due a day before the need, and the supplier ships for that date.
-  assert.deepEqual(made.map((p) => p.scheduled_date), Array(4).fill(addDays(today(), -1)));
+  assert.deepEqual(made.map((p) => p.scheduled_date), Array(2).fill(addDays(today(), -1)));
 });
 
 const routeKeys = (db, ids) => (ids ?? []).map((id) => read(db, 'stock.route', id)).map((r) => r.global_route ?? r.name);
