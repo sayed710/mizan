@@ -11,7 +11,7 @@ import { canSeeCost } from '../access.js';
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
 import { addLotCustomer, addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
 import { findLotByName } from './lot-valuation.js';
-import { procure, routeAction } from './routes.js';
+import { procure, supplyLines } from './routes.js';
 import { legacyRouteIds } from './product-routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
@@ -1232,12 +1232,9 @@ export const salesModels = {
           run: (db, r) => {
             const comboErr = comboOrderError(db, r);
             if (comboErr) throw new Error(comboErr);
-            const lines = (r.order_line ?? []).map((l) => {
-              const product = read(db, 'product', l.product_id);
-              return product?.type === 'goods' ? { ...l, procurement_route: routeAction(db, product, l, { company_id: r.company_id, warehouse_id: r.warehouse_id }) } : l;
-            });
+            const { lines, missing } = supplyLines(db, r);
             const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines });
-            const { db: procured, stockLines } = procure(confirmed, read(confirmed, 'sale.order', r.id));
+            const { db: procured, stockLines } = procure(confirmed, read(confirmed, 'sale.order', r.id), missing);
             return { db: createPicking(procured, { type: 'outgoing', partner_id: r.partner_shipping_id ?? r.partner_id, origin: r.name, lines: stockLines, link: { sale_id: r.id }, carrier_id: r.carrier_id ?? null, scheduled_date: r.commitment_date }) };
           },
         },
