@@ -6132,6 +6132,15 @@ const ar = {
   'Transfers with validated landed costs cannot be corrected; use a return or a new receipt instead': 'لا يمكن تصحيح التحويلات التي لها تكاليف إضافية معتمدة؛ استخدم مرتجعاً أو استلاماً جديداً بدلاً من ذلك',
   'Cannot go below the quantity already returned': 'لا يمكن النزول عن الكمية المرتجعة بالفعل',
   'The next transfer already took this quantity': 'أخذ التحويل التالي هذه الكمية بالفعل',
+  // Product availability of transfers (picking-availability.js).
+  'Product Availability': 'توفر المنتجات',
+  'Latest product availability status of the picking': 'آخر حالة لتوفر منتجات التحويل',
+  'Product Availability State': 'حالة توفر المنتجات',
+  'Expected': 'متوقع',
+  'Late Availability': 'توفر متأخر',
+  'Forecast Availability': 'التوفر المتوقع',
+  'Exp {date}': 'متوقع {date}',
+  'Forecasted Report': 'تقرير التوقعات',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
