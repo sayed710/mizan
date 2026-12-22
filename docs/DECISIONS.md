@@ -47,7 +47,9 @@ ETA submission needs:
 - the taxpayer's API credentials;
 - a signing certificate (a USB token or an HSM).
 
-The document format, validation and submission client can be built first. Live submission waits for those credentials.
+The document format, validation and submission client are built first. Live submission waits for those credentials.
+
+Until then `node scripts/eta-simulator.mjs` stands in for ETA and for the signer on this machine. It follows the published contract, signs with a throwaway certificate (real CAdES-BES, openssl 3) and prints the `MIZAN_ETA_*` values to start the server with. Passing against it does not replace the preprod test with the taxpayer's own registration.
 
 ## D5. UAE e-invoices (ACC-019): send through Flick Network
 
