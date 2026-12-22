@@ -69,7 +69,7 @@ function settleBatches(before, db) {
 }
 
 /** A ready transfer holds its goods; one still waiting for the rest ("When all products are ready") holds what it found. */
-const holdsStock = (r) => RESERVING.includes(r.picking_type) && (r.state === 'ready' || (r.state === 'waiting' && (r.move_ids ?? []).some(partlyHeld)));
+export const holdsStock = (r) => RESERVING.includes(r.picking_type) && (r.state === 'ready' || (r.state === 'waiting' && (r.move_ids ?? []).some(partlyHeld)));
 
 /** A line without what its reservation put on it: the quantity, the lot and the packages, unless its done quantity was entered. */
 export function releasedLine(line) {

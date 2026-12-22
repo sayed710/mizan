@@ -59,7 +59,7 @@ export function explode(db, mo) {
 }
 
 // Components count as available only when free: stock reserved by deliveries or other MOs is left alone.
-const availability = (db, moves, moId) => (moves.every((m) => {
+export const availability = (db, moves, moId) => (moves.every((m) => {
   const p = read(db, 'product', m.product_id);
   return p?.type !== 'goods' || freeQty(db, p.id, null, moId) >= m.to_consume;
 }) ? 'available' : 'waiting');
