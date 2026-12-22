@@ -6,7 +6,7 @@ import { locationCompleteName } from './location-fields.js';
 import { effectivePickingType, transferWarehouse } from './stock-location.js';
 import { stockUomId } from './uom.js';
 import { resolvePrintPackageNames } from './package-move.js';
-import { packageSubtreeQuants } from './package-tree.js';
+import { packageSubtreeIds, packageSubtreeQuants, plannedPackageChain } from './package-tree.js';
 import { transferPackageIds } from './package-ops.js';
 
 const EPS = 1e-8;
@@ -158,6 +158,29 @@ export function packageContents(db, pkg) {
   return (pkg.content ?? []).filter((l) => l.product_id && Number(l.qty) > EPS).map((l) => ({ ...about(db, l.product_id), qty: Number(l.qty), lot: '' }));
 }
 
+/**
+ * What a package holds on a transfer's package report (Odoo report_picking_packages). Odoo reads the package's quants,
+ * which stay with the package wherever the transfer took it, the customer included; Mizan keeps no stock at a
+ * customer, so once a delivery is done its package has none left. The contents then come from the transfer's own
+ * lines that went into the package or one inside it (or moved it whole), by product and lot.
+ */
+export function pickingPackageContents(db, picking, pkg) {
+  if (!pkg) return [];
+  if (packageSubtreeQuants(db, pkg.id).length) return packageContents(db, pkg);
+  const nested = new Set(packageSubtreeIds(db, pkg.id));
+  // A package inside it now, or one the transfer plans to put in it (package_dest_id) before it is done.
+  const inside = (id) => Boolean(id) && (nested.has(id) || plannedPackageChain(db, id).includes(pkg.id));
+  const rows = new Map();
+  for (const l of picking?.move_ids ?? []) {
+    const qty = processed(picking, l);
+    if (!l.product_id || !inside(l.result_package_id ?? l.package_id) || !(qty > EPS)) continue;
+    const lot = l.lot_id ? read(db, 'stock.lot', l.lot_id)?.name ?? l.lot_name ?? '' : l.lot_name ?? '';
+    const key = `${l.product_id}|${lot}`;
+    rows.set(key, rows.has(key) ? { ...rows.get(key), qty: rows.get(key).qty + qty } : { ...about(db, l.product_id), qty, lot });
+  }
+  return rows.size ? [...rows.values()] : packageContents(db, pkg);
+}
+
 /** Batch: its transfers, then every line grouped by the places it goes between. */
 export function batchOperations(db, batch) {
   const pickings = (batch.picking_lines ?? []).map((l) => read(db, 'stock.picking', l.picking_id)).filter((p) => p && p.state !== 'cancel');
@@ -215,19 +238,43 @@ export function labelsLink(model, ids, opts = {}) {
   return `#/labels/${model}?${params.toString()}`;
 }
 
-/** Link to the product or lot labels a transfer's operation type auto-prints. */
-export function autoPrintLabelsLink(db, picking, kind, type = effectivePickingType(db, picking)) {
+/**
+ * Link to the product or lot labels a transfer's operation type auto-prints. `auto` makes the label page print them by
+ * itself once it opens (Odoo's do_multi_print), then go on to `next` when there is more to print.
+ */
+export function autoPrintLabelsLink(db, picking, kind, type = effectivePickingType(db, picking), { auto = false, next = null } = {}) {
+  const chain = auto ? { autoprint: true, next } : {};
   if (kind === 'lots') {
     const o = lotLabelOptions(type?.lot_label_format);
-    return labelsLink('stock.picking', [picking.id], { kind: 'lots', format: o.format, unit: o.perUnit });
+    return labelsLink('stock.picking', [picking.id], { kind: 'lots', format: o.format, unit: o.perUnit, ...chain });
   }
   const o = productLabelOptions(type?.product_label_format);
-  return labelsLink('stock.picking', [picking.id], { kind: 'products', format: o.format, type: o.type, zpl: o.format === 'zpl' ? o.zplSize : null, price: o.withPrice });
+  return labelsLink('stock.picking', [picking.id], { kind: 'products', format: o.format, type: o.type, zpl: o.format === 'zpl' ? o.zplSize : null, price: o.withPrice, ...chain });
 }
 
-/** Link to a package label after Put in Pack (Odoo stock.package.label.layout: one label per page as PDF, or ZPL). */
+const LABEL_KINDS = { product_labels: 'products', lot_labels: 'lots' };
+
+/**
+ * The labels a transfer auto-prints, as one link: the first label page prints and opens the next, as Odoo prints its
+ * reports one after the other. Null when there is no label to print.
+ */
+export function autoPrintLabelsChain(db, pickings, reports, type = null) {
+  let next = null;
+  for (const report of [...reports].reverse()) {
+    if (!LABEL_KINDS[report]) continue;
+    for (const picking of [...pickings].reverse()) next = autoPrintLabelsLink(db, picking, LABEL_KINDS[report], type ?? effectivePickingType(db, picking), { auto: true, next });
+  }
+  return next;
+}
+
+/** Link to a package label after Put in Pack (Odoo stock.package.label.layout: one label per page as PDF, or ZPL), printed as it opens. */
 export function packageLabelLink(ids, format) {
-  return labelsLink('stock.quant.package', ids, { format: format === 'zpl' ? 'zpl' : 'dymo' });
+  return labelsLink('stock.quant.package', ids, { format: format === 'zpl' ? 'zpl' : 'dymo', autoprint: true });
+}
+
+/** A link the label page may go on to after printing: another label page of the app, nothing else. */
+export function safeLabelsNext(value) {
+  return typeof value === 'string' && /^#\/labels\/[a-z.]+\?/.test(value) ? value : null;
 }
 
 const STOCK_PRINTS = ['slip', 'return', 'packages'];
@@ -250,13 +297,13 @@ export function autoPrintReports(db, picking, type = effectivePickingType(db, pi
 }
 
 /**
- * Where to go after validation to print what the operation type auto-prints: the print page with its documents (it
- * offers the labels too), or straight to the label page when labels are all there is to print. Null when nothing prints.
+ * Where to go after validation to print what the operation type auto-prints: the print page with its documents, which
+ * goes on to the labels once they are printed, or straight to the label pages, each printing as it opens, when labels
+ * are all there is to print. Null when nothing prints.
  */
 export function autoPrintTarget(db, picking, type = effectivePickingType(db, picking)) {
   const reports = autoPrintReports(db, picking, type);
   if (!reports.length) return null;
-  const docs = reports.filter((r) => STOCK_PRINTS.includes(r));
-  if (!docs.length && reports.length === 1) return autoPrintLabelsLink(db, picking, reports[0] === 'lot_labels' ? 'lots' : 'products', type);
+  if (!reports.some((r) => STOCK_PRINTS.includes(r))) return autoPrintLabelsChain(db, [picking], reports, type);
   return `#/print/stock.picking/${picking.id}?report=${reports.join(',')}`;
 }

@@ -12,7 +12,8 @@ import { applyDiff, diffDb } from './sync.js';
 import { invoiceLotTable, invoicedLotValues } from './models/invoice-lots.js';
 import { applyInventoryFeatureSettings, inventoryFeature } from './models/inventory-features.js';
 import {
-  LOT_LABEL_FORMATS, PRODUCT_LABEL_FORMATS, autoPrintReports, autoPrintTarget, labelsLink, lotLabelOptions, productLabelOptions, stockDocument, stockDocuments,
+  LOT_LABEL_FORMATS, PRODUCT_LABEL_FORMATS, autoPrintLabelsChain, autoPrintReports, autoPrintTarget, labelsLink, lotLabelOptions, packageContents,
+  pickingPackageContents, productLabelOptions, safeLabelsNext, stockDocument, stockDocuments,
 } from './models/stock-print.js';
 import { zeroDemandWizard } from './models/picking-actions.js';
 import { packDestinations, putInPack } from './models/put-in-pack.js';
@@ -135,6 +136,62 @@ test('a credit note lists the lots that came back for it', () => {
   assert.deepEqual(lots(credited.db, credited.note), [['LOT-B', 2]], 'the returned lot, counted positive on the credit note');
 });
 
+test('a credit note with nothing returned lists no lot, and a partial return lists only the lot that came back', () => {
+  const e = env();
+  // Delivered in two goes: LOT-A (3) first, then LOT-B (2) on the backorder.
+  const so = create(e.db, 'sale.order', { partner_id: 3, order_line: [{ product_id: e.lotted, qty: 5, price_unit: 10, tax: 0 }] });
+  let db = run(so.db, 'sale.order', so.id, 'Confirm').db;
+  const first = search(db, 'stock.picking').find((p) => p.sale_id === so.id);
+  db = write(db, 'stock.picking', first.id, { move_ids: pick(db, first.id).move_ids.map((l) => ({ ...l, quantity: l.lot_name === 'LOT-A' ? 3 : 0 })) });
+  db = run(db, 'stock.picking', first.id, 'Validate', undefined, { backorder: true }).db;
+  const later = search(db, 'stock.picking').find((p) => p.sale_id === so.id && p.id !== first.id);
+  db = run(db, 'stock.picking', later.id, 'Validate').db;
+  db = run(db, 'sale.order', so.id, 'Create Invoice').db;
+  const inv = invoiceOf(db, so.id);
+  db = run(db, 'account.move', inv.id, 'Confirm').db;
+  assert.deepEqual(lots(db, inv), [['LOT-A', 3], ['LOT-B', 2]]);
+  // The deliveries count against a credit note (Odoo's is_stock_return for out_refund) and only make up what the
+  // invoice billed, so with nothing back no lot prints.
+  const none = creditOf(db, inv, 2);
+  assert.deepEqual(lots(none.db, none.note), []);
+  db = returnLotB(db, later.id, 1);
+  const partial = creditOf(db, inv, 1);
+  assert.deepEqual(lots(partial.db, partial.note), [['LOT-B', 1]], 'the later lot that came back, not the first one delivered');
+});
+
+test('like Odoo, a cancelled invoice still prints its lots, as if no earlier invoice billed any', () => {
+  const e = env();
+  let { db, so } = soldAndDelivered(e);
+  db = run(db, 'sale.order', so, 'Create Invoice').db;
+  const inv = invoiceOf(db, so);
+  db = run(db, 'account.move', inv.id, 'Confirm').db;
+  // Odoo sale_stock _get_invoiced_lot_values returns early only for a draft (self.state == 'draft').
+  assert.deepEqual(invoicedLotValues(db, { ...read(db, 'account.move', inv.id), state: 'cancel' }).map((r) => [r.lot_name, r.quantity]), [['LOT-A', 3], ['LOT-B', 2]]);
+});
+
+test('an earlier invoice linked to the order line only by its id still counts', () => {
+  const e = env();
+  let { db, so } = soldAndDelivered(e);
+  // An imported order whose line has an id, billed first by an older invoice that names neither the order nor a line key.
+  db = write(db, 'sale.order', so, { order_line: read(db, 'sale.order', so).order_line.map((l) => ({ ...l, id: 9001 })) });
+  db = run(db, 'sale.order', so, 'Create Invoice').db;
+  const old = invoiceOf(db, so);
+  db = write(db, 'account.move', old.id, { invoice_line_ids: old.invoice_line_ids.map((l) => ({ ...l, qty: 4 })) });
+  db = run(db, 'account.move', old.id, 'Confirm').db;
+  db = run(db, 'sale.order', so, 'Create Invoice').db;
+  const next = invoiceOf(db, so);
+  assert.notEqual(next.id, old.id);
+  // Posted documents cannot be edited, so the older link is set in the stored record directly, as an import left it.
+  const legacy = (base, saleId) => ({ ...base, records: { ...base.records, 'account.move': base.records['account.move'].map((m) => (m.id !== old.id ? m
+    : { ...m, sale_id: saleId, invoice_line_ids: m.invoice_line_ids.map(({ sale_line_key: _key, ...l }) => (l.product_id ? { ...l, sale_line_id: 9001 } : l)) })) } });
+  db = legacy(db, null);
+  db = run(db, 'account.move', next.id, 'Confirm').db;
+  assert.deepEqual(lots(db, next), [['LOT-B', 1]], 'the older invoice billed LOT-A and one of LOT-B');
+  // A line id from another order's document is that order's line, not this one's.
+  const other = legacy(db, so + 1000);
+  assert.deepEqual(lots(other, next), [['LOT-A', 1]]);
+});
+
 test('only goods lines of customer invoices with a date count', () => {
   const e = env();
   let { db, so } = soldAndDelivered(e);
@@ -211,7 +268,7 @@ test('labels alone open the label page with the operation type\'s format', () =>
   let db = withType(e.db, e, { auto_print_product_labels: true, product_label_format: 'qr_4x12' });
   const d = plainDelivery(e, db);
   const res = run(d.db, 'stock.picking', d.id, 'Validate');
-  assert.equal(res.go, `#/labels/stock.picking?ids=${d.id}&kind=products&format=4x12&type=qr&price=0`);
+  assert.equal(res.go, `#/labels/stock.picking?ids=${d.id}&kind=products&format=4x12&type=qr&price=0&autoprint=1`, 'the label page prints as it opens');
   db = withType(res.db, e, { auto_print_product_labels: true, product_label_format: 'barcode_zpl_jewelry_price', auto_print_delivery_slip: true });
   const both = plainDelivery(e, db);
   assert.equal(run(both.db, 'stock.picking', both.id, 'Validate').go, `#/print/stock.picking/${both.id}?report=slip,product_labels`, 'with a document, labels are offered from the print page');
@@ -224,13 +281,48 @@ test('lot labels print only when the transfer moved lots and lots are on; packag
   assert.deepEqual(autoPrintReports(d.db, pick(d.db, d.id)), [], 'no lot and no package on a plain delivery');
   const lotted = plainDelivery(e, d.db, { move_ids: [{ product_id: e.lotted, qty: 1 }] });
   const res = run(lotted.db, 'stock.picking', lotted.id, 'Validate');
-  assert.equal(res.go, `#/labels/stock.picking?ids=${lotted.id}&kind=lots&format=zpl&unit=1`);
+  assert.equal(res.go, `#/labels/stock.picking?ids=${lotted.id}&kind=lots&format=zpl&unit=1&autoprint=1`);
   const off = updateSettings(res.db, { group_stock_production_lot: false });
   assert.deepEqual(autoPrintReports(off, pick(off, lotted.id), deliveryType(off, e)), []);
   const packed = plainDelivery(e, res.db);
   db = putInPack(packed.db, pick(packed.db, packed.id));
   assert.deepEqual(autoPrintReports(db, pick(db, packed.id)), ['packages']);
   assert.equal(autoPrintTarget(db, pick(db, packed.id)), `#/print/stock.picking/${packed.id}?report=packages`);
+});
+
+test('the package report of a done delivery lists what the transfer put in the package', () => {
+  const e = env();
+  let db = updateSettings(withType(e.db, e, { auto_print_packages: true }), { group_stock_tracking_lot: true });
+  const d = plainDelivery(e, db, { move_ids: [{ product_id: e.plain, qty: 2 }, { product_id: e.lotted, qty: 2 }] });
+  db = putInPack(d.db, pick(d.db, d.id));
+  const [pkg] = search(db, 'stock.quant.package').filter((p) => pick(db, d.id).move_ids.some((l) => l.result_package_id === p.id));
+  const rows = (base) => pickingPackageContents(base, pick(base, d.id), read(base, 'stock.quant.package', pkg.id)).map((r) => [r.product, r.qty, r.lot]);
+  assert.deepEqual(rows(db), [['Plain', 2, ''], ['Lotted', 2, 'LOT-A']], 'before validation: what the lines will put in it');
+  const res = run(db, 'stock.picking', d.id, 'Validate');
+  assert.equal(res.go, `#/print/stock.picking/${d.id}?report=packages`);
+  // The delivered goods have left the stock, so the package has no quant left: the transfer's lines say what it held.
+  assert.deepEqual(packageContents(res.db, read(res.db, 'stock.quant.package', pkg.id)), []);
+  assert.deepEqual(rows(res.db), [['Plain', 2, ''], ['Lotted', 2, 'LOT-A']]);
+  // A package that still holds stock (a receipt) reads its quants, as Odoo's report does.
+  const r = create(res.db, 'stock.picking', { picking_type: 'incoming', state: 'ready', location_dest_id: e.wh.lot_stock_id, move_ids: [{ product_id: e.plain, qty: 4 }] });
+  db = putInPack(r.db, pick(r.db, r.id));
+  db = run(db, 'stock.picking', r.id, 'Validate').db;
+  const received = read(db, 'stock.quant.package', pick(db, r.id).move_ids[0].result_package_id);
+  assert.deepEqual(pickingPackageContents(db, pick(db, r.id), received), packageContents(db, received));
+  assert.deepEqual(packageContents(db, received).map((x) => [x.product, x.qty]), [['Plain', 4]]);
+});
+
+test('labels alone print one page after the other, each as it opens', () => {
+  const e = env();
+  const db = withType(e.db, e, { auto_print_product_labels: true, product_label_format: 'qr_dymo', auto_print_lot_labels: true });
+  const d = plainDelivery(e, db, { move_ids: [{ product_id: e.lotted, qty: 1 }] });
+  const res = run(d.db, 'stock.picking', d.id, 'Validate');
+  const lotsPage = `#/labels/stock.picking?ids=${d.id}&kind=lots&format=4x12&unit=0&autoprint=1`;
+  assert.equal(res.go, `#/labels/stock.picking?ids=${d.id}&kind=products&format=dymo&type=qr&price=0&autoprint=1&next=${encodeURIComponent(lotsPage)}`);
+  assert.equal(new URLSearchParams(res.go.split('?')[1]).get('next'), lotsPage);
+  assert.equal(autoPrintLabelsChain(res.db, [pick(res.db, d.id)], ['slip']), null, 'no label, no chain');
+  assert.equal(safeLabelsNext(lotsPage), lotsPage);
+  for (const bad of ['https://example.com/#/labels/x?ids=1', 'javascript:alert(1)', '#/print/stock.picking/1', null, 7]) assert.equal(safeLabelsNext(bad), null, String(bad));
 });
 
 test('Put in Pack opens the label of the new package when the operation type asks for it', () => {
@@ -240,13 +332,13 @@ test('Put in Pack opens the label of the new package when the operation type ask
   const res = run(d.db, 'stock.picking', d.id, 'Put in Pack', {});
   const pkg = pick(res.db, d.id).move_ids[0].result_package_id;
   assert.ok(pkg);
-  assert.equal(res.go, `#/labels/stock.quant.package?ids=${pkg}&format=dymo`, 'a PDF package label is one label per page');
+  assert.equal(res.go, `#/labels/stock.quant.package?ids=${pkg}&format=dymo&autoprint=1`, 'a PDF package label is one label per page, printed as it opens');
   const zpl = withType(res.db, e, { package_label_to_print: 'zpl' });
   const other = plainDelivery(e, zpl, { move_ids: [{ product_id: e.plain, qty: 4 }] });
   const split = run(other.db, 'stock.picking', other.id, 'Put in Pack', { package_size: 2 });
   const ids = pick(split.db, other.id).move_ids.map((l) => l.result_package_id);
   assert.equal(new Set(ids).size, 2);
-  assert.equal(split.go, `#/labels/stock.quant.package?ids=${encodeURIComponent(ids.join(','))}&format=zpl`, 'every package of a split gets its label');
+  assert.equal(split.go, `#/labels/stock.quant.package?ids=${encodeURIComponent(ids.join(','))}&format=zpl&autoprint=1`, 'every package of a split gets its label');
   // Placing packed goods into a container prints nothing (Odoo stock.package _post_put_in_pack_hook).
   const container = run(split.db, 'stock.picking', other.id, 'Put in Pack', {});
   assert.equal(container.go, undefined);

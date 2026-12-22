@@ -168,6 +168,66 @@ function moveTitle(rec, tr = (s) => s, db = null) {
 }
 
 /** Generate a genuine Unicode/RTL-capable PDF binary for an `account.move` invoice/credit note and chosen `pdfReportId`. */
+/** Text wrapped to a column: whole words where they fit, a word wider than the column broken where it has to be. */
+export function fitColumn(pdf, text, width, size) {
+  const out = [];
+  for (const line of pdf.wrapText(String(text ?? ''), width, size)) {
+    if (pdf.measureText(line, size) <= width) { out.push(line); continue; }
+    let chunk = '';
+    for (const ch of line) {
+      if (chunk && pdf.measureText(chunk + ch, size) > width) { out.push(chunk); chunk = ch; } else chunk += ch;
+    }
+    if (chunk) out.push(chunk);
+  }
+  return out.length ? out : [''];
+}
+
+const LOT_LINE_H = 12;
+
+/**
+ * The SN/LN table of a customer invoice (Odoo stock_account report_invoice): product, quantity and lot over half the
+ * page. Each cell wraps within its column and a row is as tall as its tallest cell, starting on a new page (with the
+ * header again) when it does not fit.
+ */
+export function drawInvoiceLotTable(pdf, rows, { isRtl = false, tr = (s) => s, color = [0.07, 0.09, 0.13] } = {}) {
+  if (!rows?.length) return;
+  const textAlign = isRtl ? 'right' : 'left';
+  const numAlign = isRtl ? 'left' : 'right';
+  const half = CONTENT_W / 2;
+  const left = isRtl ? PAGE_W - MARGIN_X - half : MARGIN_X;
+  const pad = 4;
+  const gap = 8;
+  // Columns from the reading start: product 45%, quantity 20%, lot 35% of the table.
+  const productW = half * 0.45 - pad - gap / 2;
+  const qtyW = half * 0.2 - gap;
+  const lotW = half * 0.35 - pad - gap / 2;
+  const productX = isRtl ? left + half - pad : left + pad;
+  const qtyX = isRtl ? left + half * 0.35 + gap / 2 : left + half * 0.65 - gap / 2;
+  const lotX = isRtl ? left + pad : left + half - pad;
+  const drawHeader = () => {
+    pdf.ensureSpace(24);
+    pdf.fillRect(left, pdf.y - 4, half, 18, [0.94, 0.95, 0.97]);
+    pdf.drawText(productX, pdf.y + 8, tr('Product'), { size: 8.5, bold: true, color, align: textAlign });
+    pdf.drawText(qtyX, pdf.y + 8, tr('Quantity'), { size: 8.5, bold: true, color, align: numAlign });
+    pdf.drawText(lotX, pdf.y + 8, tr('SN/LN'), { size: 8.5, bold: true, color, align: numAlign });
+    pdf.drawLine(left, pdf.y + 15, left + half, pdf.y + 15, { width: 0.75, color: [0.12, 0.14, 0.19] });
+    pdf.y += 28;
+  };
+  drawHeader();
+  for (const row of rows) {
+    const cells = [
+      [productX, fitColumn(pdf, row.product_name, productW, 9), textAlign],
+      [qtyX, fitColumn(pdf, `${row.quantity}${row.uom_name ? ` ${tr(row.uom_name)}` : ''}`, qtyW, 9), numAlign],
+      [lotX, fitColumn(pdf, row.lot_name, lotW, 9), numAlign],
+    ];
+    const lines = Math.max(...cells.map(([, text]) => text.length));
+    pdf.ensureSpace(lines * LOT_LINE_H + 4, drawHeader);
+    for (const [x, text, align] of cells) text.forEach((line, i) => pdf.drawText(x, pdf.y + i * LOT_LINE_H, line, { size: 9, color, align }));
+    pdf.y += lines * LOT_LINE_H + 4;
+  }
+  pdf.y += 8;
+}
+
 export async function generateInvoicePdf(db, move, { pdfReportId = null, company = null, lang = null, blobs = null } = {}) {
   const docCompany = company ?? documentCompany(db, move);
   if (!docCompany) throw new Error('Configure the document company before emailing.');
@@ -469,32 +529,7 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
   }
 
   // Lots & serial numbers delivered for this invoice (Odoo stock_account report_invoice, group_lot_on_invoice).
-  const lotRows = invoiceLotTable(db, move);
-  if (lotRows.length) {
-    const half = CONTENT_W / 2;
-    const left = isRtl ? PAGE_W - MARGIN_X - half : MARGIN_X;
-    const lotProductX = isRtl ? PAGE_W - MARGIN_X - 4 : MARGIN_X + 4;
-    const lotQtyX = isRtl ? left + half * 0.45 : left + half * 0.65;
-    const lotNameX = isRtl ? left + 4 : left + half - 4;
-    const drawLotHeader = () => {
-      pdf.ensureSpace(24);
-      pdf.fillRect(left, pdf.y - 4, half, 18, [0.94, 0.95, 0.97]);
-      pdf.drawText(lotProductX, pdf.y + 8, tr('Product'), { size: 8.5, bold: true, color: dark, align: textAlign });
-      pdf.drawText(lotQtyX, pdf.y + 8, tr('Quantity'), { size: 8.5, bold: true, color: dark, align: numAlign });
-      pdf.drawText(lotNameX, pdf.y + 8, tr('SN/LN'), { size: 8.5, bold: true, color: dark, align: numAlign });
-      pdf.drawLine(left, pdf.y + 15, left + half, pdf.y + 15, { width: 0.75, color: [0.12, 0.14, 0.19] });
-      pdf.y += 28;
-    };
-    drawLotHeader();
-    for (const row of lotRows) {
-      pdf.ensureSpace(16, drawLotHeader);
-      pdf.drawText(lotProductX, pdf.y, row.product_name, { size: 9, color: dark, align: textAlign });
-      pdf.drawText(lotQtyX, pdf.y, `${row.quantity}${row.uom_name ? ` ${tr(row.uom_name)}` : ''}`, { size: 9, color: dark, align: numAlign });
-      pdf.drawText(lotNameX, pdf.y, row.lot_name, { size: 9, color: dark, align: numAlign });
-      pdf.y += 16;
-    }
-    pdf.y += 8;
-  }
+  drawInvoiceLotTable(pdf, invoiceLotTable(db, move), { isRtl, tr, color: dark });
 
   // Total Amount in Words
   const totalWords = invoiceTotalInWords(db, move, docCompany, effectiveLang);

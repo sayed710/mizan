@@ -76,7 +76,8 @@ const roundTo = (qty, rounding) => {
 
 /**
  * Rows of the invoice's lots table: { product_name, quantity, uom_name, lot_name, lot_id }, one per lot (Odoo
- * _get_invoiced_lot_values). Only a posted (not draft) customer invoice or credit note with a date has them. The lots
+ * _get_invoiced_lot_values). A customer invoice or credit note with a date that is not a draft has them: like Odoo,
+ * which tests only for draft, a cancelled one still prints its lots, counted as if no earlier invoice billed any. The lots
  * delivered for the invoiced order lines are spread over the invoices in date order: what earlier posted invoices of
  * the same lines billed is taken from the first deliveries, a return gives units back to the lot it returns, and the
  * rest goes to this invoice up to the quantity it bills per product. A credit note counts the other way round.
@@ -95,8 +96,10 @@ export function invoicedLotValues(db, move) {
   for (const m of db.records['account.move'] ?? []) {
     if (!CUSTOMER_DOCS.includes(m.move_type) || m.state !== 'posted') continue;
     (m.invoice_line_ids ?? []).forEach((line, i) => {
-      // An order line's key is unique, so a credit note linked to the order only through its lines still counts.
-      if (!line.product_id || line.down_payment_key || (m.sale_id !== order.id && !line.sale_line_key)) return;
+      // An order line's key is unique, so a credit note linked to the order only through its lines still counts; an
+      // older line linked by the order line's id counts too unless its document belongs to another order (Odoo reads
+      // the order lines' invoice_lines, whatever the document says).
+      if (!line.product_id || line.down_payment_key || (m.sale_id != null && m.sale_id !== order.id && !line.sale_line_key)) return;
       if (linked.has(orderLineIndex(order, line))) all.push({ move: m, line, i });
     });
   }

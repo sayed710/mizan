@@ -6,7 +6,7 @@ import { display, formatDate } from '../ui.jsx';
 import { BarcodeSvg } from './BarcodeSvg.jsx';
 import { code128 } from '../code128.js';
 import { addressLines, documentCompany } from '../models/company.js';
-import { autoPrintLabelsLink, batchOperations, deliverySlip, packageContents, pickingOperations, pickingPackagesForPrint, returnSlip, stockDocuments } from '../models/stock-print.js';
+import { autoPrintLabelsChain, autoPrintLabelsLink, batchOperations, deliverySlip, packageContents, pickingOperations, pickingPackageContents, pickingPackagesForPrint, returnSlip, stockDocuments } from '../models/stock-print.js';
 
 const RETURN_COMMAND = 'OBTRETU'; // scanning it opens the return of the transfer scanned before it
 const STATES = { draft: 'Draft', waiting: 'Waiting', ready: 'Ready', done: 'Done', cancel: 'Cancelled' };
@@ -163,8 +163,8 @@ function ReturnSlip({ db, picking, company }) {
   );
 }
 
-function PackageContents({ db, pack, company }) {
-  const rows = packageContents(db, pack);
+function PackageContents({ db, pack, company, picking = null }) {
+  const rows = picking ? pickingPackageContents(db, picking, pack) : packageContents(db, pack);
   const type = pack.package_type_id ? read(db, 'stock.package.type', pack.package_type_id)?.name : '';
   const lots = rows.some((r) => r.lot);
   return (
@@ -228,7 +228,7 @@ const DOCUMENTS = {
   package: (db, rec, company) => <PackageContents db={db} pack={rec} company={company} />,
   batch: (db, rec, company) => <BatchTransfer db={db} batch={rec} company={company} />,
   // Odoo report_picking_packages: the package report of each package the transfer moved.
-  packages: (db, rec, company) => pickingPackagesForPrint(db, rec).map((pack) => <PackageContents key={pack.id} db={db} pack={pack} company={company} />),
+  packages: (db, rec, company) => pickingPackagesForPrint(db, rec).map((pack) => <PackageContents key={pack.id} db={db} pack={pack} picking={rec} company={company} />),
 };
 // Labels a validated transfer prints by itself open on the label page, from the print page's toolbar.
 const LABELS = { product_labels: ['products', 'Print Product Labels'], lot_labels: ['lots', 'Print Lot/SN Labels'] };
@@ -244,11 +244,16 @@ export function StockPrint({ model, id, report = null, preview = false }) {
   const records = ids.map((n) => read(db, model, n)).filter(Boolean);
   const document = documents.length > 0 || labels.length > 0;
   const complete = documents.length > 0 && ids.length > 0 && records.length === ids.length && records.every((r) => documentCompany(db, r));
+  // The labels asked with the documents print next, on their own pages, once the documents are printed.
+  const labelChain = labels.length && records.length === ids.length ? autoPrintLabelsChain(db, records, labels) : null;
   useEffect(() => {
     if (!complete || preview) return undefined;
-    const timer = setTimeout(() => window.print(), 300);
+    const timer = setTimeout(() => {
+      window.print();
+      if (labelChain) window.location.hash = labelChain;
+    }, 300);
     return () => clearTimeout(timer);
-  }, [complete, preview, id, report]);
+  }, [complete, preview, id, report, labelChain]);
   if (!document || !ids.length || records.length !== ids.length) return <main className="action"><p className="empty" role="alert">{t('Record not found.')}</p></main>;
   if (documents.length && !complete) return <main className="action"><p className="empty" role="alert">{t('Configure the document company before printing.')}</p></main>;
   return (

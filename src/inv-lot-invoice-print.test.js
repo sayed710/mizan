@@ -79,6 +79,80 @@ test('the print page prints several documents and links the labels the operation
   assert.ok(plain.includes('Delivery Note') && !plain.includes('Print Product Labels'));
 });
 
+test('the package report of a done delivery prints what went into its packages', async () => {
+  const { db, wh } = invoiced();
+  let base = updateSettings(db, { group_stock_tracking_lot: true });
+  const product = search(base, 'product').find((p) => p.name === 'Lotted');
+  const d = create(base, 'stock.picking', { picking_type: 'outgoing', picking_type_id: wh.out_type_id, state: 'draft', location_id: wh.lot_stock_id, move_ids: [{ product_id: product.id, qty: 2 }] });
+  base = run(d.db, 'stock.picking', d.id, 'Mark as Todo').db;
+  const { putInPack } = await import('./models/put-in-pack.js');
+  base = putInPack(base, read(base, 'stock.picking', d.id));
+  base = run(base, 'stock.picking', d.id, 'Validate').db;
+  const { StockPrint } = await import('./views/StockPrint.jsx');
+  const html = await render(base, { type: StockPrint, props: { model: 'stock.picking', id: String(d.id), report: 'packages', preview: true } });
+  assert.ok(html.includes('PACK'), 'the package prints');
+  assert.ok(html.includes('Lotted') && html.includes('LOT-B'), 'with the product and lot it carried to the customer');
+});
+
+/** Mount a view with a fake clock-free print and hash, wait for its auto-print, and report what happened. */
+async function mounted(db, element, wait = 450) {
+  const { makeEl } = setupDom();
+  globalThis.window = globalThis;
+  globalThis.location = { href: 'http://localhost/', hash: '#/start', replace(h) { this.hash = h; }, reload() {} };
+  const store = new Map();
+  globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
+  globalThis.document.createElementNS = (_, tag) => globalThis.document.createElement(tag);
+  const prints = [];
+  globalThis.print = () => prints.push(globalThis.location.hash);
+  const React = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { initStore, commit } = await import('./store.js');
+  await initStore();
+  await commit(db);
+  const host = makeEl('div');
+  host.ownerDocument = globalThis.document;
+  const root = createRoot(host);
+  try {
+    await React.act(async () => { root.render(React.createElement(element.type, element.props)); });
+    await React.act(async () => { await new Promise((r) => setTimeout(r, wait)); });
+    return { prints, hash: globalThis.location.hash };
+  } finally {
+    await React.act(async () => root.unmount());
+  }
+}
+
+test('an auto-print label page prints as it opens and goes on to the next; an ordinary visit waits', async () => {
+  const { db, delivery } = invoiced();
+  const { Labels } = await import('./views/Labels.jsx');
+  const next = `#/labels/stock.picking?ids=${delivery}&kind=lots&format=4x12&unit=0&autoprint=1`;
+  const params = (q) => new URLSearchParams(q);
+  const auto = await mounted(db, { type: Labels, props: { model: 'stock.picking', params: params(`ids=${delivery}&kind=products&format=dymo&autoprint=1&next=${encodeURIComponent(next)}`) } });
+  assert.deepEqual(auto.prints, ['#/start'], 'printed once, before moving on');
+  assert.equal(auto.hash, next);
+  const last = await mounted(db, { type: Labels, props: { model: 'stock.picking', params: params(next.split('?')[1]) } });
+  assert.equal(last.prints.length, 1);
+  assert.equal(last.hash, '#/start', 'the last page stays');
+  const plain = await mounted(db, { type: Labels, props: { model: 'stock.picking', params: params(`ids=${delivery}&kind=products&format=dymo`) } });
+  assert.equal(plain.prints.length, 0, 'an ordinary visit prints only from its Print button');
+  const unsafe = await mounted(db, { type: Labels, props: { model: 'stock.picking', params: params(`ids=${delivery}&autoprint=1&next=${encodeURIComponent('https://example.com/')}`) } });
+  assert.equal(unsafe.hash, '#/start', 'only another label page of the app is followed');
+  const pkgDb = create(db, 'stock.quant.package', { name: 'PACK-T' });
+  const pkg = await mounted(pkgDb.db, { type: Labels, props: { model: 'stock.quant.package', params: params(`ids=${pkgDb.id}&format=dymo&autoprint=1`) } });
+  assert.equal(pkg.prints.length, 1, 'the package label of Put in Pack prints by itself');
+});
+
+test('after validation the print page prints its documents, then opens the labels to print', async () => {
+  const { db, delivery, wh } = invoiced();
+  const typed = write(db, 'stock.picking.type', wh.out_type_id, { product_label_format: 'qr_dymo' });
+  const { StockPrint } = await import('./views/StockPrint.jsx');
+  const res = await mounted(typed, { type: StockPrint, props: { model: 'stock.picking', id: String(delivery), report: 'slip,product_labels,lot_labels' } });
+  assert.deepEqual(res.prints, ['#/start']);
+  const lotsPage = `#/labels/stock.picking?ids=${delivery}&kind=lots&format=4x12&unit=0&autoprint=1`;
+  assert.equal(res.hash, `#/labels/stock.picking?ids=${delivery}&kind=products&format=dymo&type=qr&price=0&autoprint=1&next=${encodeURIComponent(lotsPage)}`);
+  const docsOnly = await mounted(typed, { type: StockPrint, props: { model: 'stock.picking', id: String(delivery), report: 'slip' } });
+  assert.equal(docsOnly.hash, '#/start');
+});
+
 test('the label page starts from the format a link gives and ignores what it does not offer', async () => {
   const { linkedLabelOptions } = await import('./views/Labels.jsx');
   const params = (q) => new URLSearchParams(q);
@@ -88,6 +162,46 @@ test('the label page starts from the format a link gives and ignores what it doe
   assert.deepEqual(linkedLabelOptions('stock.quant.package', params('ids=1&format=dymo')), { format: 'dymo' });
   assert.deepEqual(linkedLabelOptions('stock.picking', params('ids=1&format=9x9&type=code39&zpl=toString&price=yes')), {});
   assert.deepEqual(linkedLabelOptions('stock.lot', params('ids=1&format=dymo')), {}, 'lot labels have no Dymo format');
+});
+
+test('long product and lot names wrap inside their columns of the PDF lot table', async () => {
+  const { createPdfBuilder, CONTENT_W, MARGIN_X, PAGE_W } = await import('../server/pdfKit.js');
+  const { drawInvoiceLotTable, fitColumn } = await import('../server/invoicePdf.js');
+  for (const isRtl of [false, true]) {
+    const pdf = createPdfBuilder('test', isRtl, (s) => s);
+    const drawn = [];
+    const draw = pdf.drawText;
+    pdf.drawText = (x, y, text, opts) => { drawn.push({ x, y, text, align: opts.align }); return draw(x, y, text, opts); };
+    const longName = 'Industrial grade stainless steel hexagon socket head cap screw assortment kit with storage case';
+    const longLot = 'LOT-2026-12-22-WAREHOUSE-A-SHELF-17-BATCH-000123456789';
+    const y0 = pdf.y;
+    drawInvoiceLotTable(pdf, [
+      { product_name: longName, quantity: 3, uom_name: 'Units', lot_name: longLot },
+      { product_name: 'Short', quantity: 1, uom_name: 'Units', lot_name: 'L1' },
+    ], { isRtl });
+    const half = CONTENT_W / 2;
+    const left = isRtl ? PAGE_W - MARGIN_X - half : MARGIN_X;
+    // The span each piece of text covers on the page, from its x and alignment.
+    const span = (d) => { const w = pdf.measureText(d.text, 9); return d.align === 'right' ? [d.x - w, d.x] : [d.x, d.x + w]; };
+    const body = drawn.filter((d) => d.y > y0 + 20);
+    const product = body.filter((d) => longName.includes(d.text));
+    const lot = body.filter((d) => longLot.includes(d.text) && d.text.length > 2);
+    const qty = body.find((d) => d.text === '3 Units');
+    assert.ok(product.length > 1 && lot.length > 1, 'both long names wrap');
+    assert.equal(product.map((d) => d.text).join(' '), longName);
+    assert.equal(lot.map((d) => d.text).join(''), longLot);
+    const [qLo, qHi] = span(qty);
+    for (const d of [...product, ...lot]) {
+      const [lo, hi] = span(d);
+      assert.ok(hi <= qLo || lo >= qHi, `${isRtl ? 'RTL' : 'LTR'}: "${d.text}" stays out of the quantity column`);
+      assert.ok(lo >= left - 0.01 && hi <= left + half + 0.01, 'and inside the table');
+    }
+    const short = body.find((d) => d.text === 'Short');
+    assert.ok(short.y > Math.max(...product.map((d) => d.y), ...lot.map((d) => d.y)), 'the next row starts below the tallest cell');
+  }
+  const pdf = createPdfBuilder('test', false, (s) => s);
+  assert.deepEqual(fitColumn(pdf, '', 50, 9), ['']);
+  assert.ok(fitColumn(pdf, 'A B ' + 'X'.repeat(60), 50, 9).every((line) => pdf.measureText(line, 9) <= 50), 'a long word after others is broken too');
 });
 
 test('Inventory settings offer lots on invoices next to lots on delivery slips, only with lots on', async () => {

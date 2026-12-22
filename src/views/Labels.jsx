@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { read } from '../orm.js';
 import { useDb } from '../store.js';
 import { t } from '../i18n.js';
@@ -22,6 +22,7 @@ import {
   shortCode,
 } from '../models/labels.js';
 import { labelsToZpl, zplNeedsUnicodeFont } from '../models/zpl.js';
+import { safeLabelsNext } from '../models/stock-print.js';
 import { BarcodeSvg } from './BarcodeSvg.jsx';
 
 const ALLOWED_MODELS = new Set(['product', 'stock.lot', 'stock.location', 'stock.picking', 'stock.quant.package']);
@@ -272,11 +273,9 @@ export function Labels({ model, params }) {
   const ids = rawIds.map(Number);
   const validIds = ALLOWED_MODELS.has(model) && ids.length > 0 && ids.every((n) => Number.isInteger(n) && n > 0);
   const records = validIds ? ids.map((n) => read(db, model, n)).filter(Boolean) : [];
-  if (!validIds || records.length !== ids.length) {
-    return <main className="action"><p className="empty" role="alert">{t('Record not found.')}</p></main>;
-  }
+  const found = validIds && records.length === ids.length;
 
-  const { pages, zpl, needsUnicodeFont, qrCache, error } = buildLabelsData(db, model, ids, state);
+  const { pages, zpl, needsUnicodeFont, qrCache, error } = found ? buildLabelsData(db, model, ids, state) : { pages: [], zpl: '' };
   const actionDisabled = Boolean(error) || (state.format === 'zpl' ? !zpl : !pages.length);
   const handleAction = () => {
     if (actionDisabled) return;
@@ -286,6 +285,24 @@ export function Labels({ model, params }) {
       window.print();
     }
   };
+  // Opened by an operation type's auto-print (after validation or Put in Pack): print once as it opens, then go on to
+  // the next labels it prints. An ordinary visit waits for the Print button.
+  const autoPrint = found && params?.get?.('autoprint') === '1';
+  const next = safeLabelsNext(params?.get?.('next') ?? null);
+  const action = useRef(handleAction);
+  action.current = handleAction;
+  useEffect(() => {
+    if (!autoPrint) return undefined;
+    const timer = setTimeout(() => {
+      action.current();
+      if (next) window.location.hash = next;
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [autoPrint, next]);
+
+  if (!found) {
+    return <main className="action"><p className="empty" role="alert">{t('Record not found.')}</p></main>;
+  }
 
   return (
     <main className="print-page labels-page">
