@@ -78,7 +78,8 @@ function lineTaxEvidence(db, line, use) {
     refund_repartition_line_ids: c.refund_repartition_line_ids ?? [],
     invoice_label: c.tax_invoice_label ?? '',
     invoice_legal_notes: c.invoice_legal_notes ?? live?.invoice_legal_notes ?? '',
-    tax_exemption_reason_code: live?.tax_exemption_reason_code ?? '',
+    // The posted line keeps its code; lines posted before it was kept fall back to the tax.
+    tax_exemption_reason_code: c.tax_exemption_reason_code ?? live?.tax_exemption_reason_code ?? '',
     uae_tax_category: c.tax_uae_category ?? live?.uae_tax_category ?? null,
   };
 }

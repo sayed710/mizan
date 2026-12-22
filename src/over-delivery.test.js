@@ -51,14 +51,17 @@ test('one product above and one below its demand: a backorder only for the secon
   assert.deepEqual(lines(db, s.so).map(([d]) => d), [0, 0]);
 });
 
-test('a lot can be shipped above demand, but never more than the free stock', () => {
+test('a lot can be shipped above demand, and beyond its stock leaves it negative', () => {
   const p = goods(seed(), { tracking: 'lot', qty_available: 0 });
   const r = create(p.db, 'stock.picking', { picking_type: 'incoming', state: 'draft', move_ids: [{ product_id: p.id, qty: 4, lot_name: 'L1' }] });
   const stocked = validate(press(r.db, 'stock.picking', r.id, 'Mark as Todo').db, r.id);
   const s = sale(stocked, [[p.id, 2]]);
   const withLot = write(s.db, 'stock.picking', s.picking, { move_ids: read(s.db, 'stock.picking', s.picking).move_ids.map((l) => ({ ...l, lot_name: 'L1', quantity: 3 })) });
   assert.deepEqual(lines(validate(withLot, s.picking), s.so).map(([d]) => d), [3]);
-  assert.throws(() => validate(done(withLot, s.picking, [5]), s.picking), /Not enough|not in stock/);
+  // More than the lot holds leaves it short, as in Odoo 20 (negative stock).
+  const short = validate(done(withLot, s.picking, [5]), s.picking);
+  assert.deepEqual(lines(short, s.so).map(([d]) => d), [5]);
+  assert.equal(search(short, 'stock.lot').find((lot) => lot.product_id === p.id && lot.name === 'L1').qty, -1);
 });
 
 test('a forged delivered quantity does not reach the server', () => {
