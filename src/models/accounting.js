@@ -31,7 +31,7 @@ import { create, getActiveAudit, postNote, read, readStoredField, search, unlink
 import { reversesFlow, toCustomer } from './return-chain.js';
 import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentDueSummary, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentDueSummary, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, noEntryPaymentAllowed, noEntryPaymentsOf, pendingNoEntryPayments, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
 import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementAllocationForRow, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isCashRoundingLine, isDocumentNumberLine, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, rowPartialIds, taxUnitMemberTypeValidation } from './finance.js';
 import { createDocumentPartialLinks, unreconcileLedgerItems } from './glReconcile.js';
@@ -45,7 +45,7 @@ import { discountTaxComputation, dueDate, earlyDiscount, mixedDiscountFactor } f
 import { downPaymentOvercommitted, refreshAdvanceDeductions, saleCustomerWarnings, syncInvoicedQty } from './sales.js';
 import { availableDistribution, checkMandatoryPlans, defaultDistributionForLine, distributionOfLine, findAnalyticDistribution, normalizeDistribution, postAnalytic, removeAnalytic, syncDeferredAnalyticDistribution } from './analyticplus.js';
 import { billableLines, checkBillMatch, priceDifferenceLines, shouldBePaid } from './billcontrol.js';
-import { allocateCents, companyCurrencyRecord, documentCurrency, findCompanyCurrencyRecord, formatCurrency, isCurrencyZero, roundCurrency, round as round2 } from '../money.js';
+import { allocateCents, companyCurrencyRecord, documentCurrency, documentMoney, findCompanyCurrencyRecord, formatCurrency, isCurrencyZero, roundCurrency, round as round2 } from '../money.js';
 import { hasMultiCurrency } from './money.js';
 import { settlementCompanyAllocations, settlementCompanyAmount } from './settlement.js';
 import { analyzeJournalChains, secureEntries, secureMoveInvariant, secureHeadsGuard, postedBeforeSecuredChain, SECURED_ORDER_ERROR } from './hash_chain.js';
@@ -83,6 +83,7 @@ import { DEFAULT_SEPA_PAIN_VERSION, SEPA_PAIN_VERSIONS, isValidSepaPainVersion }
 import { INVOICE_QR_OPTIONS, qrMethodAllowedForMoveType } from './qr.js';
 import { downloadPintAeXml, isUaeCompany } from './pintAe.js';
 import { canRefreshEta, canSubmitToEta, downloadEtaJson, etaResetPatch, isEgyptCompany, recordEtaAcceptance } from './etaEg.js';
+import { canRefreshFlick, canSubmitToFlick, flickResetPatch } from './flickAe.js';
 import { validateInvoicePdfFile, validateVendorBillSourceFile } from './vendorBillMail.js';
 import { isAccountingManager } from './lockexception.js';
 import {
@@ -671,6 +672,8 @@ export const paymentState = (r, db) => {
   // Without a resolvable currency the open amount is unknown; say so rather than guess paid or partial.
   if (res == null) return 'unavailable';
   if (res === 0) return 'paid';
+  // Odoo 20: payments that booked no entry wait for the bank match; the amount due stays until then.
+  if (db && pendingNoEntryPayments(db, r).length) return 'in_payment';
   return (Number(r.amount_paid) || 0) > 0 ? 'partial' : 'not_paid';
 };
 
@@ -758,7 +761,6 @@ export const statusInPayment = (r, db) => {
   if (db && ['exception', 'no'].includes(shouldBePaid(db, r))) return 'blocked';
   return payState;
 };
-const money = (n) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 
 /** Ids of the entries that settle invoices (payments, early-payment discounts, and reconciliation exchange entries). */
 export const settlingEntries = (db) => {
@@ -823,6 +825,7 @@ export function paymentGuard(db, before, after, ctx) {
   if (leavesPosted && isInvoice(before) && (Number(after.amount_paid) > 0 || (after.payments ?? []).some((p) => !p?.reversed))) {
     return 'Paid invoices cannot be reset or cancelled until their settlements are unreconciled';
   }
+  if (leavesPosted && isInvoice(before) && noEntryPaymentsOf(db, before.id).length) return 'Cancel or reset the payments registered without a journal entry before resetting or cancelling this document';
   if (leavesPosted && !isInvoice(before) && settlingEntries(db).has(before.id)) return 'This entry settles an invoice payment and cannot be reset or cancelled';
   // The books of a settlement entry are fixed once an invoice records it as a payment.
   if (before && ['fx_payment_move_id', 'fx_invoice_id'].some((k) => (before[k] ?? null) !== (after[k] ?? null))) return 'Exchange entry linkage cannot be changed';
@@ -904,6 +907,7 @@ const RECURRING_EXCLUDED_FIELDS = new Set([
   'is_storno',
   'signing_user', 'signing_user_name', 'signing_signature',
   'pint_ae_uuid', 'eta_uuid', 'eta_state', 'eta_long_id', 'eta_submission_uuid', 'eta_env', 'eta_error', 'eta_attempt_id', 'eta_attempt_meta', 'eta_accepted_parties', 'eta_exported_parties', // e-invoice identities belong to one issuance
+  'flick_state', 'flick_document_id', 'flick_exchange_status', 'flick_reporting_status', 'flick_message_id', 'flick_error', 'flick_env', 'flick_attempt_id', 'flick_attempt_meta',
   'posting_order',
 ]);
 function recurringReversalDate(origin, nextDate) {
@@ -1482,7 +1486,7 @@ function creditCheck(db, note) {
   const docRound = (n) => roundCurrency(n, documentCurrency(db, invoice));
   if (!(total(note, db) > 0)) throw new Error('A credit note must have a positive total');
   const credited = creditNotesOf(db, invoice.id, note.id).filter((m) => m.state === 'posted').reduce((s, m) => s + total(m, db), 0);
-  if (docRound(credited + total(note, db)) > docRound(total(invoice, db))) throw new Error(`Credit notes would exceed ${invoice.name}: ${money(docRound(total(invoice, db) - credited))} is left to credit`);
+  if (docRound(credited + total(note, db)) > docRound(total(invoice, db))) throw new Error(`Credit notes would exceed ${invoice.name}: ${documentMoney(db, invoice, docRound(total(invoice, db) - credited))} is left to credit`);
 }
 
 /** Apply an open credit note (reversed_entry_id-linked or standalone) against an open invoice or bill. */
@@ -1566,7 +1570,7 @@ export function applyCreditNote(db, noteId, invoiceId, date = null, amount = nul
     partialReconcileId: linked.partialIds[0],
     partialReconcileIds: linked.partialIds,
   }).db;
-  return postNote(next, 'account.move', invoice.id, `${money(value)} settled by credit note ${note.name}`);
+  return postNote(next, 'account.move', invoice.id, `${documentMoney(next, invoice, value)} settled by credit note ${note.name}`);
 }
 
 /**
@@ -1766,7 +1770,7 @@ export function invoiceCurrencyAmount(db, r, amount, date = today(), currencyId 
  * Record a payment: bank entry against receivable/payable, paid amount on the invoice, and a posted
  * payment record (or `paymentId`, an existing draft payment, gets posted with that entry).
  */
-export function payMove(db, id, amount, date = today(), { paymentId, journalId: payJournal, statementLineId, directBank = false, liquidityAccountId = null, checkNumber, memo, currencyId, paymentAmount, partnerBankId, paymentMethodLineId, settleAmount = null, excessAmount = null, withhold = undefined, withholdingLines = undefined } = {}) {
+export function payMove(db, id, amount, date = today(), { paymentId, journalId: payJournal, statementLineId, directBank = false, liquidityAccountId = null, checkNumber, memo, currencyId, paymentAmount, partnerBankId, paymentMethodLineId, settleAmount = null, excessAmount = null, withhold = undefined, withholdingLines = undefined, noEntry = false } = {}) {
   const r = read(db, 'account.move', id);
   if (!Number.isFinite(Number(amount))) throw new Error('Payment amount must be finite');
   if (r?.state !== 'posted' || !isInvoice(r)) throw new Error('Only posted invoices and bills can be paid');
@@ -1837,6 +1841,18 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
       ?? (via.id === payDefaults.journal_id
         ? payDefaults.payment_method_line_id
         : partnerPaymentMethodDefaults(db, r.partner_id, sale ? 'inbound' : 'outbound', companyId, { journalId: via.id }).payment_method_line_id));
+  // Odoo 20: no outstanding account means no entry; the payment waits for the bank match of the document.
+  if (noEntry && !withholdOnly && !directBank && !liquidityAccountId && !statementLineId
+    && effectiveWithhold === 'payment' && !rawWhLines.length && noEntryPaymentAllowed(db, journal, companyId, sale, methodLineId)) {
+    if (excess > 0) throw new Error('A payment without a journal entry cannot exceed the amount due');
+    if (pendingNoEntryPayments(db, r).length) throw new Error('Match the payments of this document with the bank, or cancel them, before registering another');
+    const enteredTotal = isForeignPayment ? roundCurrency(payAmount, payCurr) : value;
+    const draftName = paymentId ? read(db, 'account.payment', paymentId)?.name : null;
+    const noEntryName = draftName && draftName !== '/' ? draftName : nextName(db, 'account.payment', `P${journal.code}/${date.slice(0, 4)}/`);
+    const record = { state: 'posted', company_id: companyId, currency_id: isForeignPayment ? payCurrId : (r.currency_id ?? null), move_id: null, outstanding_account_id: null, journal_id: via.id, ...(methodLineId ? { payment_method_line_id: methodLineId } : {}), invoice_id: r.id, partner_id: r.partner_id, amount: enteredTotal, unapplied: 0, date, payment_type: sale ? 'inbound' : 'outbound', partner_type: isPurchase(r) ? 'supplier' : 'customer', memo: memo !== undefined ? memo : (r.name || ''), withhold: 'payment', withholding_line_ids: [], name: noEntryName, ...(checkNumber != null ? { check_number: checkNumber } : {}), ...(recipientBankId ? { partner_bank_id: recipientBankId } : {}) };
+    const saved = paymentId ? write(db, 'account.payment', paymentId, record) : create(db, 'account.payment', record).db;
+    return postNote(saved, 'account.move', id, `Payment ${noEntryName} of ${documentMoney(db, record, enteredTotal)} registered without a journal entry`);
+  }
   const outstanding = withholdOnly || directBank || liquidityAccountId ? null : outstandingAccount(db, journal, companyId, sale, methodLineId);
   const liquidity = withholdOnly ? null : (liquidityAccountId ?? outstanding ?? via.accountId);
   const allocatedPay = isForeignPayment ? paymentCurrencyAmount(db, r, value, date, payCurrId) : value;
@@ -1946,9 +1962,9 @@ export function payMove(db, id, amount, date = today(), { paymentId, journalId: 
     partialReconcileId: linked.partialIds[0],
     partialReconcileIds: linked.partialIds,
     final,
-    note: `Payment of ${money(value)} registered`,
+    note: `Payment of ${documentMoney(linked.db, r, value)} registered`,
   }).db;
-  return excess > 0 ? postNote(next, 'account.move', id, `${money(excess)} paid above the amount due kept as an outstanding credit`) : next;
+  return excess > 0 ? postNote(next, 'account.move', id, `${documentMoney(next, r, excess)} paid above the amount due kept as an outstanding credit`) : next;
 }
 
 /**
@@ -2557,7 +2573,7 @@ export function bookEarlyDiscount(db, id, discount, date = today(), paymentMoveI
     partialReconcileIds: linked.partialIds,
     discount: true,
     releaseCashBasisTaxes: false,
-    note: `Early payment discount of ${money(discount)} applied`,
+    note: `Early payment discount of ${documentMoney(linked.db, after, discount)} applied`,
   }).db;
 }
 
@@ -2595,6 +2611,7 @@ export function payWithDiscount(db, id, amount, date = today(), options = {}) {
     ...(opts.excessAmount != null ? { excessAmount: opts.excessAmount } : {}),
     ...(opts.withhold !== undefined ? { withhold: opts.withhold } : {}),
     ...(opts.withholdingLines !== undefined ? { withholdingLines: opts.withholdingLines } : {}),
+    ...(opts.noEntry ? { noEntry: true } : {}),
   });
   if (!(discount > 0)) return paid;
   return bookEarlyDiscount(paid, id, discount, date);
@@ -2647,6 +2664,7 @@ function registerPayment(db, r, values = {}) {
     paymentMethodLineId: values.payment_method_line_id,
     withhold: effectiveWithhold,
     withholdingLines,
+    noEntry: true,
     ...(values.settleAmount != null ? { settleAmount: values.settleAmount } : {}),
     ...(values.excessAmount != null ? { excessAmount: values.excessAmount } : {}),
   });
@@ -3872,6 +3890,7 @@ export function resetMove(db, moveOrId, { date = null } = {}) {
     signing_user_name: null,
     signing_signature: null,
     ...etaResetPatch(fresh),
+    ...flickResetPatch(fresh),
     ...(draftReversals.some((m) => m.id === fresh.reversal_move_id) ? { reversal_move_id: null } : {}),
     ...(isInvoice(fresh) ? { line_ids: [] } : {}),
   });
@@ -7243,6 +7262,29 @@ export const accountingModels = {
       eta_exported_parties: { type: 'text', hidden: true, readonly: true, copy: false },
       eta_attempt_id: { type: 'char', hidden: true, readonly: true, copy: false },
       eta_attempt_meta: { type: 'text', hidden: true, readonly: true, copy: false },
+      // UAE e-invoice exchange through Flick Network (server/flickAe.js); written by the server only.
+      flick_state: {
+        type: 'selection', label: 'Flick Status', readonly: true, copy: false,
+        options: [
+          ['submitting', 'Sending'],
+          ['unknown', 'Not Confirmed'],
+          ['processing', 'Processing'],
+          ['completed', 'Completed'],
+          ['failed', 'Delivery Failed'],
+          ['rejected', 'Rejected'],
+        ],
+        badge: { submitting: 'info', unknown: 'warning', processing: 'info', completed: 'success', failed: 'danger', rejected: 'danger' },
+        help: 'Status of the UAE e-invoice sent through Flick Network',
+        hideWhen: (r, db) => !r?.flick_state || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r),
+      },
+      flick_document_id: { type: 'char', label: 'Flick Document ID', readonly: true, copy: false, help: 'Document ID Flick Network returned for this e-invoice', hideWhen: (r, db) => !r?.flick_document_id || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_exchange_status: { type: 'char', label: 'Peppol Exchange Status', readonly: true, copy: false, help: 'Delivery status of the e-invoice over the Peppol network, as Flick reports it', hideWhen: (r, db) => !r?.flick_exchange_status || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_reporting_status: { type: 'char', label: 'Tax Reporting Status', readonly: true, copy: false, help: 'Reporting status of the e-invoice to the UAE tax authority, as Flick reports it', hideWhen: (r, db) => !r?.flick_reporting_status || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_message_id: { type: 'char', label: 'Peppol Message ID', readonly: true, copy: false, hideWhen: (r, db) => !r?.flick_message_id || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_env: { type: 'char', label: 'Flick Environment', readonly: true, copy: false, help: 'Flick API address and participant this document was sent to', hideWhen: (r, db) => !r?.flick_env || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_error: { type: 'text', label: 'Flick Error', readonly: true, copy: false, help: 'Errors Flick Network returned for this e-invoice', hideWhen: (r, db) => !r?.flick_error || r?.state !== 'posted' || !['out_invoice', 'out_refund'].includes(r?.move_type) || !isUaeCompany(db, r) },
+      flick_attempt_id: { type: 'char', hidden: true, readonly: true, copy: false },
+      flick_attempt_meta: { type: 'text', hidden: true, readonly: true, copy: false },
       payment_reference: { type: 'char', label: 'Payment Reference', tracking: true },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', tracking: true, emptyAsCompanyCurrency: true },
       invoice_currency_rate: {
@@ -7344,7 +7386,14 @@ export const accountingModels = {
         type: 'selection',
         label: 'Payment Status',
         compute: paymentState,
-        options: [['not_paid', 'Not Paid'], ['partial', 'Partially Paid'], ['paid', 'Paid'], ['unavailable', 'Unavailable']],
+        options: [['not_paid', 'Not Paid'], ['partial', 'Partially Paid'], ['in_payment', 'In Payment'], ['paid', 'Paid'], ['unavailable', 'Unavailable']],
+      },
+      matched_payment_ids: {
+        type: 'many2many',
+        relation: 'account.payment',
+        label: 'Matched Payments',
+        readonly: true,
+        compute: (r, db) => (db ? noEntryPaymentsOf(db, r.id).map((p) => p.id) : []),
       },
       status_in_payment: {
         type: 'selection',
@@ -7715,7 +7764,7 @@ export const accountingModels = {
         // Server-only: Claude reads an uploaded bill (image/PDF) into this draft.
         { label: 'Digitize Document', upload: 'image/*,application/pdf', server: '/api/integrations/digitize', requires: 'ai', when: (r, db) => r.state === 'draft' && r.move_type === 'in_invoice' && (db ? read(db, 'res.company', r.company_id ?? 1)?.extract_in_invoice_digitalization_mode : null) !== 'no_send' },
         {
-          label: 'Register Payment', primary: true, when: (r) => r.state === 'posted' && isInvoice(r) && paymentState(r) !== 'paid',
+          label: 'Register Payment', primary: true, when: (r, db) => r.state === 'posted' && isInvoice(r) && !['paid', 'in_payment'].includes(paymentState(r, db)),
           wizard: (db, r) => {
             const initialDate = today();
             const initialCurrId = r.currency_id ?? companyCurrencyRecord(db, r.company_id)?.id;
@@ -8059,6 +8108,28 @@ export const accountingModels = {
         { label: 'Correct Credit Note', when: (r) => r.state === 'posted' && isRefund(r), run: correctCreditNote },
         { label: 'Print', when: (r) => r.state === 'posted' && isInvoice(r), run: downloadMoves },
         { label: 'Download e-invoice XML', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isUaeCompany(db, r)), run: downloadPintAeXml },
+        {
+          label: 'Send to Flick',
+          server: '/api/integrations/flick-submit',
+          requires: 'flick',
+          when: (r, db, user) => Boolean(
+            db && user?.integrations?.flick && r?.state === 'posted'
+            && ['out_invoice', 'out_refund'].includes(r.move_type)
+            && isUaeCompany(db, r)
+            && canSubmitToFlick(r, user?.integrations?.flick_env).ok
+          ),
+        },
+        {
+          label: 'Refresh Flick Status',
+          server: '/api/integrations/flick-status',
+          requires: 'flick',
+          when: (r, db, user) => Boolean(
+            db && user?.integrations?.flick && r?.state === 'posted'
+            && ['out_invoice', 'out_refund'].includes(r.move_type)
+            && isUaeCompany(db, r)
+            && canRefreshFlick(r, user?.integrations?.flick_env).ok
+          ),
+        },
         { label: 'Download ETA JSON', when: (r, db) => Boolean(db && r?.state === 'posted' && ['out_invoice', 'out_refund'].includes(r.move_type) && isEgyptCompany(db, r)), run: downloadEtaJson },
         {
           label: 'Send to ETA',
@@ -8104,7 +8175,7 @@ export const accountingModels = {
         { label: 'Cancel Entry', when: (r) => r.move_type === 'entry' && r.state === 'draft' && Boolean(r.id) && !r.inalterable_hash, run: cancelMove },
         { label: 'Cancel', when: (r) => r.state === 'draft' && !r.inalterable_hash, visible: (r) => isInvoice(r), run: cancelMove },
       ],
-      ribbon: (r) => (r.state === 'cancel' ? 'Cancelled' : paymentState(r) === 'paid' ? 'Paid' : paymentState(r) === 'partial' ? 'Partial' : null),
+      ribbon: (r, db) => (r.state === 'cancel' ? 'Cancelled' : ({ paid: 'Paid', partial: 'Partial', in_payment: 'In Payment' })[paymentState(r, db)] ?? null),
       subtitle: (r, db) => moveDocumentBaseTitle(r, db),
       title: 'name',
       // Evaluated for the record on screen only: it scans the partner's receivables or vendor bill duplicates.
@@ -8156,6 +8227,13 @@ export const accountingModels = {
                   'eta_submission_uuid',
                   'eta_env',
                   'eta_error',
+                  'flick_state',
+                  'flick_document_id',
+                  'flick_exchange_status',
+                  'flick_reporting_status',
+                  'flick_message_id',
+                  'flick_env',
+                  'flick_error',
                   ...(['out_invoice', 'out_refund'].includes(r?.move_type) ? ['delivery_date', 'qr_code_method', ...(db && read(db, 'res.company', r.company_id ?? 1)?.sign_invoice ? ['signing_user'] : [])] : []),
                   ...(r?.move_type === 'in_invoice' && r?.vendor_bill_source_file ? ['vendor_bill_source_file'] : []),
                   ...(isInvoice(r) && r?.invoice_pdf_report_file ? ['invoice_pdf_report_file'] : []),

@@ -112,6 +112,8 @@ export function runReplenish(db, prod, vals) {
     const made = manufactureOrderpoint(db, op, prod, qty, { date: vals.date_planned || null });
     return { db: made.db, go: `#/manufacturing/orders/${made.id}` };
   }
+  // line_date dates a new RFQ line only; a repeat run merges into the existing draft line and
+  // keeps its date, as Odoo 20's `_run_buy` / `_update_purchase_order_line` do (see orderpoint-buy.js).
   const { db: next, orderId } = buyOrderpointOrder(db, { ...op, line_date: vals.date_planned || null }, prod, qty);
   if (!orderId) throw new Error(`There is no vendor to buy ${prod.name} from: add one on the product's Purchase tab`);
   return { db: next, go: `#/purchase/rfq/${orderId}` };

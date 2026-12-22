@@ -47,10 +47,13 @@ function checkLandedCosts(db, picking, changes) {
   ));
   for (const { product: p } of changes) {
     if (!p) continue;
-    const hasLayer = (db.records['stock.valuation.layer'] ?? []).some((l) => (
+    const added = (db.records['stock.valuation.layer'] ?? []).filter((l) => (
       l.picking_id === picking.id && l.product_id === p.id && l.kind === 'landed'
     ));
-    if (hasLayer || (p.type === 'goods' && activeLc)) {
+    if (added.some((l) => l.value_adjustment)) {
+      throw new Error('Receipts with an adjusted value cannot be corrected; use a return or a new receipt instead');
+    }
+    if (added.length || (p.type === 'goods' && activeLc)) {
       throw new Error('Transfers with validated landed costs cannot be corrected; use a return or a new receipt instead');
     }
   }
