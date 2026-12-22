@@ -1,6 +1,6 @@
 // Product availability of deliveries and internal transfers (Odoo 20 stock.picking products_availability and the move
 // forecast widget), computed from the Forecasted Report.
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import { create, read, search, updateSettings, write } from './orm.js';
@@ -205,8 +205,17 @@ test('unsaved line edits are not judged until saved; the list, form and filter c
   const r = pick(d.db, d.id);
   const edited = { ...r, move_ids: [{ ...r.move_ids[0], qty: 20 }] };
   assert.equal(lineForecast(d.db, edited, edited.move_ids[0], 0), null);
-  assert.deepEqual(pickingAvailability(d.db, edited), { text: 'Available', state: 'available' });
+  // The transfer is not known to be available either: no header, no colour, no late match.
+  assert.equal(pickingAvailability(d.db, edited), null);
+  assert.equal(fields().products_availability.compute(edited, d.db), null);
+  assert.equal(fields().products_availability.tone(null, edited, d.db), null);
   assert.equal(lineCell(d.db, edited), null);
+  // A line added or removed on the form: the transfer waits for the save too.
+  const two = delivery(e, receive(e, e.db, 10), [2, 2]);
+  const tr = pick(two.db, two.id);
+  assert.equal(pickingAvailability(two.db, tr).text, 'Available');
+  assert.equal(pickingAvailability(two.db, { ...tr, move_ids: [tr.move_ids[0]] }), null);
+  assert.equal(pickingAvailability(two.db, { ...tr, move_ids: [...tr.move_ids, { product_id: e.p, qty: 1 }] }), null);
   // A later scheduled date on the form is judged at once.
   const late = delivery(e, incoming(e, e.db, 6, '2027-01-15'), [5]);
   const lr = pick(late.db, late.id);
@@ -255,8 +264,98 @@ test('the transfer form shows the coloured availability and each line its foreca
     assert.ok(line, 'line badge');
     assert.equal(line.parentNode.tagName, 'A');
     assert.match(line.parentNode.getAttribute?.('href') ?? line.parentNode.href ?? '', /#\/inventory\/forecast\?product_id=/);
+    // The link's title comes from the field (hrefTitle), not from the badge component.
+    assert.equal(line.parentNode.getAttribute?.('title') ?? line.parentNode.title, 'Forecasted Report');
+    assert.equal(fields().move_ids.fields.forecast_availability.hrefTitle, 'Forecasted Report');
     assert.ok(container.textContent.includes('Product Availability'));
   } finally {
     await React.act(async () => root.unmount());
   }
+});
+
+test('each line of an earlier step takes its own share of the later step: two lines, a receipt for one', () => {
+  const e = env();
+  let db = write(incoming(e, e.db, 3, '2027-01-08'), 'stock.warehouse', e.wh.id, { delivery_steps: 'pick_ship' });
+  db = createOrderTransfers(db, { type: 'outgoing', partner_id: 1, origin: 'AV2', lines: [{ product_id: e.p, qty: 3 }, { product_id: e.p, qty: 3 }], warehouse_id: e.wh.id });
+  const [first, second] = search(db, 'stock.picking').filter((x) => x.origin === 'AV2').sort((x, y) => x.id - y.id);
+  assert.equal(second.move_orig_picking_id, first.id);
+  assert.equal(first.state, 'waiting');
+  assert.equal(first.move_ids.length, 2);
+  // The shipment: the first line waits for the receipt, the second for nothing.
+  assert.deepEqual(lineForecast(db, second, second.move_ids[0], 0), { availability: 3, expectedDate: '2027-01-08' });
+  assert.deepEqual(lineForecast(db, second, second.move_ids[1], 1), { availability: -3, expectedDate: null });
+  // The pick follows line by line, not the shipment's total shortage on both.
+  assert.deepEqual(lineForecast(db, first, first.move_ids[0], 0), { availability: 3, expectedDate: '2027-01-08' });
+  assert.deepEqual(lineForecast(db, first, first.move_ids[1], 1), { availability: -3, expectedDate: null });
+  assert.equal(fields().move_ids.fields.forecast_availability.format(lineCell(db, first, 0)), availabilityText('Exp 2027-01-08'));
+  assert.equal(fields().move_ids.fields.forecast_availability.format(lineCell(db, first, 1)), 'Not Available');
+  assert.equal(pickingAvailability(db, first).text, 'Not Available');
+});
+
+test('a reserved line changed to another product on the form shows nothing until it is saved', () => {
+  const e = env();
+  const other = create(e.db, 'product', { name: 'Avail Other', type: 'goods', qty_available: 0, cost: 1 });
+  const d = delivery(e, receive(e, other.db, 3), [3]);
+  const ready = press(d.db, d.id, 'Check Availability');
+  const r = pick(ready, d.id);
+  assert.equal(r.state, 'ready');
+  assert.deepEqual(lineForecast(ready, r, r.move_ids[0], 0), { availability: 3, expectedDate: null });
+  const edited = { ...r, move_ids: [{ ...r.move_ids[0], product_id: other.id }] };
+  assert.equal(lineForecast(ready, edited, edited.move_ids[0], 0), null);
+  assert.equal(lineCell(ready, edited), null);
+  assert.equal(pickingAvailability(ready, edited), null);
+  // A lowered demand keeps the reservation behind it.
+  const lowered = { ...r, move_ids: [{ ...r.move_ids[0], qty: 2 }] };
+  assert.deepEqual(lineForecast(ready, lowered, lowered.move_ids[0], 0), { availability: 2, expectedDate: null });
+});
+
+test('a line moved to another package on the form is not judged on the old package', () => {
+  const e = env();
+  const a = create(e.db, 'stock.quant.package', { name: 'PACK-A' });
+  const b = create(a.db, 'stock.quant.package', { name: 'PACK-B' });
+  const q = create(b.db, 'stock.quant', { product_id: e.p, location_id: e.stock, quantity: 5, package_id: a.id, company_id: 1 });
+  const fromA = delivery(e, q.db, [{ product_id: e.p, qty: 2, package_id: a.id }]);
+  const ra = pick(fromA.db, fromA.id);
+  assert.deepEqual(lineForecast(fromA.db, ra, ra.move_ids[0], 0), { availability: 2, expectedDate: null });
+  // Package B holds nothing: saved, the line is short; unsaved, it is not judged on package A's stock.
+  const fromB = delivery(e, q.db, [{ product_id: e.p, qty: 2, package_id: b.id }]);
+  const rb = pick(fromB.db, fromB.id);
+  assert.ok(lineForecast(fromB.db, rb, rb.move_ids[0], 0).availability < 2);
+  const switched = { ...ra, move_ids: [{ ...ra.move_ids[0], package_id: b.id }] };
+  assert.equal(lineForecast(fromA.db, switched, switched.move_ids[0], 0), null);
+  assert.equal(pickingAvailability(fromA.db, switched), null);
+});
+
+test('availability read on one unchanged database follows the day: a lot past its removal date drops out', () => {
+  mock.timers.enable({ apis: ['Date'], now: new Date('2027-01-04T12:00:00') });
+  try {
+    const e = env();
+    const lotProd = create(e.db, 'product', { name: 'Avail Perishable', type: 'goods', tracking: 'lot', use_expiration_date: true, qty_available: 0, cost: 1 });
+    const r = create(lotProd.db, 'stock.picking', { picking_type: 'incoming', state: 'ready', location_id: e.supplier, location_dest_id: e.stock, move_ids: [{ product_id: lotProd.id, qty: 4, lot_name: 'AV-LOT', quantity: 4 }] });
+    let db = press(r.db, r.id, 'Validate');
+    const lot = search(db, 'stock.lot').find((l) => l.name === 'AV-LOT' && l.product_id === lotProd.id);
+    assert.ok(lot, 'lot received');
+    db = write(db, 'stock.lot', lot.id, { removal_date: '2027-01-05' });
+    const d = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'waiting', location_id: e.stock, location_dest_id: e.customers, scheduled_date: '2027-01-10', move_ids: [{ product_id: lotProd.id, qty: 2 }] });
+    const p = pick(d.db, d.id);
+    assert.deepEqual(lineForecast(d.db, p, p.move_ids[0], 0), { availability: 2, expectedDate: null });
+    assert.equal(pickingAvailability(d.db, p).text, 'Available');
+    mock.timers.setTime(new Date('2027-01-06T12:00:00').getTime());
+    assert.deepEqual(lineForecast(d.db, p, p.move_ids[0], 0), { availability: -2, expectedDate: null });
+    assert.equal(pickingAvailability(d.db, p).text, 'Not Available');
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('a supply without a date keeps the date of the dated receipt before it', () => {
+  const e = env();
+  let db = incoming(e, e.db, 3, '2027-01-08');
+  const undated = create(db, 'stock.picking', { picking_type: 'incoming', state: 'ready', location_id: e.supplier, location_dest_id: e.stock, move_ids: [{ product_id: e.p, qty: 2 }] });
+  db = write(undated.db, 'stock.picking', undated.id, { scheduled_date: '' });
+  assert.equal(pick(db, undated.id).scheduled_date || '', '');
+  const d = delivery(e, db, [5]);
+  const r = pick(d.db, d.id);
+  assert.deepEqual(lineForecast(d.db, r, r.move_ids[0], 0), { availability: 5, expectedDate: '2027-01-08' });
+  assert.deepEqual(pickingAvailability(d.db, r), { text: 'Exp 2027-01-08', state: 'expected' });
 });

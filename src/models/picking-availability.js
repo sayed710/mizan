@@ -2,7 +2,7 @@
 // _compute_products_availability and _search_products_availability_state): what each delivery or internal line can
 // count on, the transfer's "Available" / "Exp <date>" / "Not Available", and the "Late Availability" filter.
 import { dateLocale, t } from '../i18n.js';
-import { dayOf } from './common.js';
+import { dayOf, today } from './common.js';
 import { forecastHref, warehouseOfLocation } from './forecast-pool.js';
 import { heldQty, isGoods } from './picking.js';
 import { forecastReport, productQuantities } from './stock-forecast-report.js';
@@ -48,66 +48,134 @@ const laterDay = (a, b) => (!a ? b : !b ? a : a > b ? a : b);
  * Odoo's _get_forecast_availability_outgoing: for every transfer line that is a demand of the product's Forecasted
  * Report (one warehouse, or the company), the covered quantity and the latest receipt date it waits for. Lines are
  * read in the report's order: a covered part adds to the quantity and takes the receipt date of the supply behind it
- * (none for stock already there), and an uncovered part leaves the line at minus what is missing.
+ * (none for stock already there), and an uncovered part leaves the line at minus what is missing. A supply always has
+ * a date in Odoo (max(move_in.date, date so far)), so one without a date here keeps the date found so far.
+ * `coveredDate` is the latest receipt date of the covered part alone, which an uncovered part does not clear.
+ * The report is read as of `day` (lots past their removal date drop out), which is part of the cache key.
  */
-function demandForecasts(db, company, warehouseId, productId) {
+function demandForecasts(db, company, warehouseId, productId, day) {
   const cache = cacheOf(db);
-  const key = `${company}:${warehouseId ?? ''}:${productId}`;
+  const key = `${day}:${company}:${warehouseId ?? ''}:${productId}`;
   if (cache.demands.has(key)) return cache.demands.get(key);
   const byLine = new Map();
-  for (const l of forecastReport(db, productId, { companyId: company, warehouseId }).lines) {
+  for (const l of forecastReport(db, productId, { companyId: company, warehouseId, asOf: day }).lines) {
     if (l.usedByKind !== 'picking' || l.usedById == null || !(l.qty > EPS)) continue;
     const k = `${l.usedById}:${l.usedByLine}`;
-    const [qty, date] = byLine.get(k) ?? [0, null];
-    if (!FILLED.has(l.kind)) byLine.set(k, [-l.qty, null]);
-    else byLine.set(k, [qty + l.qty, l.kind === 'supply' && l.receiptDate ? laterDay(dayOf(l.receiptDate), date) : null]);
+    const prev = byLine.get(k) ?? { availability: 0, expectedDate: null, coveredDate: null };
+    if (!FILLED.has(l.kind)) {
+      byLine.set(k, { availability: -l.qty, expectedDate: null, coveredDate: prev.coveredDate });
+      continue;
+    }
+    const receipt = l.kind === 'supply' && l.receiptDate ? dayOf(l.receiptDate) : null;
+    byLine.set(k, {
+      availability: prev.availability + l.qty,
+      expectedDate: l.kind === 'supply' ? laterDay(receipt, prev.expectedDate) : null,
+      coveredDate: laterDay(receipt, prev.coveredDate),
+    });
   }
   cache.demands.set(key, byLine);
   return byLine;
 }
 
+const reportEntry = (db, picking, line, index) => (line?.product_id == null ? null
+  : demandForecasts(db, companyOf(picking), warehouseFor(db, picking, line), line.product_id, today()).get(`${picking.id}:${index}`) ?? null);
 const reportForecast = (db, picking, line, index) => {
-  const found = demandForecasts(db, companyOf(picking), warehouseFor(db, picking, line), line.product_id).get(`${picking.id}:${index}`);
-  return found ? { availability: found[0], expectedDate: found[1] } : null;
+  const found = reportEntry(db, picking, line, index);
+  return found ? { availability: found.availability, expectedDate: found.expectedDate } : null;
 };
 
 /**
- * An earlier step of a multi-step route (pick, pack) is no demand of the report itself: Odoo counts it by its final
- * destination (forecasted_location_id), so it takes what the later steps of the same product can count on.
+ * The demand lines of the later open steps a transfer feeds, for one product, in their order: each with its quantity,
+ * the part its Forecasted Report covers and the latest receipt date of that part. A step with no such line of its own
+ * (a pack step between pick and ship) passes on the lines of the steps it feeds.
  */
-function fedStepForecast(db, picking, line) {
+function laterDemands(db, picking, productId) {
   const cache = cacheOf(db);
   const seen = new Set([picking.id]);
-  let missing = 0;
-  let date = null;
-  let found = false;
+  const parts = [];
   const visit = (step) => {
     for (const next of cache.children.get(step.id) ?? []) {
       if (seen.has(next.id) || !OPEN.has(next.state) || companyOf(next) !== companyOf(picking)) continue;
       seen.add(next.id);
-      let own = false;
+      const own = [];
       (next.move_ids ?? []).forEach((m, i) => {
-        if (m.product_id !== line.product_id) return;
-        const f = reportForecast(db, next, m, i);
+        if (m.product_id !== productId) return;
+        const f = reportEntry(db, next, m, i);
         if (!f) return;
-        own = true;
-        found = true;
-        if (f.availability < qtyOf(m) - EPS) missing += qtyOf(m) - Math.max(0, f.availability);
-        else date = laterDay(f.expectedDate, date);
+        const qty = qtyOf(m);
+        // A negative availability is minus the part nothing covers (the report's last line for that demand).
+        const covered = f.availability >= 0 ? Math.min(f.availability, qty) : Math.max(0, qty + f.availability);
+        own.push({ covered, missing: Math.max(0, qty - covered), date: f.coveredDate });
       });
-      if (!own) visit(next);
+      if (own.length) parts.push(...own);
+      else visit(next);
     }
   };
   visit(picking);
-  if (!found) return null;
-  return missing > EPS ? { availability: -missing, expectedDate: null } : { availability: qtyOf(line), expectedDate: date };
+  return parts;
 }
 
-/** Whether a line is still the stored one at its place, so the report (built from stored transfers) speaks for it. */
-const sameAsStored = (stored, picking, line, index) => {
+/**
+ * An earlier step of a multi-step route (pick, pack) is no demand of the report itself: Odoo counts it by its final
+ * destination (forecasted_location_id), so each of its lines takes what its own share of the later steps' demand can
+ * count on. The steps of a route carry the same lines in the same order, so the lines of the product are matched in
+ * order by quantity (as the report shares out what an earlier step holds): within each later line the covered part
+ * comes first, then the missing part. A line the later steps no longer ask for is left to the caller (null).
+ */
+function fedStepForecast(db, picking, line, index) {
+  const parts = laterDemands(db, picking, line.product_id);
+  if (!parts.length) return null;
+  let at = 0;
+  let coveredLeft = parts[0].covered;
+  let missingLeft = parts[0].missing;
+  const take = (need) => {
+    const got = { covered: 0, missing: 0, date: null, any: false };
+    let rest = need;
+    while (rest > EPS && at < parts.length) {
+      const c = Math.min(rest, coveredLeft);
+      if (c > EPS) { got.covered += c; got.date = laterDay(parts[at].date, got.date); got.any = true; }
+      coveredLeft -= c;
+      rest -= c;
+      const m = Math.min(rest, missingLeft);
+      if (m > EPS) { got.missing += m; got.any = true; }
+      missingLeft -= m;
+      rest -= m;
+      if (coveredLeft <= EPS && missingLeft <= EPS) {
+        at += 1;
+        coveredLeft = parts[at]?.covered ?? 0;
+        missingLeft = parts[at]?.missing ?? 0;
+      }
+    }
+    // More than the later steps ask for: what they do not ask for has nothing behind it.
+    got.missing += Math.max(0, rest);
+    return got;
+  };
+  const lines = picking.move_ids ?? [];
+  for (let j = 0; j <= index && j < lines.length; j += 1) {
+    const m = j === index ? line : lines[j];
+    // A line that is a demand of the report itself takes nothing of the later steps.
+    if (m?.product_id !== line.product_id || (j !== index && reportEntry(db, picking, m, j))) continue;
+    const got = take(qtyOf(m));
+    if (j !== index) continue;
+    if (!got.any) return null;
+    return got.missing > EPS ? { availability: -got.missing, expectedDate: null } : { availability: qtyOf(line), expectedDate: got.date };
+  }
+  return null;
+}
+
+// What a transfer's demand in the report depends on (Odoo's _compute_forecast_information depends on the move's product,
+// quantity, operation type, priority, state and location): the transfer's and the line's.
+const PICKING_KEYS = ['state', 'picking_type', 'location_id', 'location_dest_id', 'priority', 'move_orig_picking_id'];
+const LINE_KEYS = ['product_id', 'location_id', 'location_dest_id', 'lot_name', 'package_id', 'uom_id'];
+const norm = (v) => (v === undefined || v === '' ? null : v);
+/**
+ * Whether a line is still the stored one at its place, so the report (built from stored transfers) speaks for it.
+ * `withQty` false leaves the quantity out: a lowered demand keeps the reservation behind it.
+ */
+const sameAsStored = (stored, picking, line, index, withQty = true) => {
   const s = stored?.move_ids?.[index];
-  return Boolean(s && stored.state === picking.state && s.product_id === line.product_id && qtyOf(s) === qtyOf(line)
-    && (s.location_id ?? null) === (line.location_id ?? null) && (s.lot_name || '') === (line.lot_name || ''));
+  if (!s || companyOf(stored) !== companyOf(picking) || PICKING_KEYS.some((k) => norm(stored[k]) !== norm(picking[k])) || LINE_KEYS.some((k) => norm(s[k]) !== norm(line[k]))) return false;
+  return !withQty || qtyOf(s) === qtyOf(line);
 };
 
 /**
@@ -129,25 +197,32 @@ export function lineForecast(db, picking, line, index) {
     if (q.free >= qty - EPS) return { availability: q.free, expectedDate: null };
     return { availability: q.forecasted >= qty - EPS ? q.forecasted : q.forecasted - qty, expectedDate: null };
   }
+  const i = Number.isInteger(index) ? index : (picking.move_ids ?? []).indexOf(line);
+  const stored = picking.id == null || i < 0 ? null : cacheOf(db).byId.get(picking.id);
+  // What a line holds comes from its stored reservation: an unsaved change of product, place, lot or package is not it.
+  if (!sameAsStored(stored, picking, line, i, false)) return null;
   const held = heldQty(picking, line);
   if (qty > EPS && held >= qty - EPS) return { availability: held, expectedDate: null };
-  const i = Number.isInteger(index) ? index : (picking.move_ids ?? []).indexOf(line);
-  if (picking.id == null || i < 0 || !sameAsStored(cacheOf(db).byId.get(picking.id), picking, line, i)) return null;
-  return reportForecast(db, picking, line, i) ?? fedStepForecast(db, picking, line) ?? { availability: 0, expectedDate: null };
+  if (!sameAsStored(stored, picking, line, i)) return null;
+  return reportForecast(db, picking, line, i) ?? fedStepForecast(db, picking, line, i) ?? { availability: 0, expectedDate: null };
 }
 
 /**
  * Odoo's _compute_products_availability: on an open delivery or internal transfer, "Not Available" (late) as soon as a
  * line cannot be covered, else "Exp <date>" for the latest date a line waits for (late when that is after the
- * scheduled date, else expected), else "Available". Null (Odoo's False) on any other transfer.
+ * scheduled date, else expected), else "Available". Null (Odoo's False) on any other transfer, and while a line has
+ * unsaved changes that cannot be judged yet (it is not known to be available).
  */
 export function pickingAvailability(db, picking) {
   if (!picking || !OPEN.has(picking.state) || !SHOWN_TYPES.has(picking.picking_type)) return null;
   let date = null;
   const lines = picking.move_ids ?? [];
+  // A line added or removed on the form changes what the others can count on: nothing is judged until it is saved.
+  const stored = picking.id == null ? null : cacheOf(db).byId.get(picking.id);
+  if (stored && (stored.move_ids ?? []).length !== lines.length) return null;
   for (let i = 0; i < lines.length; i += 1) {
     const f = lineForecast(db, picking, lines[i], i);
-    if (!f) continue;
+    if (!f) return null;
     if (lines[i].product_id && f.availability < qtyOf(lines[i]) - EPS) return { text: 'Not Available', state: 'late' };
     date = laterDay(f.expectedDate, date);
   }
@@ -197,7 +272,7 @@ const shownFor = (r) => SHOWN_TYPES.has(r?.picking_type) && !['done', 'cancel'].
 
 /** The forecast badge of a delivery or internal line; `index` is the line's place in the transfer (ui.jsx Lines). */
 const FORECAST_FIELD = {
-  type: 'char', label: 'Forecast Availability', hideHeader: true, readonly: true, displayOnly: true,
+  type: 'char', label: 'Forecast Availability', hideHeader: true, readonly: true, displayOnly: true, hrefTitle: 'Forecasted Report',
   // A line with nothing to move shows no badge, as in Odoo.
   compute: (line, db, picking, index) => {
     if (!shownFor(picking) || !(qtyOf(line) > 0)) return null;
