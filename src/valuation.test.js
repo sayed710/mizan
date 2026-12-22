@@ -194,11 +194,11 @@ test('inventory refuses stale snapshots, duplicate products and negative counts'
   assert.throws(() => applyCount(invalid, count.id), /nonnegative/);
 });
 
-test('invalid valuation actions refuse safely, including overselling and backdated FIFO operations', () => {
+test('invalid valuation actions refuse safely, including backdated FIFO operations; overselling goes negative', () => {
   const { db: base, id } = setup();
   const db = receive(base, id, 1, 10, { date });
   const snapshot = structuredClone(db);
-  assert.throws(() => deliver(db, id, 2, { date }), /Not enough stock/);
+  assert.equal(read(deliver(db, id, 2, { date }).db, 'product', id).qty_available, -1);
   assert.throws(() => receive(db, id, 0, 10, { date }), /positive/);
   assert.throws(() => receive(db, id, 1, Infinity, { date }), /nonnegative/);
   assert.throws(() => receive(db, id, 1, 10, { date: '2026-09-30' }), /precede/);
