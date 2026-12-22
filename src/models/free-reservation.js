@@ -2,6 +2,7 @@
 // set beyond the free stock, a scrap, a count, a manufacturing consumption) unreserves those operations, as far as they
 // are short, and lets them reserve again what is still free, instead of leaving their reservations above the stock.
 import { getActiveCompany, read, setActiveCompany, write } from '../orm.js';
+import { lineOwner, sameOwner } from './consignment.js';
 import { childLocationIds } from './location-strategy.js';
 import { defaultStockLocationId } from './stock-location.js';
 import { applyPackageReservation, clearTransferPlannedLinks, isReusablePackage } from './package-ops.js';
@@ -15,19 +16,19 @@ const RESERVING = ['outgoing', 'internal'];
 const recorded = (value) => value !== null && value !== undefined && value !== '';
 
 /**
- * Per product, the stock that went down between two states of the database: each company location, lot and package
- * whose quantity is lower (Odoo frees the move lines reserved on that quant). A product without quants before kept its
+ * Per product, the stock that went down between two states of the database: each company location, lot, package
+ * and owner whose quantity is lower (Odoo frees the move lines reserved on that quant). A product without quants before kept its
  * stock on the product, in the company's stock location.
  */
 function takenStock(before, after, company) {
-  const keyOf = (q) => `${q.location_id}|${q.lot_id ?? ''}|${q.package_id ?? ''}`;
+  const keyOf = (q) => `${q.location_id}|${q.lot_id ?? ''}|${q.package_id ?? ''}|${q.owner_id || ''}`;
   const sums = (db) => {
     const byProduct = new Map();
     for (const q of db.records['stock.quant'] ?? []) {
       if ((q.company_id ?? 1) !== company) continue;
       const places = byProduct.get(q.product_id) ?? new Map();
       const key = keyOf(q);
-      const place = places.get(key) ?? { location: q.location_id, lotId: q.lot_id ?? null, packageId: q.package_id ?? null, qty: 0 };
+      const place = places.get(key) ?? { location: q.location_id, lotId: q.lot_id ?? null, packageId: q.package_id ?? null, ownerId: q.owner_id || null, qty: 0 };
       place.qty += Number(q.quantity) || 0;
       places.set(key, place);
       byProduct.set(q.product_id, places);
@@ -43,13 +44,13 @@ function takenStock(before, after, company) {
     let had = was.get(productId);
     if (!had) {
       const p = read(before, 'product', productId);
-      had = new Map(p && (p.company_id ?? 1) === company ? [[`${main}||`, { location: main, lotId: null, packageId: null, qty: Number(p.qty_available) || 0 }]] : []);
+      had = new Map(p && (p.company_id ?? 1) === company ? [[`${main}|||`, { location: main, lotId: null, packageId: null, ownerId: null, qty: Number(p.qty_available) || 0 }]] : []);
     }
     const lower = [...new Set([...had.keys(), ...places.keys()])]
       .filter((key) => (places.get(key)?.qty ?? 0) < (had.get(key)?.qty ?? 0) - EPS)
       .map((key) => {
-        const { location, lotId, packageId } = had.get(key) ?? places.get(key);
-        return { location, lot: lotName(lotId), packageId };
+        const { location, lotId, packageId, ownerId } = had.get(key) ?? places.get(key);
+        return { location, lot: lotName(lotId), packageId, ownerId };
       });
     if (lower.length) taken.set(productId, lower);
   }
@@ -60,7 +61,8 @@ function takenStock(before, after, company) {
  * The operations holding a product where stock was taken, in the order Odoo unreserves them
  * (`_get_outdated_candidate_sort_key`): the transfer of the move itself first, then the latest scheduled, then the
  * newest. A transfer comes with the lines that may hold that stock (`_get_outdated_move_lines_domain`): their place
- * reaches the location, and the lot and package they name, if any, are the ones taken. Lines whose quantity the user
+ * reaches the location, and the lot and package they name, if any, are the ones taken, of the line's owner (a line names
+ * none when it holds stock without an owner). Lines whose quantity the user
  * set are left alone, as Odoo leaves picked move lines, and so are manufacturing orders whose consumption of the
  * product is recorded.
  */
@@ -73,14 +75,14 @@ function candidates(db, productId, company, places, { exceptPickingId, exceptMoI
     if (!reach.has(at)) reach.set(at, childLocationIds(db, at));
     return reach.get(at);
   };
-  const holdsTaken = (loc, l) => places.some((place) => within(loc).has(place.location)
+  const holdsTaken = (loc, l, owner) => places.some((place) => within(loc).has(place.location) && sameOwner(place.ownerId, owner)
     && (!tracked || !l.lot_name || place.lot === l.lot_name) && (!l.package_id || place.packageId === l.package_id));
   const found = [];
   for (const p of db.records['stock.picking'] ?? []) {
     if (p.id === exceptPickingId || (p.company_id ?? 1) !== company || !RESERVING.includes(p.picking_type) || !['waiting', 'ready'].includes(p.state)) continue;
     const lines = new Set();
     (p.move_ids ?? []).forEach((l, i) => {
-      if (l.product_id === productId && !typedDone(l) && heldQty(p, l) > EPS && holdsTaken(l.location_id ?? p.location_id, l)) lines.add(i);
+      if (l.product_id === productId && !typedDone(l) && heldQty(p, l) > EPS && holdsTaken(l.location_id ?? p.location_id, l, lineOwner(p, l))) lines.add(i);
     });
     if (lines.size) found.push({ kind: 'picking', id: p.id, lines, date: String(p.scheduled_date ?? ''), first: p.id === first });
   }

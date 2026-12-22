@@ -4,6 +4,7 @@ import { isPeriodicValuation } from './productconfig-helpers.js';
 import { stockAccount } from './stock-accounts.js';
 import { lineToStockQty } from './uom.js';
 import { fromCustomer, toCustomer } from './return-chain.js';
+import { consigned, lineOwner } from './consignment.js';
 
 const number = (value) => Number(value) || 0;
 const origin = (line, index) => line.line_id ?? line.id ?? `index:${index}`;
@@ -54,6 +55,24 @@ function layerTotals(db, line, move, link) {
     if (layer.so_line == null) legacyQty -= number(layer.quantity);
     else indexedQty -= number(layer.quantity);
     value -= number(layer.value);
+  }
+  // Goods owned by another partner leave without a layer: they count as delivered at no cost, so their invoice books no
+  // cost of goods sold (Odoo account.move.line _get_cogs_value: consigned quantities carry no value).
+  for (const picking of db.records['stock.picking'] ?? []) {
+    if (picking.state !== 'done' || (picking.company_id ?? 1) !== company) continue;
+    const original = picking.return_of && read(db, 'stock.picking', picking.return_of);
+    if ((picking.sale_id ?? original?.sale_id) !== link.order.id) continue;
+    const isDelivery = !picking.return_of && picking.picking_type === 'outgoing';
+    const isReturn = Boolean(picking.return_of && original?.picking_type === 'outgoing' && picking.picking_type === 'incoming');
+    if (!isDelivery && !isReturn) continue;
+    for (const move of picking.move_ids ?? []) {
+      if (move.product_id !== line.product_id || (move.so_line != null && move.so_line !== link.index) || !consigned(db, lineOwner(picking, move), company)) continue;
+      const moved = (isDelivery ? 1 : -1) * number(move.qty);
+      if (move.so_line == null) { legacy = true; legacyQty += moved; } else indexedQty += moved;
+      qty += moved;
+      const at = chunks.findIndex((chunk) => chunk.picking > picking.id);
+      chunks.splice(at < 0 ? chunks.length : at, 0, { qty: moved, value: 0, account: null, picking: picking.id, source: picking.return_of ?? null, shared: move.so_line == null });
+    }
   }
   return { qty, value, expensedQty, legacyQty, indexedQty, legacy, outputAccount, accounts, chunks };
 }

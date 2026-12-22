@@ -227,14 +227,15 @@ export function InventoryMovesReport({ leaf, params }) {
   );
 }
 
-const STOCK_GROUPS = [['location', 'Location'], ['product', 'Product'], ['category', 'Category'], ['lot', 'Lot/Serial Number'], ['', 'None']];
-const stockHeaders = (showLot, showExpiry) => ['Location', 'Product', ...(showLot ? ['Lot/Serial Number'] : []), ...(showLot && showExpiry ? ['Expiration Date', 'Removal Date'] : []), 'On Hand', 'Reserved', 'Available', 'Unit', 'History'];
+const STOCK_GROUPS = [['location', 'Location'], ['product', 'Product'], ['category', 'Category'], ['lot', 'Lot/Serial Number'], ['owner', 'Owner'], ['', 'None']];
+const stockHeaders = (showLot, showExpiry, showOwner) => ['Location', 'Product', ...(showOwner ? ['Owner'] : []), ...(showLot ? ['Lot/Serial Number'] : []), ...(showLot && showExpiry ? ['Expiration Date', 'Removal Date'] : []), 'On Hand', 'Reserved', 'Available', 'Unit', 'History'];
 
-function StockRow({ row, showLot, showExpiry }) {
+function StockRow({ row, showLot, showExpiry, showOwner }) {
   return (
     <tr>
       <td>{row.locationName}</td>
       <td><a href={`#/inventory/products/${row.productId}`}>{row.productName}</a></td>
+      {showOwner && <td>{row.ownerName}</td>}
       {showLot && <td>{row.lotName}</td>}
       {showLot && showExpiry && <td>{day(row.expirationDate)}</td>}
       {showLot && showExpiry && <td>{day(row.removalDate)}</td>}
@@ -247,13 +248,13 @@ function StockRow({ row, showLot, showExpiry }) {
   );
 }
 
-function StockTable({ tableRef, rows, grouped, showLot, showExpiry = true, limit, more }) {
-  const qtyIdx = 2 + (showLot ? 1 : 0) + (showLot && showExpiry ? 2 : 0);
+function StockTable({ tableRef, rows, grouped, showLot, showExpiry = true, showOwner = false, limit, more }) {
+  const qtyIdx = 2 + (showOwner ? 1 : 0) + (showLot ? 1 : 0) + (showLot && showExpiry ? 2 : 0);
   const cols = qtyIdx + 5;
-  const renderRows = (list) => list.map((r) => <StockRow key={r.id} row={r} showLot={showLot} showExpiry={showExpiry} />);
+  const renderRows = (list) => list.map((r) => <StockRow key={r.id} row={r} showLot={showLot} showExpiry={showExpiry} showOwner={showOwner} />);
   return (
     <div className="list-wrap"><table className="list report" ref={tableRef}>
-      <thead><tr>{stockHeaders(showLot, showExpiry).map((h, i) => <th key={h} className={i >= qtyIdx && i <= qtyIdx + 2 ? 'num' : undefined}>{t(h)}</th>)}</tr></thead>
+      <thead><tr>{stockHeaders(showLot, showExpiry, showOwner).map((h, i) => <th key={h} className={i >= qtyIdx && i <= qtyIdx + 2 ? 'num' : undefined}>{t(h)}</th>)}</tr></thead>
       <tbody>
         {grouped.groups ? limitedGroups(grouped.groups, limit).map(({ group: g, rows: shown }) => (
           <Fragment key={g.key}>
@@ -298,7 +299,8 @@ export function StockByLocationReport({ leaf }) {
   const showLot = inventoryFeature(db, 'group_stock_production_lot') || rows.some((r) => r.lotName);
   // Expiration and removal dates, and the Expired Lots filter, come with Expiration Dates (Odoo product_expiry).
   const showExpiry = inventoryFeature(db, 'module_product_expiry');
-  const colTypes = ['text', 'text', ...(showLot ? ['text'] : []), ...(showLot && showExpiry ? ['date', 'date'] : []), 'quantity', 'quantity', 'quantity', 'text', 'text'];
+  const showOwner = inventoryFeature(db, 'group_stock_tracking_owner') || rows.some((r) => r.ownerId);
+  const colTypes = ['text', 'text', ...(showOwner ? ['text'] : []), ...(showLot ? ['text'] : []), ...(showLot && showExpiry ? ['date', 'date'] : []), 'quantity', 'quantity', 'quantity', 'text', 'text'];
 
   const controls = (
     <div className="control-panel">
@@ -308,19 +310,19 @@ export function StockByLocationReport({ leaf }) {
       <label className="inline-select">
         {t('Group By')}
         <select aria-label={t('Group By')} value={groupBy} onChange={(e) => setGroupBy(e.target.value)}>
-          {STOCK_GROUPS.map(([v, l]) => <option key={v} value={v}>{t(l)}</option>)}
+          {STOCK_GROUPS.filter(([v]) => v !== 'owner' || showOwner).map(([v, l]) => <option key={v} value={v}>{t(l)}</option>)}
         </select>
       </label>
       <span className="spacer" />
       <button type="button" className="btn sm" onClick={() => setIsPrinting(true)}>{t('Print')}</button>
-      <button type="button" className="btn sm" onClick={whole(() => exportCsvFile(tableRef.current, 'stock_by_location', 10))}>{t('Download CSV')}</button>
+      <button type="button" className="btn sm" onClick={whole(() => exportCsvFile(tableRef.current, 'stock_by_location', 10 + (showOwner ? 1 : 0)))}>{t('Download CSV')}</button>
       <button type="button" className="btn sm" onClick={whole(() => exportXlsxFile(tableRef.current, 'stock_by_location', leaf?.label || 'Locations', colTypes, db))}>{t('Export XLSX')}</button>
     </div>
   );
 
   return (
     <ReportPrintView active={isPrinting} company={company} companies={companies} title={t(leaf?.label || 'Locations')} subtitle="" controls={controls} onBack={() => setIsPrinting(false)}>
-      <StockTable tableRef={tableRef} rows={rows} grouped={grouped} showLot={showLot} showExpiry={showExpiry} limit={limit} more={more} />
+      <StockTable tableRef={tableRef} rows={rows} grouped={grouped} showLot={showLot} showExpiry={showExpiry} showOwner={showOwner} limit={limit} more={more} />
     </ReportPrintView>
   );
 }

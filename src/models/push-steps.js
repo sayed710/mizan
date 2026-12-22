@@ -147,7 +147,7 @@ export function pushDoneLines(db, picking, doneLines, { date = today(), release 
   const waitedFor = new Set(search(db, 'stock.picking').map((p) => (OPEN.includes(p.state) ? p.move_orig_picking_id : null)).filter(Boolean));
   for (const { spec, date: stepDate, lines } of groups.values()) {
     // The new moves: the done lines' demand, dated the rule's delay after the validation (Odoo _get_push_new_date).
-    const template = releasePlaces(lines.map(({ quantity: _q, auto_qty: _a, location_id: _l, location_dest_id: _d, package_id: _p, result_package_id: _r, ...l }) => ({ ...l, date: stepDate })));
+    const template = releasePlaces(lines.map(({ quantity: _q, auto_qty: _a, location_id: _l, location_dest_id: _d, package_id: _p, result_package_id: _r, ...l }) => ({ ...l, date: stepDate })), { keepOwner: true });
     const existing = joinable(next, picking, spec, waitedFor);
     if (existing) {
       // Released on a copy of the joined transfer that holds only the new moves, then added to its own moves.

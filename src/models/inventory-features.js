@@ -13,6 +13,7 @@ export const INVENTORY_FEATURE_DEFAULTS = {
   // Odoo's "Expiration Dates" (module_product_expiry): off in a new Odoo database, on here so that databases saved
   // before the setting keep the expiry dates they always showed.
   module_product_expiry: true,
+  group_stock_tracking_owner: false,
 };
 
 export const INVENTORY_FEATURE_KEYS = Object.keys(INVENTORY_FEATURE_DEFAULTS);
