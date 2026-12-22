@@ -15,7 +15,7 @@ import { receiptChain, ruleChain, stepForecast } from './rule-steps.js';
 import { packageRouteIds } from './stock-rule-search.js';
 import { productSupplyKind } from './product-routes.js';
 import { addDays, today } from './common.js';
-import { feedsStep, pushDoneLines, pushedFeeding, validateThenPush, withTransparentPushes } from './push-steps.js';
+import { plannedPushes, pushDoneLines, pushedFeeding, reportPlannedPush, takesLine, validateThenPush, withTransparentPushes } from './push-steps.js';
 
 export { mainWarehouse };
 
@@ -330,13 +330,15 @@ export function validateWarehousePicking(db, picking, options = {}) {
   if ((r.move_ids ?? []).some((l) => !Number.isFinite(Number(l.quantity ?? l.qty)) || Number(l.quantity ?? l.qty) < 0)) throw new Error('Done quantities must be valid numbers and cannot be negative');
   const suffix = successors(db, r.id);
   const branches = waitingFor(db, r.id);
-  // Odoo _action_done pushes a done move on unless a later move already takes the goods where it puts them (_skip_push,
-  // whatever that move's state, a cancelled one included): a step of a chain created before steps were pushed, or a pull
-  // step waiting for this one at its destination. A return is not pushed here: it brings goods back to where they were
-  // taken from.
+  // Odoo _action_done pushes each done move on unless a later move already takes the goods where it puts them
+  // (_skip_push, whatever that move's state, a cancelled one included): a step of a chain created before steps were
+  // pushed, or a pull step waiting for this one at its destination. The other lines (another route, a product added by
+  // hand) are pushed by their own rules. A return is not pushed here: it brings goods back to where they were taken from.
   // `options.push === false`: the server repeating a client's validation, whose pushed steps come with the client's data.
-  const pushing = options.push !== false && !r.return_of && !search(db, 'stock.picking').some((step) => step.move_orig_picking_id === r.id && feedsStep(db, r, step));
-  const sent = pushing ? withTransparentPushes(db, r) : r;
+  const linked = search(db, 'stock.picking').filter((step) => step.move_orig_picking_id === r.id);
+  const taken = (line) => linked.some((step) => takesLine(db, r, step, line));
+  const mayPush = options.push !== false && !r.return_of;
+  const sent = mayPush ? withTransparentPushes(db, r, (line) => !taken(line)) : r;
   const start = sent === r ? db : write(db, 'stock.picking', r.id, { location_dest_id: sent.location_dest_id, move_ids: sent.move_ids });
   const before = new Set(search(db, 'stock.picking').map((p) => p.id));
   const baseValidate = salesModels['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
@@ -363,9 +365,9 @@ export function validateWarehousePicking(db, picking, options = {}) {
   let pushed = [];
   // A later step that waits for goods the push carries on now waits for the pushed step that brings them to it, with
   // the demand this step forwards (Odoo copies the done move's move_dest_ids onto the pushed move).
-  const forward = (current, step, lines) => {
+  const forward = (current, step, lines, sharedPacks) => {
     const feeding = pushedFeeding(current, pushed, step);
-    if (!feeding) return releaseStep(current, step, lines);
+    if (!feeding) return releaseStep(current, step, lines, sharedPacks);
     const move_ids = releasePlaces(lines.map(({ quantity: _q, auto_qty: _a, location_id: _l, location_dest_id: _d, package_id: _p, result_package_id: _r, ...l }) => l)).map((l) => ownDate(step, l));
     return write(current, 'stock.picking', step.id, { move_ids, move_orig_picking_id: feeding });
   };
@@ -395,14 +397,31 @@ export function validateWarehousePicking(db, picking, options = {}) {
         ...(r.orderpoint_id ? { orderpoint_id: r.orderpoint_id } : {}) }, bo.id);
     }
   }
-  if (pushing) ({ db: next, ids: pushed } = pushDoneLines(next, validated, done, { date: validated.date_done ?? options.date ?? today(), release: releaseStep }));
-  if (branches.length === 1) next = forward(next, suffix[0], done);
-  if (branches.length > 1) {
-    const steps = waitingFor(next, r.id).filter((step) => !pushed.includes(step.id));
-    const shares = shareDone(done, steps);
-    const packs = shares.flatMap((lines) => [...new Set(lines.map((l) => l.result_package_id).filter(Boolean))]);
+  // The waiting steps get their share of `lines`: released from this step, or (`relink`) waiting for the pushed step that
+  // brings the goods to them. A step that gets nothing is cancelled.
+  const settle = (current, steps, lines, relink) => {
+    if (steps.length === 1) return relink ? forward(current, steps[0], lines) : releaseStep(current, steps[0], lines);
+    const shares = shareDone(lines, steps);
+    const packs = shares.flatMap((share) => [...new Set(share.map((l) => l.result_package_id).filter(Boolean))]);
     const sharedPacks = new Set(packs.filter((id, i) => packs.indexOf(id) !== i));
-    for (const [i, step] of steps.entries()) next = !shares[i].length ? cancelStep(next, step) : pushed.length ? forward(next, step, shares[i]) : releaseStep(next, step, shares[i], sharedPacks);
+    return steps.reduce((acc, step, i) => (!shares[i].length ? cancelStep(acc, step) : relink ? forward(acc, step, shares[i], sharedPacks) : releaseStep(acc, step, shares[i], sharedPacks)), current);
+  };
+  const untaken = done.filter((line) => !taken(line));
+  const rest = mayPush ? untaken : [];
+  const pushDate = validated.date_done ?? options.date ?? today();
+  if (options.push === false && typeof options.plannedPush === 'function' && !r.return_of) {
+    options.plannedPush(untaken.length ? plannedPushes(next, validated, untaken, { date: pushDate, release: releaseStep }) : []);
+  }
+  if (!rest.length) next = settle(next, waitingFor(next, r.id), done, false);
+  else {
+    // The steps that take lines on are released with those lines first, so pushed moves may join them (Odoo
+    // _assign_picking); the other lines are pushed; a step that takes none waits for the pushed step that feeds it.
+    const kept = done.filter(taken);
+    const takers = kept.length ? waitingFor(next, r.id).filter((step) => kept.some((line) => takesLine(next, r, step, line))) : [];
+    if (takers.length) next = settle(next, takers, kept, false);
+    ({ db: next, ids: pushed } = pushDoneLines(next, validated, rest, { date: pushDate, release: releaseStep }));
+    const others = waitingFor(next, r.id).filter((step) => !pushed.includes(step.id) && !takers.some((t) => t.id === step.id));
+    if (others.length) next = settle(next, others, rest, true);
   }
   return ['incoming', 'internal'].includes(r.picking_type) ? reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, done)) : next;
 }
@@ -494,7 +513,7 @@ export const warehouseModels = {
     form: { ...base.form, groups: [...base.form.groups, ['warehouse_id', 'move_orig_picking_id']],
       buttons: base.form.buttons.map((b) => b.label === 'Validate' ? { ...b, run: (db, r, answers, options) => r.warehouse_route || r.picking_type === 'internal'
         ? { db: validateWarehousePicking(db, r, options) }
-        : options?.push === false ? b.run(db, r, answers, options)
+        : options?.push === false ? reportPlannedPush(r, b.run(db, r, answers, options), options, releaseStep)
           : validateThenPush(db, r, (d, rec) => b.run(d, rec, answers, options), { release: releaseStep, date: options?.date }) } : !b.run || b.label === 'Cancel' ? b : { ...b, run: (db, r) => {
         if (r.move_orig_picking_id && read(db, 'stock.picking', r.move_orig_picking_id)?.state !== 'done') throw new Error('Validate the preceding transfer first');
         return b.run(db, r);

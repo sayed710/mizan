@@ -41,23 +41,30 @@ function pushValues(db, picking, line, destId) {
 const pushRuleFor = (db, picking, line, destId) => (destId ? getPushRule(db, line.product_id, destId, pushValues(db, picking, line, destId)) : null);
 
 /**
- * Whether a waiting later step already takes the goods where `picking` puts them (Odoo _skip_push: a move whose next
- * move starts inside its destination, or around it, is not pushed). Transfers made before steps were pushed, and pull
- * steps that wait for this one at its very destination, go on as they were planned.
+ * Whether a later step of `picking` already takes this done line on (Odoo _skip_push, per move: a move whose next move
+ * starts inside its destination, or around it, is not pushed). Moves carry no id across steps, so the later step must
+ * hold a move of the same product and order line, starting where the line puts the goods. Transfers made before steps
+ * were pushed, and pull steps that wait for this one at its very destination, go on as they were planned; a line no
+ * later step asked for (another route, a product added by hand) is pushed on by its own rules.
  */
-export function feedsStep(db, picking, step) {
-  const dests = [...new Set([picking.location_dest_id, ...(picking.move_ids ?? []).map((l) => lineDestination(picking, l))].filter(Boolean))];
-  return dests.some((d) => within(db, step.location_id, d) || within(db, d, step.location_id));
+export function takesLine(db, picking, step, line) {
+  const own = (step.move_ids ?? []).some((m) => m.product_id === line.product_id
+    && (m.so_line ?? null) === (line.so_line ?? null) && (m.po_line ?? null) === (line.po_line ?? null));
+  if (!own) return false;
+  const dest = lineDestination(picking, line) ?? picking.location_dest_id;
+  return [dest, picking.location_dest_id].filter(Boolean).some((d) => within(db, step.location_id, d) || within(db, d, step.location_id));
 }
 
 /**
  * The lines of a transfer about to be validated, sent on by the automatic push rules of their destination (Odoo:
  * auto = transparent moves the done move line itself to the rule's destination, through its putaway, and the rules of
- * that place apply in turn). Returns the picking unchanged when no such rule applies.
+ * that place apply in turn). Only `eligible` lines are pushed (a line a later step takes is not). Returns the picking
+ * unchanged when no such rule applies.
  */
-export function withTransparentPushes(db, picking) {
+export function withTransparentPushes(db, picking, eligible = () => true) {
   let changed = false;
   const move_ids = (picking.move_ids ?? []).map((line) => {
+    if (!eligible(line)) return line;
     let current = line;
     const seen = new Set();
     for (let i = 0; i < MAX_STEPS; i += 1) {
@@ -84,11 +91,14 @@ export function withTransparentPushes(db, picking) {
 /**
  * An open transfer the pushed moves join (Odoo _assign_picking: same order reference, places, operation type and
  * contact, not done; moves without an order reference always get a transfer of their own). A transfer something else
- * waits for, a return or a transfer in a batch is left alone.
+ * waits for, a return or a transfer in a batch is left alone. So is a transfer that still waits for an undone step (a
+ * chain made up front, a pull step of a make-to-order need): Mizan links a transfer, not each move, to the step before,
+ * and releasing it once that step is done gives it that step's done lines in place of its moves, the joined ones too.
  */
 function joinable(db, picking, spec, waitedFor) {
   if (!picking.sale_id && !picking.purchase_id && !picking.orderpoint_id) return null;
-  return search(db, 'stock.picking').find((p) => OPEN.includes(p.state) && p.warehouse_route && !p.return_of && !p.batch_id && !waitedFor.has(p.id)
+  const ready = (p) => p.move_orig_picking_id == null || read(db, 'stock.picking', p.move_orig_picking_id)?.state === 'done';
+  return search(db, 'stock.picking').find((p) => OPEN.includes(p.state) && p.warehouse_route && !p.return_of && !p.batch_id && !waitedFor.has(p.id) && ready(p)
     && p.location_id === spec.location_id && p.location_dest_id === spec.location_dest_id && (p.picking_type_id ?? null) === spec.picking_type_id
     && (p.partner_id ?? null) === (spec.partner_id ?? null) && (p.company_id ?? 1) === spec.company_id
     && (p.sale_id ?? null) === (picking.sale_id ?? null) && (p.purchase_id ?? null) === (picking.purchase_id ?? null)
@@ -164,6 +174,32 @@ export function pushDoneLines(db, picking, doneLines, { date = today(), release 
 }
 
 /**
+ * The moves the push rules would add for the done lines of `picking` (validated): for each, the transfer's places and
+ * operation type, the product and the quantity. Nothing is kept; the server uses this to check that a client's synced
+ * validation brought the steps its push rules make (`options.plannedPush`, called when `options.push` is false).
+ */
+export function plannedPushes(db, picking, lines, { date = today(), release } = {}) {
+  // A repeated validation may hold transfers of the diff the sequence does not count yet: new ones go after them.
+  const top = Math.max(db.seq?.['stock.picking'] ?? 0, ...search(db, 'stock.picking').map((p) => Number(p.id) || 0));
+  const { db: after, ids } = pushDoneLines({ ...db, seq: { ...db.seq, 'stock.picking': top } }, picking, lines, { date, release });
+  return ids.flatMap((id) => {
+    const p = read(after, 'stock.picking', id);
+    const before = read(db, 'stock.picking', id);
+    const moves = (p?.move_ids ?? []).slice(before ? (before.move_ids ?? []).length : 0);
+    return moves.map((m) => ({ location_id: p.location_id, location_dest_id: p.location_dest_id, picking_type_id: p.picking_type_id ?? null, product_id: m.product_id, qty: Number(m.qty) || 0 }));
+  });
+}
+
+/** Report to `options.plannedPush` what pushing the done transfer of `out` would add (a repeated validation). */
+export function reportPlannedPush(picking, out, options, release) {
+  if (typeof options?.plannedPush !== 'function' || picking.return_of) return out;
+  const validated = read(out.db, 'stock.picking', picking.id);
+  if (validated?.state !== 'done') return out;
+  options.plannedPush(plannedPushes(out.db, validated, validated.move_ids ?? [], { date: validated.date_done ?? options.date ?? today(), release }));
+  return out;
+}
+
+/**
  * Validate a transfer outside a warehouse route (a receipt or delivery made by hand) with `run`, then push its done
  * lines on as Odoo does for any done move. `release` is warehouse.js releaseStep.
  */
@@ -177,11 +213,17 @@ export function validateThenPush(db, picking, run, { release, date } = {}) {
   return { ...out, db: pushDoneLines(out.db, validated, validated.move_ids ?? [], { date: validated.date_done ?? date ?? today(), release }).db };
 }
 
-/** The pushed transfer a later step waits for: the one that brings the goods to where it starts, else the first. */
+/**
+ * The pushed transfer a later step now waits for: the one that brings goods the step asks for to where it starts, or
+ * carries them on towards it (its goods are needed there: the pack step of a resupply whose ship step then brings them
+ * to transit). None when no pushed transfer does: the step is then released from the step before, as it was planned.
+ */
 export function pushedFeeding(db, ids, step) {
+  const reaches = (at) => within(db, step.location_id, at) || within(db, at, step.location_id);
   return ids.find((id) => {
     const p = read(db, 'stock.picking', id);
-    return within(db, step.location_id, p?.location_dest_id) || within(db, p?.location_dest_id, step.location_id);
-  }) ?? ids[0] ?? null;
+    if (!p || !(reaches(p.location_dest_id) || reaches(p.forecasted_location_id))) return false;
+    return (p.move_ids ?? []).some((l) => (step.move_ids ?? []).some((m) => m.product_id === l.product_id));
+  }) ?? null;
 }
 
