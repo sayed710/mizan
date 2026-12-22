@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search, write } from './orm.js';
+import { create, read, search } from './orm.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
+import { deliver } from './models/valuation.js';
 
 const runButton = (db, model, id, label) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id));
 
@@ -15,9 +16,12 @@ test('producing a manufacturing order consumes components and adds the finished 
   assert.equal(read(after, 'product', 7).qty_available, before.top - 5);
 });
 
-test('producing without enough components fails and changes nothing', () => {
-  const db = write(seed(), 'product', 8, { qty_available: 1 });
-  assert.throws(() => runButton(db, 'mrp.production', 1, 'Produce'), /Not enough Steel Desk Frame/);
+test('producing without enough components consumes them anyway and leaves them negative', () => {
+  const base = seed();
+  const db = deliver(base, 8, read(base, 'product', 8).qty_available - 1, { reference: 'Down to one' }).db;
+  const after = runButton(db, 'mrp.production', 1, 'Produce').db;
+  assert.equal(read(after, 'mrp.production', 1).state, 'done');
+  assert.equal(read(after, 'product', 8).qty_available, -4);
 });
 
 test('subscription invoicing creates an invoice and advances the next date', () => {
