@@ -1,6 +1,7 @@
 // ETA filing over real HTTP against scripts/eta-simulator.mjs, with real CAdES-BES signatures.
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { register } from 'node:module';
@@ -229,6 +230,18 @@ test('a simulator that cannot start leaves no signing key behind', options, asyn
     assert.deepEqual(readdirSync(own), []);
   } finally {
     names.forEach((name, i) => { if (saved[i] === undefined) delete process.env[name]; else process.env[name] = saved[i]; });
+    rmSync(own, { recursive: true, force: true });
+  }
+});
+
+test('a simulator whose process crashes leaves no signing key behind', options, () => {
+  const own = mkdtempSync(join(tmpdir(), 'mizan-eta-test-'));
+  try {
+    const script = `const { startEtaSimulator } = await import(${JSON.stringify(new URL('../scripts/eta-simulator.mjs', import.meta.url).href)}); await startEtaSimulator(); throw new Error('crashed after start');`;
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, TMPDIR: own, TEMP: own, TMP: own }, encoding: 'utf8' });
+    assert.match(child.stderr, /crashed after start/);
+    assert.deepEqual(readdirSync(own), []);
+  } finally {
     rmSync(own, { recursive: true, force: true });
   }
 });

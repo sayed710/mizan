@@ -53,6 +53,12 @@ export function canonical(value) {
 /** A throwaway signing certificate in a private temp folder, and CAdES-BES sign/verify over it. */
 function testSigner(openssl) {
   const dir = mkdtempSync(join(tmpdir(), 'mizan-eta-sim-'));
+  // The private key goes with the process, however it ends (short of being killed), or earlier with close().
+  const close = () => {
+    process.off('exit', close);
+    rmSync(dir, { recursive: true, force: true });
+  };
+  process.on('exit', close);
   const file = (name) => join(dir, name);
   const run = (args) => execFileSync(openssl, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   writeFileSync(file('req.cnf'), '[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=ext\n[dn]\nCN=Mizan ETA simulator (test only)\n[ext]\nkeyUsage=critical,digitalSignature,nonRepudiation\nextendedKeyUsage=emailProtection\n');
@@ -85,7 +91,7 @@ function testSigner(openssl) {
         return false;
       }
     }),
-    close: () => rmSync(dir, { recursive: true, force: true }),
+    close,
   };
 }
 
@@ -305,7 +311,7 @@ function send(res, status, body, headers = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(0));
   const sim = await startEtaSimulator({ port: Number(process.argv[2]) || 18080, taxpayerId: process.env.MIZAN_ETA_TAXPAYER_ID || '123456789', clientSecret: process.env.MIZAN_ETA_CLIENT_SECRET || 'sim-secret' });
   process.stdout.write(`ETA simulator at ${sim.url} (test only)\n${Object.entries(sim.env).map(([k, v]) => `${k}=${v}`).join('\n')}\n`);
-  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => sim.close().then(() => process.exit(0)));
 }
