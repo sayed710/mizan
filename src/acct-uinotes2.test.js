@@ -253,8 +253,11 @@ test('the next step of a routed receipt starts with no done quantity and validat
   db = write(db, 'stock.warehouse', wh, { reception_steps: 'two_steps' });
   const validate = (d, id) => warehouseModels['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(d, read(d, 'stock.picking', id)).db;
   db = createOrderTransfers(db, { type: 'incoming', warehouse_id: wh, origin: 'Routed done', lines: [{ product_id: 7, qty: 10 }] });
-  const [input, stock] = search(db, 'stock.picking').filter((p) => p.origin === 'Routed done');
+  const steps = () => search(db, 'stock.picking').filter((p) => p.origin === 'Routed done');
+  const [input] = steps();
   db = validate(db, input.id);
+  // The storage step is pushed once the receipt is done.
+  const stock = steps().find((p) => p.id !== input.id);
   assert.equal(read(db, 'stock.picking', input.id).move_ids[0].quantity, 10);
   const next = read(db, 'stock.picking', stock.id);
   assert.equal(next.move_ids[0].qty, 10);

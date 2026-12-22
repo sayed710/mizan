@@ -28,6 +28,11 @@ function env() {
   const supplier = search(db, 'stock.location').find((l) => l.usage === 'supplier')?.id ?? null;
   return { db, wh, stock: wh.lot_stock_id, p: prod.id, customers, supplier };
 }
+/** Every step planned up front, as transfers were made before push steps waited for the step before (push rules archived). */
+const upFront = (db) => {
+  const routes = new Set(search(db, 'stock.warehouse').map((w) => w.delivery_route_id));
+  return search(db, 'stock.rule').filter((r) => r.action === 'push' && routes.has(r.route_id)).reduce((acc, r) => write(acc, 'stock.rule', r.id, { active: false }), db);
+};
 const receive = (e, db, qty) => {
   const r = create(db, 'stock.picking', { picking_type: 'incoming', state: 'ready', location_id: e.supplier, location_dest_id: e.stock, move_ids: [{ product_id: e.p, qty }] });
   return press(r.db, r.id, 'Validate');
@@ -186,7 +191,7 @@ test('an internal move within the warehouse is no outgoing demand: Not Available
 test('the pick step of a two-step delivery takes what its shipment can count on', () => {
   const e = env();
   let db = write(receive(e, e.db, 4), 'stock.warehouse', e.wh.id, { delivery_steps: 'pick_ship' });
-  db = createOrderTransfers(db, { type: 'outgoing', partner_id: 1, origin: 'AV', lines: [{ product_id: e.p, qty: 3 }], warehouse_id: e.wh.id });
+  db = createOrderTransfers(upFront(db), { type: 'outgoing', partner_id: 1, origin: 'AV', lines: [{ product_id: e.p, qty: 3 }], warehouse_id: e.wh.id });
   const [first, second] = search(db, 'stock.picking').filter((x) => x.origin === 'AV').sort((x, y) => x.id - y.id);
   assert.equal(second.move_orig_picking_id, first.id);
   assert.deepEqual(lineForecast(db, first, first.move_ids[0], 0), { availability: 3, expectedDate: null });
@@ -194,7 +199,7 @@ test('the pick step of a two-step delivery takes what its shipment can count on'
   assert.equal(pickingAvailability(db, second).text, 'Available');
   // Six to ship with four in stock: both steps are short.
   let big = write(receive(e, e.db, 4), 'stock.warehouse', e.wh.id, { delivery_steps: 'pick_ship', reception_steps: 'one_step' });
-  big = createOrderTransfers(big, { type: 'outgoing', partner_id: 1, origin: 'AV6', lines: [{ product_id: e.p, qty: 6 }], warehouse_id: e.wh.id });
+  big = createOrderTransfers(upFront(big), { type: 'outgoing', partner_id: 1, origin: 'AV6', lines: [{ product_id: e.p, qty: 6 }], warehouse_id: e.wh.id });
   const steps = search(big, 'stock.picking').filter((x) => x.origin === 'AV6').sort((x, y) => x.id - y.id);
   for (const s of steps) assert.equal(pickingAvailability(big, s).text, 'Not Available', `${s.name} ${s.state}`);
 });
@@ -276,7 +281,7 @@ test('the transfer form shows the coloured availability and each line its foreca
 test('each line of an earlier step takes its own share of the later step: two lines, a receipt for one', () => {
   const e = env();
   let db = write(incoming(e, e.db, 3, '2027-01-08'), 'stock.warehouse', e.wh.id, { delivery_steps: 'pick_ship' });
-  db = createOrderTransfers(db, { type: 'outgoing', partner_id: 1, origin: 'AV2', lines: [{ product_id: e.p, qty: 3 }, { product_id: e.p, qty: 3 }], warehouse_id: e.wh.id });
+  db = createOrderTransfers(upFront(db), { type: 'outgoing', partner_id: 1, origin: 'AV2', lines: [{ product_id: e.p, qty: 3 }, { product_id: e.p, qty: 3 }], warehouse_id: e.wh.id });
   const [first, second] = search(db, 'stock.picking').filter((x) => x.origin === 'AV2').sort((x, y) => x.id - y.id);
   assert.equal(second.move_orig_picking_id, first.id);
   assert.equal(first.state, 'waiting');
@@ -358,4 +363,15 @@ test('a supply without a date keeps the date of the dated receipt before it', ()
   const r = pick(d.db, d.id);
   assert.deepEqual(lineForecast(d.db, r, r.move_ids[0], 0), { availability: 5, expectedDate: '2027-01-08' });
   assert.deepEqual(pickingAvailability(d.db, r), { text: 'Exp 2027-01-08', state: 'expected' });
+});
+
+test('a pick made alone, its shipment still to be pushed, takes what the customer demand it serves can count on', () => {
+  const e = env();
+  let db = write(incoming(e, e.db, 3, '2027-01-08'), 'stock.warehouse', e.wh.id, { delivery_steps: 'pick_ship' });
+  db = createOrderTransfers(db, { type: 'outgoing', partner_id: 1, origin: 'LAZY', lines: [{ product_id: e.p, qty: 3 }, { product_id: e.p, qty: 3 }], warehouse_id: e.wh.id });
+  const steps = search(db, 'stock.picking').filter((x) => x.origin === 'LAZY');
+  assert.equal(steps.length, 1);
+  assert.deepEqual(lineForecast(db, steps[0], steps[0].move_ids[0], 0), { availability: 3, expectedDate: '2027-01-08' });
+  assert.deepEqual(lineForecast(db, steps[0], steps[0].move_ids[1], 1), { availability: -3, expectedDate: null });
+  assert.equal(pickingAvailability(db, steps[0]).text, 'Not Available');
 });
