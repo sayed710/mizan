@@ -71,8 +71,8 @@ test('journal audit for cash-basis payment with tagged base keeps base items and
   const { accountId } = await import('./models/ledger.js');
   const { taxSnapshot } = await import('./models/taxes.js');
   let db = seed();
-  const baseTag = create(db, 'account.account.tag', { name: '+Box Audit Base', applicability: 'taxes', tax_negate: false });
-  const taxTag = create(baseTag.db, 'account.account.tag', { name: '+Box Audit Tax', applicability: 'taxes', tax_negate: false });
+  const baseTag = create(db, 'account.account.tag', { name: '+Box Audit Base', applicability: 'taxes', balance_negate: false });
+  const taxTag = create(baseTag.db, 'account.account.tag', { name: '+Box Audit Tax', applicability: 'taxes', balance_negate: false });
   const tax = create(taxTag.db, 'account.tax', {
     name: 'Audit CB 20%',
     amount: 20,
@@ -117,9 +117,9 @@ test('journal audit includes zero-rated tax with base tags (base and 0 tax) whil
   const { accountId } = await import('./models/ledger.js');
   const { taxSnapshot } = await import('./models/taxes.js');
   let db = seed();
-  const baseTag = create(db, 'account.account.tag', { name: '+Zero Base', applicability: 'taxes', tax_negate: false });
-  const cbBaseTag = create(baseTag.db, 'account.account.tag', { name: '+CB Base', applicability: 'taxes', tax_negate: false });
-  const cbTaxTag = create(cbBaseTag.db, 'account.account.tag', { name: '+CB Tax', applicability: 'taxes', tax_negate: false });
+  const baseTag = create(db, 'account.account.tag', { name: '+Zero Base', applicability: 'taxes', balance_negate: false });
+  const cbBaseTag = create(baseTag.db, 'account.account.tag', { name: '+CB Base', applicability: 'taxes', balance_negate: false });
+  const cbTaxTag = create(cbBaseTag.db, 'account.account.tag', { name: '+CB Tax', applicability: 'taxes', balance_negate: false });
   const zeroTax = create(cbTaxTag.db, 'account.tax', {
     name: 'Zero Export 0%',
     amount: 0,
