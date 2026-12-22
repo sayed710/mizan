@@ -167,7 +167,6 @@ function moveTitle(rec, tr = (s) => s, db = null) {
   return showName ? `${base} ${rec.name}` : base;
 }
 
-/** Generate a genuine Unicode/RTL-capable PDF binary for an `account.move` invoice/credit note and chosen `pdfReportId`. */
 /** Text wrapped to a column: whole words where they fit, a word wider than the column broken where it has to be. */
 export function fitColumn(pdf, text, width, size) {
   const out = [];
@@ -228,6 +227,7 @@ export function drawInvoiceLotTable(pdf, rows, { isRtl = false, tr = (s) => s, c
   pdf.y += 8;
 }
 
+/** Generate a genuine Unicode/RTL-capable PDF binary for an `account.move` invoice/credit note and chosen `pdfReportId`. */
 export async function generateInvoicePdf(db, move, { pdfReportId = null, company = null, lang = null, blobs = null } = {}) {
   const docCompany = company ?? documentCompany(db, move);
   if (!docCompany) throw new Error('Configure the document company before emailing.');
