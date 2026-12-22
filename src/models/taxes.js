@@ -6,6 +6,7 @@ import { allocateCents, roundCurrency } from '../money.js';
 import { cashBasisEnabled } from './cash-basis-setting.js';
 import { configuredAccount } from './configured-account.js';
 import { countryIdFor, countryReferenceError, stateIdFor } from './country.js';
+import { uaeTaxCategory } from './uaeTaxes.js';
 
 /** Whether a cash-basis release move pre-dates separate tax_grid_base lines. */
 export const isLegacyCashBasisRelease = (move) => Boolean(move && !move.cash_basis_base_grid && !(move.line_ids ?? []).some((l) => l.tax_grid_base));
@@ -161,6 +162,7 @@ export const taxSnapshot = (tax, db = null, fpId = null, companyId = null) => {
     refund_repartition_line_ids: refRepart,
     ...(invoiceLabel ? { tax_invoice_label: invoiceLabel } : {}),
     ...(tax.uae_tax_category ? { tax_uae_category: tax.uae_tax_category } : {}),
+    ...(tax.tax_exemption_reason_code ? { tax_exemption_reason_code: tax.tax_exemption_reason_code } : {}),
     ...(tax.eta_tax_type ? { tax_eta_type: tax.eta_tax_type } : {}),
     ...(tax.eta_sub_type ? { tax_eta_subtype: tax.eta_sub_type } : {}),
     ...(tax.tax_group_id != null ? { tax_group_id: tax.tax_group_id } : {}),
@@ -1113,6 +1115,8 @@ export const taxModels = {
       // Egyptian Tax Authority e-invoice tax type and subtype (SDK codes), copied onto posted lines.
       eta_tax_type: { type: 'selection', label: 'ETA Tax Type', optional: 'hide', hideWhen: notEgyptTax, options: [['T1', 'Value added tax'], ['T2', 'Table tax (percentage)'], ['T3', 'Table tax (fixed amount)'], ['T4', 'Withholding tax (WHT)'], ['T5', 'Stamping tax (percentage)'], ['T6', 'Stamping tax (amount)'], ['T7', 'Entertainment tax'], ['T8', 'Resource development fee'], ['T9', 'Service charges'], ['T10', 'Municipality fees'], ['T11', 'Medical insurance fee'], ['T12', 'Other fees']] },
       eta_sub_type: { type: 'char', label: 'ETA Tax Subtype', optional: 'hide', hideWhen: notEgyptTax, help: 'SDK subtype code, e.g. V009 for general item sales or V001 for exports' },
+      // PINT AE exemption reason (IBT-186), required on exempt lines (IBR-167-AE).
+      tax_exemption_reason_code: { type: 'selection', label: 'Exemption Reason Code (UAE)', hideWhen: (r, db) => !db || uaeTaxCategory(db, r, { use: r?.type_tax_use })?.category !== 'E', options: [['DL8.46.1', 'Certain financial services'], ['DL8.46.2', 'Supply of residential units (lease or sale)'], ['DL8.46.3', 'Bare land'], ['DL8.46.4', 'Local passenger transport']] },
       invoice_legal_notes: { type: 'text', label: 'Legal Notes' },
       price_include_override: {
         type: 'selection',
@@ -1286,7 +1290,7 @@ export const taxModels = {
         {
           label: 'Advanced Options',
           groups: [
-            ['invoice_label', 'description', 'invoice_legal_notes', 'tax_group_id', 'country_id', 'withholding_sequence_prefix', 'withholding_sequence_next_number', 'eta_tax_type', 'eta_sub_type'],
+            ['invoice_label', 'description', 'invoice_legal_notes', 'tax_group_id', 'country_id', 'withholding_sequence_prefix', 'withholding_sequence_next_number', 'eta_tax_type', 'eta_sub_type', 'tax_exemption_reason_code'],
             ['price_include_override', 'include_base_amount', 'is_base_affected', 'active', 'tax_exigibility', 'cash_basis_transition_account_id'],
           ],
         },
