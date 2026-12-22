@@ -10,6 +10,7 @@ import { closedYearLock, lockDateFor } from './finance.js';
 import { uomForLegacy } from './uom.js';
 import { arrivalOrder, childLocationIds, removalOrder } from './location-strategy.js';
 import { quantReservationMap, reserveArrivals } from './picking.js';
+import { freeTakenReservations } from './free-reservation.js';
 import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
@@ -74,7 +75,9 @@ export function ensureQuants(db, productIds) {
 
 /**
  * Quantity primitive for valuation, manufacturing, rentals and legacy callers. Goods leave the location itself first, then
- * the shelves below it.
+ * the shelves below it. What they cannot cover leaves the location itself, whose quant goes negative (Odoo's
+ * `stock.quant._update_available_quantity` has no floor). A serial number cannot go below -1 in a location
+ * (`check_quantity`).
  */
 export function moveQuantStock(db, lines, sign) {
   let next = ensureQuants(db, lines.map((l) => l.product_id));
@@ -103,13 +106,10 @@ export function moveQuantStock(db, lines, sign) {
       : new Set([loc.id]);
     if (delta >= 0 || pkgId) {
       const q = companyRows(next, 'stock.quant', company).find((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (r.package_id || null) === pkgId);
-      if (delta < 0 && (Number(q?.quantity) || 0) + delta < -1e-8) throw new Error('Not enough stock at the source location');
       next = change(next, p.id, q?.location_id ?? loc.id, lot, company, delta, pkgId, l.arrival_order ?? null);
     } else {
       const candidates = companyRows(next, 'stock.quant', company).filter((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (Number(r.quantity) || 0) > EPS);
-      const totalAvail = candidates.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
       const need = -delta;
-      if (totalAvail + EPS < need) throw new Error('Not enough stock at the source location');
       const loose = candidates.filter((r) => !r.package_id).sort((a, b) => a.id - b.id);
       const packaged = removalOrder(next, p.id, loc.id, candidates.filter((r) => r.package_id));
       let left = need;
@@ -121,11 +121,28 @@ export function moveQuantStock(db, lines, sign) {
         left -= take;
         if (left <= EPS) break;
       }
+      if (left > EPS) next = change(next, p.id, loc.id, lot, company, -left);
+    }
+    if (lot && p.tracking === 'serial' && delta < 0 && serialShortBeyondOne(next, p.id, lot, company)) {
+      throw new Error(`Serial ${read(next, 'stock.lot', lot)?.name ?? ''} is already out of stock`);
     }
     const total = records(next, 'stock.quant').filter((q) => q.product_id === p.id).reduce((s, q) => s + q.quantity, 0);
     next = write(next, 'product', p.id, { qty_available: total });
   }
   return next;
+}
+
+/**
+ * Whether a serial number is short by more than its one unit in some location: Odoo's `stock.quant.check_quantity`
+ * sums the serial's quants per location, whatever package holds them.
+ */
+function serialShortBeyondOne(db, productId, lotId, company) {
+  const perPlace = new Map();
+  for (const q of companyRows(db, 'stock.quant', company)) {
+    if (q.product_id !== productId || q.lot_id !== lotId) continue;
+    perPlace.set(q.location_id, (perPlace.get(q.location_id) ?? 0) + (Number(q.quantity) || 0));
+  }
+  return [...perPlace.values()].some((qty) => qty < -1 - EPS);
 }
 
 /** The oldest arrival among the goods that left between two states of a product's quants. */
@@ -274,6 +291,8 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
         next = write(next, 'stock.quant', q.id, { last_count_date: date, inventory_date: nextQuantInventoryDate(next, q.location_id, q.company_id, date) });
         if (difference > 0) found.push(q);
       }
+      // A count below what operations reserved takes the stock from under them: they give back what it no longer covers.
+      next = freeTakenReservations(db, next, { company: companyOf(db) });
       return found.length ? reserveArrivals(next, companyOf(db), found) : next;
     });
   } finally { setActiveCompany(previousCompany); }

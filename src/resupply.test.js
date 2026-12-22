@@ -269,8 +269,11 @@ test('MEASURED partial shipping 5 of 8, transit isolation, lots/serials/packages
   // Scrap from transit refused
   const scrap = create(db, 'stock.scrap', { product_id: p, scrap_qty: 1, location_id: transitId });
   assert.throws(() => run(scrap.db, 'stock.scrap', scrap.id, 'Validate'), /internal/i);
-  // moveQuantStock fallback without location_id uses default internal location (not transit)
-  assert.throws(() => moveQuantStock(db, [{ product_id: p, qty: 1 }], -1), /Not enough stock/i);
+  // moveQuantStock fallback without location_id uses default internal location (not transit): it goes negative there
+  const fallback = moveQuantStock(db, [{ product_id: p, qty: 1 }], -1);
+  assert.equal(located(fallback, p, transitId), located(db, p, transitId));
+  const outsideTransit = (d) => search(d, 'stock.quant').filter((q) => q.product_id === p && q.location_id !== transitId).reduce((sum, q) => sum + q.quantity, 0);
+  assert.equal(outsideTransit(fallback), outsideTransit(db) - 1);
 
   // Partial receipt of 2 out of 5 in transit, then remaining 3
   db = write(db, 'stock.picking', rcpt.id, { move_ids: [{ ...readyRcpt.move_ids[0], quantity: 2 }] });
@@ -330,7 +333,7 @@ test('MEASURED partial shipping 5 of 8, transit isolation, lots/serials/packages
   assert.match(translate(kgOpts[0].warning, 'ar'), /[\u0600-\u06FF]/);
   assert.doesNotMatch(translate(kgOpts[0].warning, 'ar'), /can only provide/);
 
-  // Manufacturing order cannot consume stock in transit
+  // A manufacturing order consumes from its stock location, never from stock in transit: Stock goes negative instead
   const compProd = create(db, 'product', { name: 'Comp', type: 'goods', qty_available: 0, cost: 5 });
   const finProd = create(compProd.db, 'product', { name: 'Finished', type: 'goods', qty_available: 0, cost: 20 });
   const bom = create(finProd.db, 'mrp.bom', { name: 'BOM-1', product_id: finProd.id, product_qty: 1, components: [{ product_id: compProd.id, qty: 2 }] });
@@ -342,7 +345,9 @@ test('MEASURED partial shipping 5 of 8, transit isolation, lots/serials/packages
   const mo = create(moDb, 'mrp.production', { product_id: finProd.id, bom_id: bom.id, product_qty: 1 });
   const moConf = run(mo.db, 'mrp.production', mo.id, 'Confirm').db;
   assert.equal(read(moConf, 'mrp.production', mo.id).components_availability, 'waiting');
-  assert.throws(() => run(moConf, 'mrp.production', mo.id, 'Produce'), /Not enough/i);
+  const made = run(moConf, 'mrp.production', mo.id, 'Produce').db;
+  assert.equal(located(made, compProd.id, transitId), 2);
+  assert.equal(located(made, compProd.id, read(made, 'stock.warehouse', w).lot_stock_id), -2);
 });
 
 test('forecast at W/Stock and S/Stock, forecast report never double-counts, and cancel/return rules', () => {
