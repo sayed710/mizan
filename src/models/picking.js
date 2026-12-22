@@ -7,6 +7,7 @@ import { lineToStockQty } from './uom.js';
 import { defaultStockLocationId, effectivePickingType } from './stock-location.js';
 import { childLocationIds, pastRemoval, removalOrder } from './location-strategy.js';
 import { lineDestination } from './putaway.js';
+import { freeTakenReservations } from './free-reservation.js';
 import {
   applyPackageReservation, applyPackageValidationUpdates, isReusablePackage,
   prepareValidationPackageData, validatePackagesBeforeMove,
@@ -98,12 +99,25 @@ export function freeQty(db, productId, exceptPickingId = null, exceptMoId = null
  * Assign each open reservation once to matching company, location and lot quants. A reserved line without its own
  * location holds stock of the source itself before that of the shelves below it.
  */
-export function quantReservationMap(db, productId, company, { exceptPickingId = null, exceptMoId = null } = {}) {
+export function quantReservationMap(db, productId, company, options = {}) {
+  return allocateReservations(db, productId, company, options).reserved;
+}
+
+/**
+ * What the open reservations of a product hold beyond its stock: the part of their demand no quant covers once each
+ * has taken its share (quantReservationMap's order). Odoo keeps a move line's reservation within its quant, so stock
+ * taken from under a reservation leaves a shortfall to free (stock.move.line `_free_reservation`).
+ */
+export function reservationShortfall(db, productId, company, options = {}) {
+  return allocateReservations(db, productId, company, options).unmet;
+}
+
+function allocateReservations(db, productId, company, { exceptPickingId = null, exceptMoId = null } = {}) {
   const product = read(db, 'product', productId);
   const defaultLocation = defaultStockLocationId(db, company);
   const quants = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId && (q.company_id ?? 1) === company).sort((a, b) => a.id - b.id);
   const reserved = new Map(quants.map((q) => [q.id, 0]));
-  if (!quants.length) return reserved;
+  if (!quants.length) return { reserved, unmet: 0 };
   const orderedByLoc = new Map();
   const orderedFor = (loc) => {
     const key = loc ?? '';
@@ -128,6 +142,7 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
   }
   const deepest = deepestFirst(db, (d) => d.place);
   demands.sort((a, b) => constraints(b.lot, b.packageId, b.place) - constraints(a.lot, a.packageId, a.place) || deepest(a, b));
+  let unmet = 0;
   for (const demand of demands) {
     let left = demand.qty;
     for (const q of orderedFor(demand.location)) {
@@ -138,8 +153,9 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
       reserved.set(q.id, reserved.get(q.id) + take); left -= take;
       if (left <= 1e-8) break;
     }
+    if (left > 1e-8) unmet += left;
   }
-  return reserved;
+  return { reserved, unmet };
 }
 
 /** Quantities on MTO moves must be supplied by this sale's own procurement. */
@@ -510,21 +526,19 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
       : backorder !== undefined ? backorder
         : !rest.length || typeof confirm !== 'function' || confirm('Create a backorder for the remaining quantities?');
   const sign = picking.picking_type === 'incoming' ? 1 : picking.picking_type === 'outgoing' ? -1 : 0;
-  // Stock reserved for other transfers or manufacturing orders cannot be shipped by this one.
-  if (sign < 0 || picking.picking_type === 'internal') {
-    // A quantity the user set beyond the stock on hand leaves it negative (Odoo 20). Taking what other operations
-    // reserved is refused, even when the line also asks for more than is on hand: shipping it would leave their
-    // reservation without stock. A line left at its demand ships only what is reserved (Odoo's move quantity is the
-    // reserved one until the user sets it), so it is refused when short.
-    const { short: lacking, blocked } = pickingShortage(db, picking, done);
+  const outgoing = sign < 0 || picking.picking_type === 'internal';
+  if (outgoing) {
+    // A quantity the user set beyond the free stock is shipped (Odoo 20): what is not on hand leaves the stock negative,
+    // and the stock other operations reserved is taken from them (freeTakenReservations below). A line left at its
+    // demand ships only what is reserved (Odoo's move quantity is the reserved one until the user sets it), so those
+    // lines are weighed by themselves and refused when short.
+    const { short: lacking } = pickingShortage(db, picking, done);
     if (lacking && lacking.lot_name && ['lot', 'serial'].includes(read(db, 'product', lacking.product_id)?.tracking) && !(db.records['stock.lot'] ?? []).some((lot) => lot.name === lacking.lot_name && lot.product_id === lacking.product_id && (lot.company_id ?? 1) === (picking.company_id ?? 1))) throw new Error(`Lot ${lacking.lot_name} is not in stock`);
     const nameOf = (line) => read(db, 'product', line.product_id)?.name ?? 'a product';
+    const set = (l) => entered(l) && !autoQuantity(l);
+    const { short: unset, blocked } = lacking && done.some((l) => !set(l)) ? pickingShortage(db, picking, done.filter((l) => !set(l))) : {};
     if (blocked?.location_id) throw new Error(`Not enough free stock for ${nameOf(blocked)} in ${read(db, 'stock.location', blocked.location_id)?.name ?? 'its location'}: use Unreserve and Check Availability to take it from other locations`);
     if (blocked) throw new Error(`Not enough free stock for ${nameOf(blocked)}: the rest is reserved for other operations`);
-    // The lines left at their demand are weighed by themselves: a short one is refused, while the quantities the user
-    // set take what is left and may go beyond it.
-    const set = (l) => entered(l) && !autoQuantity(l);
-    const unset = lacking && done.some((l) => !set(l)) ? pickingShortage(db, picking, done.filter((l) => !set(l))).short : null;
     if (unset?.location_id) throw new Error(`Not enough stock for ${nameOf(unset)} in ${read(db, 'stock.location', unset.location_id)?.name ?? 'its location'}: set the quantity to ship beyond the stock on hand, or use Unreserve and Check Availability to take it from other locations`);
     if (unset) throw new Error(`Not enough stock for ${nameOf(unset)}: set the quantity to ship beyond the stock on hand`);
   }
@@ -542,6 +556,8 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
     package_history_ids: pkgPrep.historyRows, ...queuedDeliveryMail(db, picking), ...queuedDeliverySms(db, picking),
   });
   next = applyPackageValidationUpdates(next, pkgPrep, picking.id);
+  // Other operations give back the stock this one took from under their reservation, before a backorder reserves.
+  if (outgoing) next = freeTakenReservations(db, next, { company: picking.company_id ?? getActiveCompany() ?? 1, exceptPickingId: picking.id });
   let backorderId = null;
   if (rest.length && createBackorder) {
     // Odoo's _compute_scheduled_date: the earliest date of the moves left (a move without its own date has the transfer's).

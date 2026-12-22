@@ -110,10 +110,13 @@ test('a line holds only the stock of its own source location', () => {
   // Set to more than A1 holds, none of it reserved by another transfer: A1 goes negative, as in Odoo 20.
   const forcedOver = write(over, 'stock.picking', d.id, { move_ids: [{ ...pick(over, d.id).move_ids[0], quantity: 5 }] });
   assert.deepEqual(at(validate(forcedOver, d.id), e.p), { B: 4, A1: -2 });
-  // The goods another transfer reserved there are not taken.
+  // Set at A1, where another transfer holds all the stock: it ships, and that transfer gives the stock up and reserves
+  // again what is free (Odoo's _free_reservation, then _action_assign): B's units, as Unreserve would.
   const rival = transfer(e, d.db, 2, {}, { location_id: e.a1 });
   const forced = write(rival.db, 'stock.picking', rival.id, { move_ids: [{ product_id: e.p, qty: 2, quantity: 2, location_id: e.a1 }] });
-  assert.throws(() => validate(forced, rival.id), (err) => /Not enough free stock for Shelved in A1/.test(err.message) && translate(err.message, 'ar') !== err.message);
+  const taken = validate(forced, rival.id, { backorder: false });
+  assert.deepEqual(at(taken, e.p), { B: 4, A1: 1 });
+  assert.deepEqual([pick(taken, d.id).state, places(taken, d.id)], ['ready', [['B', 3]]]);
   // The stock of another open line is not free for one without a place.
   const rest = transfer(e, d.db, 5);
   assert.deepEqual(held(rest.db, rest.id), [['B', 4], [null, 0]]);
