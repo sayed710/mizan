@@ -1,0 +1,297 @@
+import './models/index.js';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { create, read, search, write } from './orm.js';
+import { seed } from './seed.js';
+import { models } from './models/index.js';
+import { applyInventoryFeatureSettings, inventoryFeature } from './models/inventory-features.js';
+import { stockQuantity, valuationReport } from './models/valuation.js';
+import { applyInventory, setInventoryQuantity } from './models/quant.js';
+import { correctDoneQuantities } from './models/picking-correct-done.js';
+import { returnPicking } from './models/picking.js';
+import { unreservePicking } from './models/picking-actions.js';
+import { cogsLinesFor } from './models/angloSaxon.js';
+import { groupStockByLocation, stockByLocation } from './models/inventory-moves.js';
+import { CONSIGNED_CORRECTION, CONSIGNMENT_OFF, consigned } from './models/consignment.js';
+import { applyDiff, diffDb } from './sync.js';
+import { today } from './models/common.js';
+
+const button = (model, label) => models[model].form.buttons.find((b) => b.label === label);
+const run = (db, model, id, label, ...rest) => button(model, label).run(db, read(db, model, id), ...rest).db;
+const quants = (db, product) => search(db, 'stock.quant').filter((q) => q.product_id === product && Math.abs(q.quantity) > 1e-9);
+const layersOf = (db, product) => search(db, 'stock.valuation.layer').filter((l) => l.product_id === product);
+const stockLocation = (db) => search(db, 'stock.location').find((l) => l.usage === 'internal' && (l.company_id ?? 1) === 1 && l.name === 'Stock')?.id
+  ?? search(db, 'stock.location').find((l) => l.usage === 'internal' && (l.company_id ?? 1) === 1).id;
+
+function setup({ consignment = true, cost = 10 } = {}) {
+  let db = seed();
+  if (consignment) db = applyInventoryFeatureSettings(db, { group_stock_tracking_owner: true });
+  const vendor = create(db, 'res.partner', { name: 'Consignor Co' });
+  const product = create(vendor.db, 'product', { name: 'Consigned widget', type: 'goods', cost, cost_method: 'average', qty_available: 0 });
+  return { db: product.db, vendor: vendor.id, product: product.id, stock: stockLocation(product.db) };
+}
+
+/** A receipt validated with the given Assign Owner. */
+function receipt(db, product, qty, owner = null, extra = {}) {
+  const made = create(db, 'stock.picking', { picking_type: 'incoming', state: 'ready', ...(owner ? { owner_id: owner } : {}), move_ids: [{ product_id: product, qty, ...extra }] });
+  return { db: run(made.db, 'stock.picking', made.id, 'Validate'), id: made.id };
+}
+
+function delivery(db, product, qty, line = {}) {
+  const made = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: [{ product_id: product, qty, ...line }] });
+  return { db: run(made.db, 'stock.picking', made.id, 'Mark as Todo'), id: made.id };
+}
+
+test('the Consignment setting is off by default and switches on like the other Inventory features', () => {
+  const db = seed();
+  assert.equal(inventoryFeature(db, 'group_stock_tracking_owner'), false);
+  assert.equal(inventoryFeature(applyInventoryFeatureSettings(db, { group_stock_tracking_owner: true }), 'group_stock_tracking_owner'), true);
+});
+
+test('a receipt with an owner puts the goods on their owner and values nothing', () => {
+  const { db: base, vendor, product, stock } = setup();
+  const moves = search(base, 'account.move').length;
+  const { db, id } = receipt(base, product, 5, vendor);
+  const [q] = quants(db, product);
+  assert.deepEqual([q.owner_id, q.quantity, q.location_id], [vendor, 5, stock]);
+  assert.equal(read(db, 'stock.picking', id).move_ids[0].owner_id, vendor, 'Assign Owner is written on the done lines');
+  assert.equal(read(db, 'product', product).qty_available, 5, 'on hand counts the consigned goods');
+  assert.equal(stockQuantity(db, read(db, 'product', product)), 0, 'valuation does not');
+  assert.equal(layersOf(db, product).length, 0);
+  assert.equal(search(db, 'account.move').length, moves, 'no journal entry');
+  assert.equal(valuationReport(db)[product]?.qty ?? 0, 0);
+  assert.equal(valuationReport(db, { locationId: stock })[product], undefined, 'the location valuation leaves consigned stock out');
+  // Own stock received after it is valued on its own, the consigned units never enter the average.
+  const own = receipt(db, product, 2).db;
+  assert.deepEqual(layersOf(own, product).map((l) => [l.quantity, l.value]), [[2, 20]]);
+  assert.equal(read(own, 'product', product).qty_available, 7);
+  assert.equal(quants(own, product).length, 2);
+});
+
+test('stock assigned to the company itself stays valued', () => {
+  const { db: base, product } = setup();
+  const partner = read(base, 'res.company', 1).partner_id;
+  assert.ok(partner);
+  assert.equal(consigned(base, partner, 1), false);
+  const { db } = receipt(base, product, 3, partner);
+  assert.equal(quants(db, product)[0].owner_id, partner);
+  assert.equal(layersOf(db, product).reduce((s, l) => s + l.quantity, 0), 3);
+  const out = delivery(db, product, 3);
+  assert.equal(read(out.db, 'stock.picking', out.id).move_ids[0].owner_id, partner);
+  const done = run(out.db, 'stock.picking', out.id, 'Validate');
+  assert.equal(layersOf(done, product).reduce((s, l) => s + l.quantity, 0), 0);
+  assert.equal(quants(done, product).length, 0);
+});
+
+test('a delivery without an owner reserves consigned stock too and records whose it took; only own goods are valued', () => {
+  const { db: base, vendor, product } = setup();
+  let db = receipt(base, product, 3).db; // own stock, valued at 10
+  db = receipt(db, product, 4, vendor).db;
+  const out = delivery(db, product, 5);
+  const lines = read(out.db, 'stock.picking', out.id).move_ids;
+  assert.equal(read(out.db, 'stock.picking', out.id).state, 'ready');
+  assert.deepEqual(lines.map((l) => [l.owner_id ?? null, l.qty]).sort(), [[null, 3], [vendor, 2]].sort());
+  // Reserved stock is held per owner: another delivery finds only the consigned rest.
+  const other = delivery(out.db, product, 5);
+  assert.deepEqual(read(other.db, 'stock.picking', other.id).move_ids.filter((l) => l.quantity).map((l) => [l.owner_id ?? null, l.quantity]), [[vendor, 2]]);
+  const done = run(out.db, 'stock.picking', out.id, 'Validate');
+  const out_layers = layersOf(done, product).filter((l) => l.kind === 'out');
+  assert.deepEqual(out_layers.map((l) => [l.quantity, l.value]), [[-3, -30]]);
+  assert.deepEqual(quants(done, product).map((q) => [q.owner_id ?? null, q.quantity]), [[vendor, 2]]);
+  assert.equal(read(done, 'product', product).qty_available, 2);
+});
+
+test('a line that names an owner takes only that owner\'s stock', () => {
+  const { db: base, vendor, product } = setup();
+  let db = receipt(base, product, 5).db;
+  db = receipt(db, product, 2, vendor).db;
+  const out = delivery(db, product, 3, { owner_id: vendor });
+  const picking = read(out.db, 'stock.picking', out.id);
+  assert.equal(picking.state, 'ready', 'a partial reservation still makes it ready');
+  assert.deepEqual(picking.move_ids.map((l) => [l.owner_id ?? null, l.qty, l.quantity ?? null]).sort(), [[vendor, 3, 2]]);
+});
+
+test('validation takes stock without an owner for a line without one: the reservation assigns consigned stock', () => {
+  const { db: base, vendor, product } = setup();
+  const db = receipt(base, product, 4, vendor).db;
+  const made = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'waiting', move_ids: [{ product_id: product, qty: 2, quantity: 2 }] });
+  assert.throws(() => run(made.db, 'stock.picking', made.id, 'Validate'), /Not enough free stock/);
+  const reserved = run(made.db, 'stock.picking', made.id, 'Check Availability');
+  assert.equal(read(reserved, 'stock.picking', made.id).move_ids[0].owner_id, vendor);
+  const done = run(reserved, 'stock.picking', made.id, 'Validate');
+  assert.deepEqual(quants(done, product).map((q) => [q.owner_id, q.quantity]), [[vendor, 2]]);
+  assert.equal(layersOf(done, product).length, 0);
+});
+
+test('unreserving forgets the owner the reservation found', () => {
+  const { db: base, vendor, product } = setup();
+  const db = receipt(base, product, 4, vendor).db;
+  const out = delivery(db, product, 2);
+  assert.equal(read(out.db, 'stock.picking', out.id).move_ids[0].owner_id, vendor);
+  const released = unreservePicking(out.db, read(out.db, 'stock.picking', out.id));
+  assert.equal(read(released, 'stock.picking', out.id).move_ids[0].owner_id, undefined);
+});
+
+test('an internal transfer keeps the owner of the goods it moves', () => {
+  const { db: base, vendor, product, stock } = setup();
+  const shelf = create(base, 'stock.location', { name: 'Shelf C', usage: 'internal', parent_id: stock, company_id: 1 });
+  const db = receipt(shelf.db, product, 4, vendor).db;
+  const made = create(db, 'stock.picking', { picking_type: 'internal', state: 'draft', location_id: stock, location_dest_id: shelf.id, move_ids: [{ product_id: product, qty: 3 }] });
+  let next = run(made.db, 'stock.picking', made.id, 'Mark as Todo');
+  next = run(next, 'stock.picking', made.id, 'Validate');
+  assert.deepEqual(quants(next, product).map((q) => [q.location_id, q.owner_id, q.quantity]).sort(), [[shelf.id, vendor, 3], [stock, vendor, 1]].sort());
+  assert.equal(layersOf(next, product).length, 0);
+});
+
+test('counting consigned stock moves its owner\'s quant without valuation', () => {
+  const { db: base, vendor, product } = setup();
+  const db = receipt(base, product, 4, vendor).db;
+  const q = quants(db, product)[0];
+  let next = write(db, 'stock.quant', q.id, { inventory_quantity: 6 });
+  next = applyInventory(next, [q.id], { date: today() });
+  assert.equal(read(next, 'stock.quant', q.id).quantity, 6);
+  assert.equal(read(next, 'product', product).qty_available, 6);
+  const count = search(next, 'stock.picking').at(-1);
+  assert.deepEqual([count.origin, count.state, count.move_ids[0].owner_id, count.move_ids[0].qty], ['Physical Inventory', 'done', vendor, 2]);
+  assert.equal(layersOf(next, product).length, 0);
+  next = setInventoryQuantity(write(next, 'stock.quant', q.id, { inventory_quantity: 1 }), [q.id]);
+  next = applyInventory(next, [q.id], { date: today() });
+  assert.equal(read(next, 'stock.quant', q.id).quantity, 1);
+  assert.equal(layersOf(next, product).length, 0);
+});
+
+test('the owner is part of a quant\'s identity and needs the setting', () => {
+  const { db: base, vendor, product, stock } = setup({ consignment: false });
+  assert.throws(() => create(base, 'stock.quant', { product_id: product, location_id: stock, owner_id: vendor, company_id: 1, quantity: 0 }), new RegExp(CONSIGNMENT_OFF));
+  const on = applyInventoryFeatureSettings(base, { group_stock_tracking_owner: true });
+  const own = create(on, 'stock.quant', { product_id: product, location_id: stock, company_id: 1, quantity: 0 });
+  const owned = create(own.db, 'stock.quant', { product_id: product, location_id: stock, owner_id: vendor, company_id: 1, quantity: 0 });
+  assert.throws(() => create(owned.db, 'stock.quant', { product_id: product, location_id: stock, owner_id: vendor, company_id: 1, quantity: 0 }), /already exists/);
+  const other = create(owned.db, 'res.partner', { name: 'Second consignor' });
+  assert.throws(() => write(other.db, 'stock.quant', own.id, { owner_id: other.id }), /Quant identity cannot change/);
+  const shelf = create(other.db, 'stock.location', { name: 'Owner shelf', usage: 'internal', parent_id: stock, company_id: 1 });
+  const alone = create(shelf.db, 'stock.quant', { product_id: product, location_id: shelf.id, owner_id: vendor, company_id: 1, quantity: 0 });
+  assert.throws(() => write(alone.db, 'stock.quant', alone.id, { owner_id: null }), /Quant identity cannot change/);
+  assert.throws(() => create(owned.db, 'stock.quant', { product_id: product, location_id: stock, owner_id: 99999, company_id: 1, quantity: 0 }), /Select an existing owner/);
+});
+
+test('a transfer takes an owner only with the setting on, and a done transfer keeps it', () => {
+  const { db: off, vendor, product } = setup({ consignment: false });
+  const made = create(off, 'stock.picking', { picking_type: 'incoming', state: 'ready', move_ids: [{ product_id: product, qty: 1 }] });
+  assert.throws(() => write(made.db, 'stock.picking', made.id, { owner_id: vendor }), new RegExp(CONSIGNMENT_OFF));
+  assert.throws(() => write(made.db, 'stock.picking', made.id, { move_ids: [{ product_id: product, qty: 1, owner_id: vendor }] }), new RegExp(CONSIGNMENT_OFF));
+  const { db, id } = receipt(applyInventoryFeatureSettings(off, { group_stock_tracking_owner: true }), product, 2, vendor);
+  assert.throws(() => write(db, 'stock.picking', id, { owner_id: null }), /Completed transfers cannot be changed/);
+});
+
+test('owner fields are hidden while the setting is off', () => {
+  const { db: off } = setup({ consignment: false });
+  const fields = models['stock.picking'].fields;
+  assert.equal(fields.owner_id.hideWhen({ picking_type: 'incoming' }, off), true);
+  const on = applyInventoryFeatureSettings(off, { group_stock_tracking_owner: true });
+  assert.equal(fields.owner_id.hideWhen({ picking_type: 'incoming' }, on), false);
+  assert.equal(fields.owner_id.hideWhen({ picking_type: 'outgoing' }, on), true, 'Assign Owner shows on receipts, as in Odoo');
+  assert.equal(models['stock.quant'].fields.owner_id.hideColumnWhen(off, []), true);
+  assert.equal(models['stock.quant'].fields.owner_id.groupByWhen(on), true);
+  const columns = (db, type) => fields.move_ids.columnsFor({ picking_type: type, move_ids: [] }, db).map(([k]) => k);
+  assert.equal(columns(off, 'outgoing').includes('owner_id'), false);
+  assert.equal(columns(on, 'outgoing').includes('owner_id'), true);
+  assert.equal(columns(on, 'incoming').includes('owner_id'), false);
+});
+
+test('returning a consigned receipt sends back the owner\'s goods without valuation', () => {
+  const { db: base, vendor, product } = setup();
+  let db = receipt(base, product, 2).db;
+  const consignment = receipt(db, product, 3, vendor);
+  db = consignment.db;
+  const ret = returnPicking(db, read(db, 'stock.picking', consignment.id));
+  const draft = read(ret.db, 'stock.picking', ret.id);
+  assert.equal(draft.owner_id, vendor);
+  assert.ok(draft.move_ids.every((l) => l.owner_id === vendor));
+  const done = run(ret.db, 'stock.picking', ret.id, 'Validate');
+  assert.deepEqual(quants(done, product).map((q) => [q.owner_id ?? null, q.quantity]), [[null, 2]]);
+  assert.deepEqual(layersOf(done, product).map((l) => l.quantity), [2]);
+});
+
+test('a backorder of a consigned receipt keeps its owner', () => {
+  const { db: base, vendor, product } = setup();
+  const made = create(base, 'stock.picking', { picking_type: 'incoming', state: 'ready', owner_id: vendor, move_ids: [{ product_id: product, qty: 5, quantity: 2 }] });
+  const db = button('stock.picking', 'Validate').run(made.db, read(made.db, 'stock.picking', made.id), undefined, { backorder: true }).db;
+  const backorder = search(db, 'stock.picking').find((p) => p.backorder_id === made.id);
+  assert.equal(backorder.owner_id, vendor);
+});
+
+test('done quantities of consigned goods are not corrected', () => {
+  const { db: base, vendor, product } = setup();
+  const { db, id } = receipt(base, product, 3, vendor);
+  assert.throws(() => correctDoneQuantities(db, read(db, 'stock.picking', id), [2]), new RegExp(CONSIGNED_CORRECTION));
+});
+
+test('Stock by Location shows and groups by owner', () => {
+  const { db: base, vendor, product } = setup();
+  let db = receipt(base, product, 2).db;
+  db = receipt(db, product, 3, vendor).db;
+  const rows = stockByLocation(db).filter((r) => r.productId === product);
+  assert.deepEqual(rows.map((r) => [r.ownerName, r.quantity]).sort(), [['', 2], ['Consignor Co', 3]].sort());
+  const { groups } = groupStockByLocation(rows, 'owner');
+  assert.deepEqual(groups.map((g) => [g.label, g.quantity]).sort(), [['Consignor Co', 3], ['No Owner', 2]].sort());
+});
+
+test('an invoice books no cost of goods sold for consigned goods delivered', () => {
+  const db = { records: {
+    'res.company': [{ id: 1, anglo_saxon_accounting: true, currency_id: 1, account_cogs_id: 10, account_stock_output_id: 11, partner_id: 1 }],
+    'res.partner': [{ id: 1, name: 'Us' }, { id: 7, name: 'Consignor' }],
+    'res.currency': [{ id: 1, rounding: 0.01 }],
+    'account.account': [{ id: 10, company_id: 1 }, { id: 11, company_id: 1 }],
+    product: [{ id: 1, type: 'goods', cost: 25, valuation: 'real_time' }],
+    'sale.order': [{ id: 1, order_line: [{ product_id: 1, sale_line_key: 'one' }] }],
+    'stock.picking': [{ id: 1, sale_id: 1, state: 'done', picking_type: 'outgoing', move_ids: [{ product_id: 1, qty: 4, so_line: 0 }, { product_id: 1, qty: 2, so_line: 0, owner_id: 7 }] }],
+    'stock.valuation.layer': [{ id: 1, company_id: 1, product_id: 1, picking_id: 1, so_line: 0, kind: 'out', quantity: -4, value: -40 }],
+    'account.move': [],
+  } };
+  const line = { line_id: 'line', product_id: 1, sale_line_key: 'one', qty: 6 };
+  const move = { id: 5, company_id: 1, sale_id: 1, move_type: 'out_invoice', invoice_line_ids: [line] };
+  const [expense, interim] = cogsLinesFor(db, move);
+  assert.deepEqual([expense.debit, interim.credit], [40, 40], 'the consigned units cost nothing; without them the 2 units would cost 25 each');
+});
+
+test('a synced receipt validated with an owner in the same diff is accepted with no valuation', () => {
+  const { db: base, vendor, product } = setup();
+  const made = create(base, 'stock.picking', { picking_type: 'incoming', state: 'ready', move_ids: [{ product_id: product, qty: 4 }] });
+  let db = applyDiff(base, diffDb(base, made.db), { isAdmin: true, author: 'Admin' });
+  const next = run(write(db, 'stock.picking', made.id, { owner_id: vendor }), 'stock.picking', made.id, 'Validate');
+  db = applyDiff(db, diffDb(db, next), { isAdmin: false, author: 'Clerk' });
+  assert.equal(read(db, 'stock.picking', made.id).state, 'done');
+  assert.deepEqual(quants(db, product).map((q) => [q.owner_id, q.quantity]), [[vendor, 4]]);
+  assert.equal(layersOf(db, product).length, 0);
+  // A client cannot turn its own goods into a partner's afterwards.
+  const own = receipt(db, product, 2).db;
+  db = applyDiff(db, diffDb(db, own), { isAdmin: false, author: 'Clerk' });
+  const q = quants(db, product).find((r) => !r.owner_id);
+  const partner = create(db, 'res.partner', { name: 'Another consignor' });
+  db = applyDiff(db, diffDb(db, partner.db), { isAdmin: true, author: 'Admin' });
+  const forged = { ...db, records: { ...db.records, 'stock.quant': db.records['stock.quant'].map((r) => (r.id === q.id ? { ...r, owner_id: partner.id } : r)) } };
+  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: false, author: 'Clerk' }), /Quant identity cannot change|Stock owned by another partner can only change/);
+});
+
+test('a synced diff cannot move consigned stock other than as its transfers say', () => {
+  const { db: base, vendor, product } = setup();
+  let db = applyDiff(base, diffDb(base, receipt(base, product, 3).db), { isAdmin: true, author: 'Admin' });
+  db = applyDiff(db, diffDb(db, receipt(db, product, 4, vendor).db), { isAdmin: true, author: 'Admin' });
+  const clerk = { isAdmin: false, author: 'Clerk' };
+  // Own goods turned into a partner's by editing quantities, the product total unchanged.
+  const own = quants(db, product).find((q) => !q.owner_id);
+  const theirs = quants(db, product).find((q) => q.owner_id === vendor);
+  const shifted = write(write(db, 'stock.quant', own.id, { quantity: 1 }), 'stock.quant', theirs.id, { quantity: 6 });
+  assert.throws(() => applyDiff(db, diffDb(db, shifted), clerk), /Stock owned by another partner can only change through a transfer/);
+  // A delivery that took the company's goods cannot claim they were the partner's (and so skip their valuation).
+  const made = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'draft', move_ids: [{ product_id: product, qty: 2, owner_id: null }] });
+  db = applyDiff(db, diffDb(db, made.db), clerk);
+  const shipped = run(write(db, 'stock.picking', made.id, { state: 'ready' }), 'stock.picking', made.id, 'Validate');
+  assert.ok(read(shipped, 'stock.picking', made.id).move_ids.every((l) => !l.owner_id));
+  const claimed = { ...shipped, records: { ...shipped.records, 'stock.picking': shipped.records['stock.picking'].map((p) => (p.id === made.id ? { ...p, move_ids: p.move_ids.map((l) => ({ ...l, owner_id: vendor })) } : p)), 'stock.valuation.layer': db.records['stock.valuation.layer'], 'account.move': db.records['account.move'] } };
+  assert.throws(() => applyDiff(db, diffDb(db, claimed), clerk), /Stock owned by another partner can only change through a transfer|does not match the server computation/);
+  // The honest diff goes through.
+  db = applyDiff(db, diffDb(db, shipped), clerk);
+  assert.deepEqual(quants(db, product).map((q) => [q.owner_id ?? null, q.quantity]).sort(), [[null, 1], [vendor, 4]].sort());
+});
