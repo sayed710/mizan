@@ -9,7 +9,7 @@ import { create, getActiveCompany, read, search, setActiveCompany, write } from 
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
 import { addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
 import { findLotByName } from './lot-valuation.js';
-import { procure, routeAction } from './routes.js';
+import { procure, supplyLines } from './routes.js';
 import { legacyRouteIds } from './product-routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
@@ -1233,21 +1233,18 @@ export const salesModels = {
           run: (db, r) => {
             const comboErr = comboOrderError(db, r);
             if (comboErr) throw new Error(comboErr);
-            const lines = (r.order_line ?? []).map((l) => {
-              const product = read(db, 'product', l.product_id);
-              return product?.type === 'goods' ? { ...l, procurement_route: routeAction(db, product, l, { company_id: r.company_id, warehouse_id: r.warehouse_id }) } : l;
-            });
+            const { lines, missing } = supplyLines(db, r);
             const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines, date_confirmed: today() });
             const order = read(confirmed, 'sale.order', r.id);
             // Odoo sale_stock _prepare_procurement_values: each line is due on the promised date or by its lead time,
             // planned the Security Lead Time earlier; what is bought on order or dropshipped is planned for that day too.
             const { lineDates } = saleProcurementDates(confirmed, order, today());
-            const { db: procured, stockLines } = procure(confirmed, order, { lineDates });
+            const { db: procured, stockLines } = procure(confirmed, order, { missing, lineDates });
             // The delivery is dated by the lines it ships (Odoo: the picking's scheduled date from its moves); a line due
             // on another day than the transfer keeps its own date.
-            const scheduled = transferDate(order, lineDates, stockLines);
+            const scheduled = transferDate(order, stockLines.map((l) => lineDates[l.order_line_index]));
             const dated = stockLines.map((l) => {
-              const day = lineDates[order.order_line.indexOf(l)];
+              const day = lineDates[l.order_line_index];
               return day && day !== scheduled ? { ...l, move_date: day } : l;
             });
             return { db: createPicking(procured, { type: 'outgoing', partner_id: r.partner_shipping_id ?? r.partner_id, origin: r.name, lines: dated, link: { sale_id: r.id }, carrier_id: r.carrier_id ?? null, scheduled_date: scheduled ?? r.commitment_date }) };

@@ -296,6 +296,52 @@ test('sale lines are supplied as the rules say: Replenish on Order with Buy or M
   assert.equal(read(sale.db, 'sale.order', sale.id).order_line[0].procurement_route, 'mto_buy', 'not enough: bought on order');
 });
 
+test('Take From Stock, if unavailable, orders only what the stock lacks, and the lines of an order share the stock', () => {
+  let db = seed();
+  const wh = mainWh(db);
+  const mto = globalRoute(db, 1, 'mto').id;
+  db = write(db, 'stock.rule', wh.mto_pull_id, { procure_method: 'mts_else_mto' });
+  db = write(db, 'product', 7, { vendor_id: 2, route_ids: [mto] });
+  assert.equal(freeQty(db, 7), 40);
+  const bought = (sale) => search(sale.db, 'purchase.order').filter((p) => p.sale_id === sale.id).flatMap((p) => p.order_line.map((l) => [l.so_line, l.qty]));
+  // Odoo _prepare_procurement_qty: 45 asked, 40 free, 5 bought. The delivery takes the stock without waiting for them.
+  let sale = confirmSale(db, [{ product_id: 7, qty: 45, price_unit: 5, tax: 0 }]);
+  assert.deepEqual(bought(sale), [[0, 5]]);
+  const delivery = search(sale.db, 'stock.picking').find((p) => p.sale_id === sale.id);
+  assert.deepEqual(delivery.move_ids.map((m) => [m.qty, m.procurement_route]), [[45, 'stock']]);
+  // The first line takes 30 of the 40, so the second lacks 20 of its 30.
+  sale = confirmSale(db, [{ product_id: 7, qty: 30, price_unit: 5, tax: 0 }, { product_id: 7, qty: 30, price_unit: 6, tax: 0 }]);
+  assert.deepEqual(read(sale.db, 'sale.order', sale.id).order_line.map((l) => l.procurement_route), ['stock', 'mto_buy']);
+  assert.deepEqual(bought(sale), [[1, 20]]);
+  // In the line's unit: 4 dozen lack 8 units, two thirds of a dozen.
+  const dozens = search(db, 'uom.uom').find((u) => u.name === 'Dozens').id;
+  sale = confirmSale(db, [{ product_id: 7, qty: 4, uom_id: dozens, price_unit: 5, tax: 0 }]);
+  assert.ok(Math.abs(bought(sale)[0][1] - 8 / 12) < 1e-9);
+  // Manufactured on order: the order makes what is missing, in the product's unit.
+  db = create(db, 'mrp.bom', { name: 'On order', product_id: 7, product_qty: 1, components: [{ product_id: 8, qty: 1 }] }).db;
+  sale = confirmSale(db, [{ product_id: 7, qty: 4, uom_id: dozens, price_unit: 5, tax: 0 }]);
+  assert.deepEqual(search(sale.db, 'mrp.production').filter((m) => m.sale_id === sale.id).map((m) => m.product_qty), [8]);
+  // A plain make-to-order rule still orders the whole line.
+  db = write(db, 'stock.rule', wh.mto_pull_id, { procure_method: 'make_to_order' });
+  sale = confirmSale(db, [{ product_id: 7, qty: 45, price_unit: 5, tax: 0 }]);
+  assert.deepEqual(search(sale.db, 'mrp.production').filter((m) => m.sale_id === sale.id).map((m) => m.product_qty), [45]);
+});
+
+test('Take From Stock, if unavailable: what is bought and what is delivered keep the line lead time', () => {
+  let db = seed();
+  const wh = mainWh(db);
+  db = write(db, 'stock.rule', wh.mto_pull_id, { procure_method: 'mts_else_mto' });
+  db = write(db, 'product', 7, { vendor_id: 2, route_ids: [globalRoute(db, 1, 'mto').id] });
+  const free = freeQty(db, 7);
+  // The line lacking stock is due in 5 days, the one from stock today; the delivery is dated by the earliest.
+  const sale = confirmSale(db, [{ product_id: 7, qty: free + 3, price_unit: 5, tax: 0, customer_lead: 5 }, { product_id: 8, qty: 1, price_unit: 5, tax: 0, customer_lead: 0 }]);
+  const day = addDays(today(), 5);
+  assert.deepEqual(search(sale.db, 'purchase.order').find((o) => o.sale_id === sale.id).order_line.map((l) => [l.qty, l.date_planned]), [[3, day]]);
+  const delivery = search(sale.db, 'stock.picking').find((p) => p.sale_id === sale.id && p.picking_type === 'outgoing');
+  assert.equal(delivery.scheduled_date, today());
+  assert.deepEqual(delivery.move_ids.map((m) => [m.product_id, m.so_line, m.date ?? null]), [[7, 0, day], [8, 1, null]]);
+});
+
 test('Take From Stock, if unavailable, compares the line in the stock unit with what is free at the rule source, for the order company', () => {
   let db = seed();
   const wh = mainWh(db);

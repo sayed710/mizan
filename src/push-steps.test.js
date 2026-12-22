@@ -454,3 +454,56 @@ test('a waiting step no pushed transfer feeds is released from the step before, 
   assert.equal(after.move_orig_picking_id, pick.id, 'the later step is not tied to the delivery');
   assert.equal(after.state, 'ready');
 });
+
+test('on sync, the pushed step must follow the validated transfer and bring its quantity; a step validated for less counts only once replayed', () => {
+  const { db: base, id } = confirmPurchase(configured({ reception_steps: 'two_steps' }), [{ product_id: 7, qty: 3, price_unit: 10, tax: 0 }]);
+  const [receipt] = pickings(base, 'purchase_id', id);
+  const client = validate(base, receipt.id);
+  const storage = pickings(client, 'purchase_id', id)[1];
+  const refused = /synced without the next step its push rules create/;
+  // An unrelated internal transfer created done, with a zero-quantity line where the storage step would go.
+  const unrelated = { ...storage, move_orig_picking_id: null, purchase_id: null, warehouse_route: false, state: 'done', date_done: today(), move_ids: storage.move_ids.map((m) => ({ ...m, qty: 0 })) };
+  const fakedDone = { ...client, records: { ...client.records, 'stock.picking': client.records['stock.picking'].map((p) => (p.id === storage.id ? unrelated : p)) } };
+  assert.throws(() => applyDiff(base, diffDb(base, fakedDone), KEEPER), refused);
+  // Not linked to the receipt, even for the full quantity, it does not count.
+  const unlinked = write(client, 'stock.picking', storage.id, { move_orig_picking_id: null });
+  assert.throws(() => applyDiff(base, diffDb(base, unlinked), KEEPER), refused);
+  // Linked, but its moves bring nothing.
+  const empty = write(client, 'stock.picking', storage.id, { move_ids: storage.move_ids.map((m) => ({ ...m, qty: 0 })) });
+  assert.throws(() => applyDiff(base, diffDb(base, empty), KEEPER), refused);
+  // Marked done for nothing: repeating its validation fails, so the diff is refused.
+  const doneEmpty = write(client, 'stock.picking', storage.id, { state: 'done', date_done: today(), move_ids: storage.move_ids.map((m) => ({ ...m, qty: 0 })) });
+  assert.throws(() => applyDiff(base, diffDb(base, doneEmpty), KEEPER));
+  // Validated for less without a backorder in the same diff: the server repeats that validation, and accepts it.
+  const less = validate(doneQuantities(client, storage.id, [1]), storage.id, { backorder: false });
+  const server = applyDiff(base, diffDb(base, less), KEEPER);
+  assert.deepEqual(shape(server, [read(server, 'stock.picking', storage.id)]), [['WH/Input', 'WH/Stock', 'Storage', 'done', [1]]]);
+});
+
+test('on sync, pushed moves that join the open step of the same order are accepted only for the pushed quantity', () => {
+  let { db: base, id } = confirmPurchase(configured({ reception_steps: 'two_steps' }), [{ product_id: 7, qty: 10, price_unit: 10, tax: 0 }]);
+  const [receipt] = pickings(base, 'purchase_id', id);
+  base = validate(doneQuantities(base, receipt.id, [4]), receipt.id, { backorder: true });
+  const [, backorder, storage] = pickings(base, 'purchase_id', id);
+  const client = validate(doneQuantities(base, backorder.id, [2]), backorder.id, { backorder: true });
+  assert.deepEqual(read(client, 'stock.picking', storage.id).move_ids.map((m) => m.qty), [4, 2]);
+  const server = applyDiff(base, diffDb(base, client), KEEPER);
+  assert.deepEqual(read(server, 'stock.picking', storage.id).move_ids.map((m) => m.qty), [4, 2]);
+  const joined = read(client, 'stock.picking', storage.id);
+  const zero = write(client, 'stock.picking', storage.id, { move_ids: joined.move_ids.map((m, i) => (i === 1 ? { ...m, qty: 0 } : m)) });
+  assert.throws(() => applyDiff(base, diffDb(base, zero), KEEPER), /synced without the next step its push rules create/);
+});
+
+test('on sync, two receipts of one order validated in the same diff share the step the first one created', () => {
+  const { db: base, id } = confirmPurchase(configured({ reception_steps: 'two_steps' }), [{ product_id: 7, qty: 10, price_unit: 10, tax: 0 }]);
+  const [receipt] = pickings(base, 'purchase_id', id);
+  let client = validate(doneQuantities(base, receipt.id, [4]), receipt.id, { backorder: true });
+  const [, backorder, storage] = pickings(client, 'purchase_id', id);
+  client = validate(client, backorder.id);
+  assert.deepEqual(read(client, 'stock.picking', storage.id).move_ids.map((m) => m.qty), [4, 6]);
+  const server = applyDiff(base, diffDb(base, client), KEEPER);
+  assert.deepEqual(read(server, 'stock.picking', storage.id).move_ids.map((m) => m.qty), [4, 6]);
+  // The second receipt's part cannot be left out.
+  const short = write(client, 'stock.picking', storage.id, { move_ids: read(client, 'stock.picking', storage.id).move_ids.slice(0, 1) });
+  assert.throws(() => applyDiff(base, diffDb(base, short), KEEPER), /synced without the next step its push rules create/);
+});

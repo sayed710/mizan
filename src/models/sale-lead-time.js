@@ -78,12 +78,11 @@ export function saleProcurementDates(db, order, base = today()) {
 }
 
 /**
- * The scheduled date of a transfer holding `lines` of the order (Odoo stock.picking _compute_scheduled_date: its
- * moves' earliest date, the latest when shipping all at once), each line on its `lineDates` date (saleProcurementDates).
- * Null when none of them is goods.
+ * The scheduled date of a transfer from its lines' dates (Odoo stock.picking _compute_scheduled_date: its moves'
+ * earliest date, the latest when shipping all at once). Null when none of them has a date.
  */
-export function transferDate(order, lineDates, lines) {
-  const dates = lines.map((l) => lineDates[(order?.order_line ?? []).indexOf(l)]).filter(Boolean).sort();
+export function transferDate(order, lineDates) {
+  const dates = lineDates.filter(Boolean).sort();
   if (!dates.length) return null;
   return order?.picking_policy === 'one' ? dates.at(-1) : dates[0];
 }
