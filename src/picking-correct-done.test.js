@@ -172,8 +172,11 @@ test('Part 2: MEASURED average cost receipt and delivery corrections preserve de
   db = d1.db;
   assert.equal(read(db, 'product', prod.id).qty_available, 5);
 
-  // Same receipt 12 -> 3 after 7 left -> refused (would go negative -2)
-  assert.throws(() => correctDoneQuantities(db, read(db, 'stock.picking', r1.id), [3]), /Not enough stock/);
+  // Same receipt 12 -> 3 after 7 left: the stock goes negative (-4) at the average cost, as in Odoo 20
+  const negative = correctDoneQuantities(db, read(db, 'stock.picking', r1.id), [3]);
+  assert.equal(read(negative, 'product', prod.id).qty_available, -4);
+  assert.equal(valuationReport(negative)[prod.id].value, -40);
+  assertReportMatchesAccount(negative, prod.id);
 
   // Delivery 7 -> 5: stock +2 (=7), value +20 (=70), delivery layers worth 50
   db = correctDoneQuantities(db, read(db, 'stock.picking', d1.id), [5]);

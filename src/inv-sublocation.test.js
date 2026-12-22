@@ -105,7 +105,15 @@ test('a line holds only the stock of its own source location', () => {
   const d = transfer(e, db, 3, {}, { location_id: e.a });
   assert.deepEqual(places(d.db, d.id), [['A1', 3]]);
   const over = write(d.db, 'stock.picking', d.id, { move_ids: [{ ...pick(d.db, d.id).move_ids[0], qty: 5 }] });
-  assert.throws(() => validate(over, d.id), (err) => /Not enough free stock for Shelved in A1/.test(err.message) && translate(err.message, 'ar') !== err.message);
+  // Left at its demand, the line ships only what is reserved: nothing is reserved elsewhere, so it is told to set its quantity.
+  assert.throws(() => validate(over, d.id), (err) => /Not enough stock for Shelved in A1: set the quantity to ship beyond the stock on hand/.test(err.message) && translate(err.message, 'ar') !== err.message);
+  // Set to more than A1 holds, none of it reserved by another transfer: A1 goes negative, as in Odoo 20.
+  const forcedOver = write(over, 'stock.picking', d.id, { move_ids: [{ ...pick(over, d.id).move_ids[0], quantity: 5 }] });
+  assert.deepEqual(at(validate(forcedOver, d.id), e.p), { B: 4, A1: -2 });
+  // The goods another transfer reserved there are not taken.
+  const rival = transfer(e, d.db, 2, {}, { location_id: e.a1 });
+  const forced = write(rival.db, 'stock.picking', rival.id, { move_ids: [{ product_id: e.p, qty: 2, quantity: 2, location_id: e.a1 }] });
+  assert.throws(() => validate(forced, rival.id), (err) => /Not enough free stock for Shelved in A1/.test(err.message) && translate(err.message, 'ar') !== err.message);
   // The stock of another open line is not free for one without a place.
   const rest = transfer(e, d.db, 5);
   assert.deepEqual(held(rest.db, rest.id), [['B', 4], [null, 0]]);
@@ -175,7 +183,8 @@ test('callers that only know Stock take its own goods first, then its shelves', 
   db = receive(e, db, [{ qty: 2 }]).db;
   db = moveQuantStock(db, [{ product_id: e.p, qty: 3 }], -1);
   assert.deepEqual(at(db, e.p), { B: 3 });
-  assert.throws(() => moveQuantStock(db, [{ product_id: e.p, qty: 4 }], -1), /Not enough stock at the source location/);
+  // Beyond what Stock and its shelves hold, Stock itself goes negative (Odoo 20).
+  assert.deepEqual(at(moveQuantStock(db, [{ product_id: e.p, qty: 4 }], -1), e.p), { Stock: -1 });
 });
 
 test('a line source outside the transfer source or of another company is refused, also on sync', () => {
