@@ -226,33 +226,56 @@ function replayTransfer(db, original, staged, rec, bills) {
 
 /**
  * The first transfer whose pushed moves the diff does not bring, or null. The server repeats a client's validation
- * without pushing (the client's pushed steps come with the diff), so each move pushing would add must be in the diff:
- * in a transfer it creates, or added to an existing one, with the same places and operation type, for the same
- * product, and for at least that quantity unless such a transfer was validated in the diff (done for less, without a
- * backorder). A cancelled step still counts: the user may cancel it.
+ * without pushing (the client's pushed steps come with the diff), so each move pushing would add must be in the diff,
+ * in a step that follows that very transfer: a transfer the diff creates with it as the step before, or an open
+ * transfer of the same order (sale, purchase or reordering rule) the moves were added to, as pushed moves join one
+ * (push-steps.js joinable). The step must have the same places and operation type, and its added moves of that product
+ * must bring at least the pushed quantity. Less is accepted only when that step was itself validated in the diff and
+ * the server repeated and verified its validation (`replayed`: done for less, without a backorder); a staged done
+ * state alone proves nothing. A cancelled step still counts: the user may cancel it. Each step's moves are counted for
+ * one validated transfer only.
  */
-function missingPush(original, staged, pushes) {
+function missingPush(original, staged, pushes, replayed) {
   const keyOf = (move) => JSON.stringify([move.location_id, move.location_dest_id, move.picking_type_id ?? null, move.product_id]);
-  const expected = new Map();
+  const needs = new Map();
   for (const move of pushes) {
-    const key = keyOf(move);
-    const entry = expected.get(key) ?? { qty: 0, from: move.from };
-    expected.set(key, { ...entry, qty: entry.qty + move.qty });
+    const key = JSON.stringify([move.from.id, keyOf(move)]);
+    const entry = needs.get(key) ?? { from: move.from, product: keyOf(move), qty: 0 };
+    needs.set(key, { ...entry, qty: entry.qty + move.qty });
   }
-  if (!expected.size) return null;
-  const brought = new Map();
+  if (!needs.size) return null;
+  const orderOf = (p) => [p.sale_id ?? null, p.purchase_id ?? null, p.orderpoint_id ?? null];
+  const pools = [];
   for (const picking of staged.records['stock.picking'] ?? []) {
     const before = read(original, 'stock.picking', picking.id);
+    // Pushed moves join only an open transfer; a done or cancelled one stays as it was.
+    if (before && !OPEN.includes(before.state)) continue;
+    const added = new Map();
     for (const line of (picking.move_ids ?? []).slice(before ? (before.move_ids ?? []).length : 0)) {
+      const qty = Number(line.qty) || 0;
+      if (!(qty > 0)) continue;
       const key = keyOf({ ...line, location_id: picking.location_id, location_dest_id: picking.location_dest_id, picking_type_id: picking.picking_type_id });
-      if (!expected.has(key)) continue;
-      const entry = brought.get(key) ?? { qty: 0, done: false };
-      brought.set(key, { qty: entry.qty + (Number(line.qty) || 0), done: entry.done || picking.state === 'done' });
+      added.set(key, (added.get(key) ?? 0) + qty);
     }
+    const order = before ? orderOf(before) : null;
+    const follows = before
+      ? (from) => from.id !== picking.id && order.some((ref) => ref != null) && JSON.stringify(order) === JSON.stringify(orderOf(read(original, 'stock.picking', from.id) ?? from))
+      : (from) => picking.move_orig_picking_id === from.id;
+    const settled = picking.state === 'done' && replayed.has(picking.id);
+    for (const [key, qty] of added) pools.push({ key, qty, follows, settled });
   }
-  for (const [key, { qty, from }] of expected) {
-    const got = brought.get(key);
-    if (qty > 1e-6 && (!got || (!got.done && got.qty < qty - 1e-6))) return from;
+  for (const { from, product, qty } of needs.values()) {
+    if (!(qty > 1e-6)) continue;
+    let left = qty;
+    let settled = false;
+    for (const pool of pools) {
+      if (pool.key !== product || !pool.follows(from)) continue;
+      settled ||= pool.settled;
+      const used = Math.min(pool.qty, left);
+      pool.qty -= used;
+      left -= used;
+    }
+    if (left > 1e-6 && !settled) return from;
   }
   return null;
 }
@@ -355,7 +378,7 @@ export function verifySyncedValuation(original, staged, changed, { companies = n
     const shared = costed.size && replays[0] && missesCompany(replays[0].db, original, costed, companies);
     return { error: shared ? SHARED_COST.replace('{1}', name(read(staged, 'product', [...costed][0]))) : mismatch, verified };
   }
-  const unpushed = missingPush(original, staged, found.pushes);
+  const unpushed = missingPush(original, staged, found.pushes, ids);
   if (unpushed) return { error: MISSING_PUSH.replace('{1}', name(unpushed)), verified };
   const replay = found.db;
   for (const layer of layers) if (layer.move_id && inScope(staged, layer, scope)) verified.add(layer.move_id);
