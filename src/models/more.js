@@ -11,6 +11,7 @@ import { freeQty, isShort, reserveArrivals, reservePicking } from './picking.js'
 import { freeTakenReservations } from './free-reservation.js';
 import { round as round2 } from '../money.js';
 import { expenseDebits } from './expense-accounts.js';
+import { moProductionLocation, productionCounterpart } from './production-location.js';
 import { computeLineTaxes, productTax, taxSnapshot } from './taxes.js';
 
 const employee = (label = 'Employee') => ({ type: 'many2one', relation: 'hr.employee', label });
@@ -115,6 +116,9 @@ export function produce(db, mo, { allowUnderConsumption = false } = {}) {
   if (product?.tracking && product.tracking !== 'none' && !mo.lot_name) throw new Error(`Set a lot/serial number for ${product.name}`);
   if (product?.tracking === 'serial' && producing !== 1) throw new Error('Serial-tracked products are produced one at a time');
   const finished = [{ product_id: mo.product_id, qty: producing, lot_name: mo.lot_name || undefined }];
+  // Components go to the order's production location and the product comes from it, booked against its account.
+  const location = moProductionLocation(db, mo);
+  const via = productionCounterpart(db, location, mo.company_id ?? 1);
   let consumed = db;
   let value = 0;
   for (const l of used) {
@@ -126,19 +130,19 @@ export function produce(db, mo, { allowUnderConsumption = false } = {}) {
       consumed = moveValued(consumed, [l], -1);
       value += l.qty * (Number(lot ? lot.cost : p.cost) || 0);
     } else {
-      const out = deliver(consumed, p.id, l.qty, { reference: mo.name, counterpart_role: 'production', company_id: mo.company_id ?? 1, ...(l.lot_name ? { stockLine: { lot_name: l.lot_name } } : {}) });
+      const out = deliver(consumed, p.id, l.qty, { reference: mo.name, ...via, company_id: mo.company_id ?? 1, ...(l.lot_name ? { stockLine: { lot_name: l.lot_name } } : {}) });
       consumed = out.db;
       value += out.value;
     }
   }
-  let stocked = moveValued(applyLots(consumed, { company_id: mo.company_id ?? 1, move_ids: finished }, 1), finished.map((l) => ({ ...l, unit_cost: producing ? value / producing : 0 })), 1, { reference: mo.name, counterpart_role: 'production', company_id: mo.company_id ?? 1 });
+  let stocked = moveValued(applyLots(consumed, { company_id: mo.company_id ?? 1, move_ids: finished }, 1), finished.map((l) => ({ ...l, unit_cost: producing ? value / producing : 0 })), 1, { reference: mo.name, ...via, company_id: mo.company_id ?? 1 });
   if (mo.operation_cost_move_id && product?.valuation !== 'manual_periodic') {
     const operation = read(stocked, 'account.move', mo.operation_cost_move_id);
     const cost = (operation?.line_ids ?? []).reduce((s, l) => s + (Number(l.debit) || 0), 0);
     if (cost) stocked = capitalizeStock(stocked, mo.product_id, cost, { reference: `Operation costs ${mo.name}`, moveId: operation.id, company_id: mo.company_id ?? 1, ...(mo.lot_name ? { lot_name: mo.lot_name } : {}) });
   }
   let closed = write(stocked, 'mrp.production', mo.id, {
-    state: 'done', date_finished: today(), product_qty: producing, qty_producing: producing,
+    state: 'done', date_finished: today(), product_qty: producing, qty_producing: producing, production_location_id: location?.id ?? null,
     move_raw: moves.map((m, i) => ({ ...m, to_consume: round2((Number(m.to_consume) || 0) * ratio), consumed: used[i].qty })),
     workorders: (mo.workorders ?? []).map((w) => ({ ...w, state: 'done', duration: Number(w.duration) || Number(w.duration_expected) || 0 })),
   });
