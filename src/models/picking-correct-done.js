@@ -5,6 +5,7 @@ import { currentActor, employeeFor } from './actor.js';
 import { today } from './common.js';
 import { findLotByName, resolveLotId } from './lot-valuation.js';
 import { doneQty } from './picking.js';
+import { freeTakenReservations } from './free-reservation.js';
 import {
   CORRECTABLE_TYPES, checkChangesAllowed, checkTransferEligible, lotNameOf, updateNextSteps, updateOrderQuantities,
 } from './picking-correct-done-checks.js';
@@ -278,6 +279,11 @@ export function correctDoneQuantities(db, picking, quantities, { date = today() 
       date, user_id: userId, line_index: c.idx, from_qty: c.oldQty, to_qty: c.newQty,
     }))];
     next = write(next, 'stock.picking', r.id, { move_ids, corrections });
+    // A done quantity raised takes more stock: what other operations reserved of it is freed (Odoo's write on a done
+    // move line calls `_free_reservation`). A lowered receipt frees nothing, as in Odoo: the write undoes the done line at
+    // its destination without `_free_reservation`, which checks only the source, and re-reserves only the chained next
+    // steps (updateNextSteps below).
+    if (r.picking_type !== 'incoming') next = freeTakenReservations(db, next, { company: compId, exceptPickingId: r.id });
     next = updateOrderQuantities(next, r, changes);
     next = updateNextSteps(next, r, changes);
     const body = changes.map((c) => `${c.product?.name ?? `#${c.move.product_id}`}: ${c.oldQty} -> ${c.newQty}`).join('\n');

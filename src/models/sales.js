@@ -44,9 +44,9 @@ function dropshipCustomer(db, picking) {
   return po?.dropship_partner_id ?? so?.partner_shipping_id ?? picking.partner_id ?? null;
 }
 
-/** Adjust on-hand quantity of stockable products by `sign` × line quantity (options as moveQuantStock's). */
-export function moveStock(db, lines = [], sign, options = {}) {
-  return moveQuantStock(db, lines, sign, options);
+/** Adjust on-hand quantity of stockable products by `sign` × line quantity. */
+export function moveStock(db, lines = [], sign) {
+  return moveQuantStock(db, lines, sign);
 }
 
 /** Create a ready transfer (delivery or receipt) for the stockable lines of an order; no-op when nothing to move. */
