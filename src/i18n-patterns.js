@@ -272,6 +272,7 @@ const patterns = {
   '{1} has child accounts and cannot be deleted': 'الحساب {1} لديه حسابات فرعية ولا يمكن حذفه',
   'Missing follow-up mail template: {1}': 'قالب بريد المتابعة غير موجود: {1}',
   'Set the UN/ECE code of the unit of measure on line "{1}"': 'حدد رمز UN/ECE لوحدة القياس في البند "{1}"',
+  'Set the VAT exemption reason code of the tax on line "{1}"': 'حدد رمز سبب الإعفاء من الضريبة للضريبة في البند "{1}"',
   'Unsupported or missing UAE tax on line "{1}"': 'ضريبة الإمارات غير مدعومة أو مفقودة في البند "{1}"',
   // Whole-message fallback; the heading also has its own entry so line-by-line translation keeps it Arabic.
   'Cannot export to ETA:\n{1}': 'تعذر التصدير لمصلحة الضرائب:\n{1}',
