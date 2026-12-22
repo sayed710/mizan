@@ -66,7 +66,7 @@ test('AST-5 depreciationReport block invariants, metadata, mid-period acquisitio
   db = confirmAsset(inPeriodRate.db, read(inPeriodRate.db, 'account.asset', inPeriodRate.id));
   db = postDepreciation(db, read(db, 'account.asset', inPeriodRate.id), '2026-12-31');
 
-  // 3. Mid-period disposal (acquired 2025-01-01, disposed 2026-03-15 after 2026-02-28 depreciation)
+  // 3. Mid-period disposal (acquired 2025-01-01, disposed 2026-03-15 after 2026-02-28 depreciation; March accrues 15/31 of 50 = 24.19)
   const disposed = create(db, 'account.asset', {
     ...accounts,
     name: 'Disposed Van',
@@ -151,8 +151,8 @@ test('AST-5 depreciationReport block invariants, metadata, mid-period acquisitio
   assert.equal(dispRow.assets_disposals, 1200);
   assert.equal(dispRow.assets_closing, 0);
   assert.equal(dispRow.depreciation_opening, 600);
-  assert.equal(dispRow.depreciation_additions, 100);
-  assert.equal(dispRow.depreciation_disposals, 700);
+  assert.equal(dispRow.depreciation_additions, 124.19);
+  assert.equal(dispRow.depreciation_disposals, 724.19);
   assert.equal(dispRow.depreciation_closing, 0);
   assert.equal(dispRow.book, 0);
 
