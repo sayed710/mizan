@@ -23,6 +23,7 @@ import { exchangeAccount } from './exchange-account.js';
 import { onlineAccountForJournal } from './onlineSync.js';
 import { effectiveCompanyLockDates, isAccountingManager } from './lockexception.js';
 import { withholdingPaymentError } from './withholding.js';
+import { flickFilingRule } from './flickAe.js';
 import { auditAccountStatusDeleteGuard } from './auditRules.js';
 
 export { applicationEffectiveDate, rowPartialIds };
@@ -1535,7 +1536,7 @@ function etaAcceptanceRule(before, after, ctx) {
 }
 
 export function moveGuard(db, before, after, ctx) {
-  return etaAcceptanceRule(before, after, ctx) ?? securedMoveRule(before, after) ?? lockRule(db, before, after, ctx) ?? accountsError(db, before, after) ?? accountCurrencyError(db, before, after) ?? postedMoveRule(db, before, after, ctx) ?? pendingReversalRule(db, before, after);
+  return etaAcceptanceRule(before, after, ctx) ?? flickFilingRule(before, after, ctx) ?? securedMoveRule(before, after) ?? lockRule(db, before, after, ctx) ?? accountsError(db, before, after) ?? accountCurrencyError(db, before, after) ?? postedMoveRule(db, before, after, ctx) ?? pendingReversalRule(db, before, after);
 }
 
 /** A scheduled reversal posts only while the entry it reverses is still posted (Qodo 24). */
