@@ -8,6 +8,7 @@ import { defaultStockLocationId, locationWarehouseId, mainWarehouse, scrapLocati
 import { deliver, moveValued } from './valuation.js';
 import { lineDestination } from './putaway.js';
 import { childLocationIds } from './location-strategy.js';
+import { freeTakenReservations } from './free-reservation.js';
 
 function lotByName(db, productId, name, company) {
   if (!productId || !name) return null;
@@ -144,6 +145,9 @@ export function validateScrap(db, scrap, date = today(), { confirmInsufficient }
       picking_id: scrap.picking_id ?? move.id,
       scrap_picking_id: move.id,
     });
+    // Stock scrapped from under a reservation is given back by its holders, the transfer it was scrapped from first
+    // (Odoo's scrap is a move of that transfer).
+    next = freeTakenReservations(db, next, { company, first: scrap.picking_id ?? null });
     if (scrap.should_replenish) {
       const whId = locationWarehouseId(next, read(next, 'stock.location', source)) ?? mainWarehouse(next, company)?.id;
       const wh = whId ? read(next, 'stock.warehouse', whId) : null;
