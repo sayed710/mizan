@@ -11,6 +11,7 @@ import { customerStatement } from '../src/models/reports.js';
 import { followUpEmail, followUpLetter, levelChannels, logManualFollowUp, partnerFollowUp } from '../src/models/finance.js';
 import { defaultInvoiceMailTemplate, isValidEmailAddress, renderInvoiceMailTemplate } from '../src/models/invoiceSend.js';
 import { invoicePdfRewriteToken } from '../src/models/accounting.js';
+import { recallMails } from '../src/models/lot-recall.js';
 import { BLOB_ID_RE, safeInvoicePdfFilename } from '../src/models/vendorBillMail.js';
 import { findCompanyCurrencyRecord, formatCurrency } from '../src/money.js';
 import { generateInvoicePdf, invoicePdfFingerprint } from './invoicePdf.js';
@@ -19,7 +20,7 @@ import { renderReportPdf } from './reportPdf.js';
 
 // A resent RFQ is written as sent again, as the Send RFQ button does, so its pending prices are retried (or the send
 // refused) before the mail is rendered (purchase-order-lines.js prepareWrite).
-const DOCUMENTS = { 'sale.order': { draft: 'sent' }, 'purchase.order': { draft: 'sent', sent: 'sent' }, 'account.move': {}, 'audit.report': {} };
+const DOCUMENTS = { 'sale.order': { draft: 'sent' }, 'purchase.order': { draft: 'sent', sent: 'sent' }, 'account.move': {}, 'audit.report': {}, 'stock.lot': {} };
 
 const docCurrency = (db, rec) => {
   const company = read(db, 'res.company', rec.company_id ?? 1);
@@ -224,7 +225,7 @@ function storedInvoicePdfAttachment(rec, blobs = null) {
 /**
  * @returns {Promise<{status: number, body: object, db?: object}>}
  */
-export async function sendDocument(cfg, db, user, { model, id, send = null }, { blobs = null, writeOptions = null, readable = null, generatePdf = generateInvoicePdf } = {}) {
+export async function sendDocument(cfg, db, user, { model, id, send = null }, { blobs = null, writeOptions = null, readable = null, generatePdf = generateInvoicePdf, deliver = sendMail } = {}) {
   const effectiveReadable = readable ?? (user && !user.isAdmin && user.apps?.length ? modelsForApps(user.apps) : null);
   const effectiveCompanies = writeOptions?.companies ?? (user?.companies ? new Set(user.companies) : null);
   const effectiveWriteOpts = writeOptions ?? {
@@ -251,6 +252,8 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
   if (model === 'account.move' && rec.state !== 'posted') return { status: 400, body: { error: 'Only posted invoices can be emailed.' } };
   const company = documentCompany(db, rec);
   if (!company) return { status: 400, body: { error: 'Configure the document company before emailing.' } };
+
+  if (model === 'stock.lot') return sendLotRecall(cfg, db, rec, send, { readable: effectiveReadable, companies: effectiveCompanies, writeOptions: effectiveWriteOpts, deliver });
 
   if (model === 'account.move' && send && typeof send === 'object') {
     const partnerIds = Array.isArray(send.mail_partner_ids)
@@ -547,6 +550,51 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
   const email = { to: partner.email, ...documentEmail(validated, model, read(validated, model, rec.id), company) };
   await sendMail(cfg, email);
   return { status: 200, body: { ok: true }, db: validated };
+}
+
+/**
+ * Product recall of a lot (Odoo stock.move.line.action_send_recall_email): one email per chosen delivery, to its
+ * contact, with the subject and body the user reviewed. Each delivery notes the email it got and the lot lists them;
+ * when the mail server refuses some after others went out, the ones sent are still recorded and the rest reported.
+ */
+async function sendLotRecall(cfg, db, lot, send, { readable, companies, writeOptions, deliver }) {
+  const canSee = (model, record) => (!readable || readable.has(model)) && visibleTo(companies, model, record, db);
+  let mails;
+  try {
+    mails = recallMails(db, lot, send, { canSee });
+  } catch (err) {
+    return { status: 400, body: { error: err.message } };
+  }
+  const record = (sent, failed = []) => {
+    let next = db;
+    for (const mail of sent) next = postNote(next, 'stock.picking', mail.picking.id, `Product recall email sent to ${mail.to} for lot/serial number ${lot.name}`);
+    if (sent.length) next = postNote(next, 'stock.lot', lot.id, `Product recall email sent to ${sent.map((mail) => `${mail.to} (${mail.picking.name})`).join(', ')}`);
+    if (failed.length) next = postNote(next, 'stock.lot', lot.id, `Product recall email not sent to ${failed.map(({ mail }) => `${mail.to} (${mail.picking.name})`).join(', ')}: ${failed[0].error.message}`);
+    return applyDiff(db, diffDb(db, next), writeOptions);
+  };
+  // The notes are checked before anything goes out, so a sender who may not record them sends nothing.
+  try {
+    record(mails);
+  } catch (err) {
+    return preSmtpTransitionError(err);
+  }
+  const sent = [];
+  const failed = [];
+  for (const mail of mails) {
+    const html = `<!doctype html><html><body style="font-family:Arial,sans-serif;color:#111"><p style="white-space:pre-line">${escapeHtml(mail.body)}</p></body></html>`;
+    try {
+      await deliver(cfg, { to: mail.to, subject: mail.subject, text: mail.body, html, ...(mail.replyTo ? { replyTo: mail.replyTo } : {}) });
+      sent.push(mail);
+    } catch (error) {
+      failed.push({ mail, error });
+    }
+  }
+  if (!sent.length) throw failed[0].error;
+  const validated = record(sent, failed);
+  const message = failed.length
+    ? `Recall email sent for ${sent.length} of ${mails.length} deliveries. Not sent: ${failed.map(({ mail }) => mail.picking.name).join(', ')}`
+    : null;
+  return { status: 200, body: { ok: true, ...(message ? { message } : {}) }, db: validated };
 }
 
 /** Deliver one company-scoped customer statement using the accounting report calculation. */
