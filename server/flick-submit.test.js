@@ -126,6 +126,7 @@ function setupUae() {
   });
   db = withDefaultBankJournal(coRes.db, coRes.id);
   const co = coRes.id;
+  db = write(db, 'res.company', co, { company_registry: 'CN-1234567', pint_ae_legal_id_type: 'TL', pint_ae_legal_authority: 'Dubai DET' });
   db = upsertCurrencyRate(db, aed.id, { date: '2026-01-01', rate: 4, companyId: co });
   const buyer = create(db, 'res.partner', {
     name: 'Emirates Horizon PJSC', is_company: true, country_id: ae, state_id: stateIdFor(db, 'AZ', ae),
