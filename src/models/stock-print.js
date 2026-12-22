@@ -3,16 +3,17 @@ import { read } from '../orm.js';
 import { inventoryFeature } from './inventory-features.js';
 import { lineDestination } from './putaway.js';
 import { locationCompleteName } from './location-fields.js';
-import { transferWarehouse } from './stock-location.js';
+import { effectivePickingType, transferWarehouse } from './stock-location.js';
 import { stockUomId } from './uom.js';
 import { resolvePrintPackageNames } from './package-move.js';
 import { packageSubtreeQuants } from './package-tree.js';
+import { transferPackageIds } from './package-ops.js';
 
 const EPS = 1e-8;
 const TITLES = { outgoing: 'Delivery Note', incoming: 'Goods Receipt Note', internal: 'Internal Move' };
 const OPERATIONS = { outgoing: 'Delivery', incoming: 'Receipt', internal: 'Internal Transfer', dropship: 'Dropship' };
 const DOCUMENTS = {
-  'stock.picking': ['slip', 'operations', 'return'],
+  'stock.picking': ['slip', 'operations', 'return', 'packages'],
   'stock.picking.batch': ['batch'],
   'stock.quant.package': ['package'],
 };
@@ -34,6 +35,14 @@ const about = (db, productId) => {
 export function stockDocument(model, report) {
   const known = DOCUMENTS[model];
   return known ? (known.includes(report) ? report : known[0]) : null;
+}
+
+/** The documents to print for a model, from a comma-separated list; unknown names are left out, none asked gives its first. */
+export function stockDocuments(model, report) {
+  const known = DOCUMENTS[model];
+  if (!known) return [];
+  const asked = String(report ?? '').split(',').map((r) => r.trim()).filter((r) => known.includes(r));
+  return asked.length ? [...new Set(asked)] : [known[0]];
 }
 
 /** Lines summed per key, in the order the keys first appear. */
@@ -164,4 +173,90 @@ export function batchOperations(db, batch) {
     groups: [...groups.values()],
     showLot: lines.some((l) => l.lot), showBarcode: lines.some((l) => l.barcode), showPackage: lines.some((l) => l.fromPackage || l.toPackage),
   };
+}
+
+/** The packages a transfer's package report prints (Odoo _get_packages_for_print): those it moved, or will move, and their containers. */
+export function pickingPackagesForPrint(db, picking) {
+  return transferPackageIds(db, picking).map((id) => read(db, 'stock.quant.package', id)).filter(Boolean);
+}
+
+// Auto-print on validation (Odoo stock.picking.type Hardware tab and stock.picking _get_autoprint_report_actions).
+const BARCODE_FORMATS = [['barcode', 'Barcode'], ['qr', 'QR']];
+const SHEET_FORMATS = [['dymo', 'Dymo'], ['2x7', '2 x 7 per page'], ['4x7', '4 x 7 per page'], ['4x12', '4 x 12 per page']];
+const ZPL_TEMPLATES = [['normal', 'ZPL Labels - Normal'], ['small', 'ZPL Labels - Small'], ['alternative', 'ZPL Labels - Alternative'], ['jewelry', 'ZPL Labels - Jewelry']];
+const FORMAT_VARIANTS = [['', ''], ['_price', ', with price'], ['_price_packaging', ', with price, with packaging']];
+/** Product label formats an operation type can auto-print (Odoo _get_product_label_format_selection). */
+export const PRODUCT_LABEL_FORMATS = BARCODE_FORMATS.flatMap(([code, label]) => [
+  ...SHEET_FORMATS.flatMap(([sheet, sheetLabel]) => FORMAT_VARIANTS.map(([suffix, suffixLabel]) => [`${code}_${sheet}${suffix}`, `${label} ${sheetLabel}${suffixLabel}`])),
+  ...ZPL_TEMPLATES.flatMap(([zpl, zplLabel]) => FORMAT_VARIANTS.map(([suffix, suffixLabel]) => [`${code}_zpl_${zpl}${suffix}`, `${label} ${zplLabel}${suffixLabel}`])),
+]);
+export const LOT_LABEL_FORMATS = [['4x12_lots', '4 x 12 per page - One per lot/SN'], ['4x12_units', '4 x 12 per page - One per unit'], ['zpl_lots', 'ZPL Labels - One per lot/SN'], ['zpl_units', 'ZPL Labels - One per unit']];
+export const PACKAGE_LABEL_FORMATS = [['pdf', 'PDF'], ['zpl', 'ZPL']];
+export const AUTO_PRINT_DEFAULTS = { product_label_format: 'barcode_2x7_price', lot_label_format: '4x12_lots', package_label_to_print: 'pdf' };
+
+/** Label page options of a product label format (Odoo _get_product_label_format_options). */
+export function productLabelOptions(value) {
+  const known = PRODUCT_LABEL_FORMATS.some(([v]) => v === value) ? value : AUTO_PRINT_DEFAULTS.product_label_format;
+  const [type, format, ...rest] = known.split('_');
+  const zplSize = format === 'zpl' ? rest.shift() : 'normal';
+  return { type, format, zplSize, withPrice: rest.includes('price'), packaging: rest.includes('packaging') };
+}
+
+/** Label page options of a lot label format: sheet or ZPL, one label per lot or per unit. */
+export function lotLabelOptions(value) {
+  const known = LOT_LABEL_FORMATS.some(([v]) => v === value) ? value : AUTO_PRINT_DEFAULTS.lot_label_format;
+  return { format: known.startsWith('4x12') ? '4x12' : 'zpl', perUnit: known.endsWith('_units') };
+}
+
+/** Link to the label page with its options set (Labels.jsx reads them as its starting choices). */
+export function labelsLink(model, ids, opts = {}) {
+  const params = new URLSearchParams({ ids: ids.join(',') });
+  for (const [key, value] of Object.entries(opts)) if (value != null && value !== '') params.set(key, typeof value === 'boolean' ? (value ? '1' : '0') : String(value));
+  return `#/labels/${model}?${params.toString()}`;
+}
+
+/** Link to the product or lot labels a transfer's operation type auto-prints. */
+export function autoPrintLabelsLink(db, picking, kind, type = effectivePickingType(db, picking)) {
+  if (kind === 'lots') {
+    const o = lotLabelOptions(type?.lot_label_format);
+    return labelsLink('stock.picking', [picking.id], { kind: 'lots', format: o.format, unit: o.perUnit });
+  }
+  const o = productLabelOptions(type?.product_label_format);
+  return labelsLink('stock.picking', [picking.id], { kind: 'products', format: o.format, type: o.type, zpl: o.format === 'zpl' ? o.zplSize : null, price: o.withPrice });
+}
+
+/** Link to a package label after Put in Pack (Odoo stock.package.label.layout: one label per page as PDF, or ZPL). */
+export function packageLabelLink(ids, format) {
+  return labelsLink('stock.quant.package', ids, { format: format === 'zpl' ? 'zpl' : 'dymo' });
+}
+
+const STOCK_PRINTS = ['slip', 'return', 'packages'];
+const hasLot = (picking) => (picking.move_ids ?? []).some((l) => l.product_id && (l.lot_id || l.lot_name));
+
+/**
+ * What a validated transfer prints by itself, in Odoo's order: delivery slip, return slip, product labels, lot labels
+ * (when lots are on and the transfer moved some), package contents (when packages are on and it moved some).
+ * Odoo's reception report and its labels are left out: Mizan has no reception report.
+ */
+export function autoPrintReports(db, picking, type = effectivePickingType(db, picking)) {
+  if (!picking || !type) return [];
+  const out = [];
+  if (type.auto_print_delivery_slip) out.push('slip');
+  if (type.auto_print_return_slip) out.push('return');
+  if (type.auto_print_product_labels && (picking.move_ids ?? []).some((l) => l.product_id)) out.push('product_labels');
+  if (type.auto_print_lot_labels && inventoryFeature(db, 'group_stock_production_lot') && hasLot(picking)) out.push('lot_labels');
+  if (type.auto_print_packages && inventoryFeature(db, 'group_stock_tracking_lot') && pickingPackagesForPrint(db, picking).length) out.push('packages');
+  return out;
+}
+
+/**
+ * Where to go after validation to print what the operation type auto-prints: the print page with its documents (it
+ * offers the labels too), or straight to the label page when labels are all there is to print. Null when nothing prints.
+ */
+export function autoPrintTarget(db, picking, type = effectivePickingType(db, picking)) {
+  const reports = autoPrintReports(db, picking, type);
+  if (!reports.length) return null;
+  const docs = reports.filter((r) => STOCK_PRINTS.includes(r));
+  if (!docs.length && reports.length === 1) return autoPrintLabelsLink(db, picking, reports[0] === 'lot_labels' ? 'lots' : 'products', type);
+  return `#/print/stock.picking/${picking.id}?report=${reports.join(',')}`;
 }

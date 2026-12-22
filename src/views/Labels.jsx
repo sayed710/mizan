@@ -232,6 +232,23 @@ export function buildLabelsData(db, model, ids, state) {
   }
 }
 
+/**
+ * Starting choices a link sets (an operation type's auto-print formats): kind, format, type, zpl, price and unit;
+ * a value the page does not offer is ignored.
+ */
+export function linkedLabelOptions(model, params) {
+  const get = (key) => params?.get?.(key) ?? null;
+  const out = {};
+  const kind = model === 'stock.picking' && ['products', 'lots'].includes(get('kind')) ? get('kind') : 'products';
+  if (model === 'stock.picking' && get('kind')) Object.assign(out, { kind, format: resolveStoredFormat(model, kind), zplSize: defaultZplSize(model, kind) });
+  if (formatsForModel(model, kind).includes(get('format'))) out.format = get('format');
+  if (LABEL_TYPES.some((item) => item.id === get('type'))) out.type = get('type');
+  if (get('zpl') && Object.hasOwn(ZPL_SIZES, get('zpl'))) out.zplSize = get('zpl');
+  if (['0', '1'].includes(get('price'))) out.withPrice = get('price') === '1';
+  if (['0', '1'].includes(get('unit'))) out.perUnit = get('unit') === '1';
+  return out;
+}
+
 /** Label preview, ZPL export and print page (`#/labels/<model>?ids=1,2`). */
 export function Labels({ model, params }) {
   const db = useDb();
@@ -247,6 +264,7 @@ export function Labels({ model, params }) {
     pricelistId: '',
     withPrice: true,
     extra: '',
+    ...linkedLabelOptions(model, params),
   }));
   const setState = (patch) => setAll((prev) => ({ ...prev, ...patch }));
 
