@@ -11,7 +11,7 @@ import { addDays, commercialPartnerId, isCashRoundingLine, isDocumentNumberLine,
 import { ACTIVITY_TYPES } from './mail.js';
 import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
-import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove } from './ledger.js';
+import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isNoEntryPayment, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove } from './ledger.js';
 import { toCompany } from './currency.js';
 import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, postedCashBasis, isNonZeroBaseGridLine, isProfitLossAccount, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { countryIdFor } from './country.js';
@@ -1296,7 +1296,7 @@ export function paymentInvoiceError(db, after, before = null) {
   return null;
 }
 
-/** A posted payment must have its own posted journal entry, booked for its partner. */
+/** A posted payment must have its own posted journal entry, booked for its partner; noEntryPaymentError covers the ones without. */
 export function paymentInvariant(db, after, before = null) {
   if (after.check_number != null) {
     if (!Number.isSafeInteger(after.check_number) || after.check_number < 1 || !after.journal_id || after.payment_type !== 'outbound') {
@@ -1310,6 +1310,7 @@ export function paymentInvariant(db, after, before = null) {
     return 'Check number must be unique within its journal';
   }
   if (after.state !== 'posted') return null;
+  if (isNoEntryPayment(after)) return null;
   const entry = (db.records['account.move'] ?? []).find((m) => m.id === after.move_id);
   if (entry?.state !== 'posted' || entry.move_type !== 'entry') return 'A posted payment needs its posted journal entry';
   if (after.is_tax_payment || after.return_id) {

@@ -270,7 +270,8 @@ test('asset disposal and deferred expense and revenue actions allocate profit an
   const disposal = db.records['account.move'].find((m) => m.ref === 'Disposal disposal');
   const loss = disposal.line_ids.find((l) => l.analytic_distribution);
   assert.deepEqual(loss.analytic_distribution, distribution);
-  assert.equal(db.records['account.analytic.line'].find((l) => l.move_id === disposal.id).amount, -1200);
+  // Disposed on 2026-11-15: 400 a year x (10 + 15/30) / 12 = 350 is depreciated first, so the loss is 850.
+  assert.equal(db.records['account.analytic.line'].find((l) => l.move_id === disposal.id).amount, -850);
   for (const kind of ['expense', 'revenue']) {
     const deferral = create(db, 'account.deferral', { name: kind, kind, amount: 300, months: 1, start_date: '2020-01-01', analytic_distribution: distribution, recognition_account_id: db.records['account.account'].find((a) => a.code === (kind === 'expense' ? '600000' : '400000') && !a.company_id).id }); db = deferral.db;
     const actions = models['account.deferral'].form.buttons;
