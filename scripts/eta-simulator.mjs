@@ -99,6 +99,10 @@ function issueDateValid(value) {
   return Number.isFinite(time) && new Date(time).toISOString() === value.replace('Z', '.000Z') && time <= Date.now();
 }
 
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+/** An invoice line the later checks can read: an object whose taxes, if any, are a list of objects. */
+const lineReadable = (line) => isObject(line) && (line.taxableItems == null || (Array.isArray(line.taxableItems) && line.taxableItems.every(isObject)));
+
 /** Checks ETA makes before it accepts a document; a failure lands in rejectedDocuments. */
 function structureError(doc) {
   const missing = REQUIRED.find((key) => doc[key] === undefined || doc[key] === null || doc[key] === '');
@@ -106,6 +110,8 @@ function structureError(doc) {
   if (!['i', 'c', 'd'].includes(String(doc.documentType).toLowerCase())) return issue('BadStructure', 'Unknown document type', 'documentType');
   if (doc.documentTypeVersion !== '1.0') return issue('BadStructure', 'Unknown document type version', 'documentTypeVersion');
   if (!Array.isArray(doc.invoiceLines) || !doc.invoiceLines.length) return issue('BadStructure', 'At least one invoice line is required', 'invoiceLines');
+  const unreadable = doc.invoiceLines.findIndex((line) => !lineReadable(line));
+  if (unreadable >= 0) return issue('BadStructure', 'The invoice line is not well formed', `invoiceLines[${unreadable}]`);
   if (!Array.isArray(doc.taxTotals)) return issue('BadStructure', 'taxTotals must be a list', 'taxTotals');
   if (!issueDateValid(doc.dateTimeIssued)) return issue('BadArgument', 'The issue date must be a past UTC time', 'dateTimeIssued');
   if (!Array.isArray(doc.signatures) || !doc.signatures.some((s) => s?.type === 'I' && s.value)) return issue('BadStructure', 'The issuer signature is required', 'signatures');
@@ -277,6 +283,9 @@ export async function startEtaSimulator({ port = 0, taxpayerId = '123456789', cl
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, HOST, resolve);
+  }).catch((error) => {
+    signer.close();
+    throw error;
   });
   const url = `http://${HOST}:${server.address().port}`;
   return {
@@ -298,5 +307,5 @@ function send(res, status, body, headers = {}) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const sim = await startEtaSimulator({ port: Number(process.argv[2]) || 18080, taxpayerId: process.env.MIZAN_ETA_TAXPAYER_ID || '123456789', clientSecret: process.env.MIZAN_ETA_CLIENT_SECRET || 'sim-secret' });
   process.stdout.write(`ETA simulator at ${sim.url} (test only)\n${Object.entries(sim.env).map(([k, v]) => `${k}=${v}`).join('\n')}\n`);
-  process.on('SIGINT', () => sim.close().then(() => process.exit(0)));
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => sim.close().then(() => process.exit(0)));
 }

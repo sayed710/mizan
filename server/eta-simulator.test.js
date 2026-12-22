@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readdirSync } from 'node:fs';
 import { request } from 'node:http';
 import { register } from 'node:module';
+import { tmpdir } from 'node:os';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
@@ -203,6 +204,24 @@ test('signatures that are not a list are a structural rejection, not a server er
   assert.equal(withHole.status, 202);
   assert.equal(withHole.details.status, 'invalid');
   assert.match(stepErrors(withHole.details).join('\n'), /signature does not match/);
+});
+
+test('an invoice line that cannot be read is a structural rejection, and later requests still answer', options, async () => {
+  const document = await filedDocument([{ qty: 1, price_unit: 100 }]);
+  const stored = sim.documents.length;
+  for (const line of [null, 'line', { ...document.invoiceLines[0], taxableItems: [null] }, { ...document.invoiceLines[0], taxableItems: 'T1' }]) {
+    const { body } = await fileDirect({ ...document, invoiceLines: [line] });
+    assert.equal(body.acceptedDocuments.length, 0);
+    assert.equal(body.rejectedDocuments[0].error.details[0].target, 'invoiceLines[0]');
+  }
+  assert.equal(sim.documents.length, stored);
+});
+
+test('a simulator that cannot start leaves no signing key behind', options, async () => {
+  const folders = () => readdirSync(tmpdir()).filter((name) => name.startsWith('mizan-eta-sim-')).sort();
+  const before = folders();
+  await assert.rejects(startEtaSimulator({ openssl, port: Number(new URL(sim.url).port) }), { code: 'EADDRINUSE' });
+  assert.deepEqual(folders(), before);
 });
 
 test('an issue date that does not exist on the calendar is refused', options, async () => {
