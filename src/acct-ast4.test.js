@@ -283,7 +283,7 @@ test('AST-4 Value decrease closes imported asset when reduced to depreciated flo
   assert.equal(decreaseMove.line_ids.find((l) => l.account_id === accounts.account_asset_id).credit, 500);
 });
 
-test('AST-4 Qodo Finding 1: modifyAsset rejects newly selected deprecated accounts while preserving unchanged historical accounts', () => {
+test('AST-4 Qodo Finding 1: modifyAsset rejects newly selected deprecated accounts and books no entry on deprecated ones', () => {
   let db = seed();
   const accounts = assetAccounts(db);
   const depFixed = create(db, 'account.account', { code: '159901', name: 'Deprecated Fixed', account_type: 'asset_fixed', company_id: 1, deprecated: true });
@@ -327,13 +327,31 @@ test('AST-4 Qodo Finding 1: modifyAsset rejects newly selected deprecated accoun
     /Configure the counterpart account/i,
   );
 
-  // Unchanged historical accounts on the asset remain usable if later marked deprecated.
+  // Unchanged accounts on the asset still resolve once deprecated, but Odoo 18 refuses any new journal item on a
+  // deprecated account (account.move.line _check_constrains_account_id_journal_id), so the adjustment entry is refused.
   let historicalDb = write(db, 'account.account', accounts.account_asset_id, { deprecated: true });
   historicalDb = write(historicalDb, 'account.account', accounts.account_depreciation_id, { deprecated: true });
   historicalDb = write(historicalDb, 'account.account', accounts.account_depreciation_expense_id, { deprecated: true });
   const historicalAsset = read(historicalDb, 'account.asset', made.id);
 
-  const increasedDb = modifyAsset(historicalDb, historicalAsset, {
+  assert.throws(() => modifyAsset(historicalDb, historicalAsset, {
+    date: '2026-02-01',
+    valueChange: 200,
+    accountId: counterpart,
+    increaseAccountId: accounts.account_asset_id,
+    depreciationAccountId: accounts.account_depreciation_id,
+    expenseAccountId: accounts.account_depreciation_expense_id,
+  }), /Deprecated accounts cannot be selected on journal items or invoice lines/);
+  assert.throws(() => modifyAsset(historicalDb, historicalAsset, {
+    date: '2026-02-01',
+    valueChange: -100,
+    expenseAccountId: accounts.account_depreciation_expense_id,
+  }), /Deprecated accounts cannot be selected on journal items or invoice lines/);
+
+  // Lifting the flag makes the same unchanged accounts usable again.
+  const restoredDb = write(write(write(historicalDb, 'account.account', accounts.account_asset_id, { deprecated: false }),
+    'account.account', accounts.account_depreciation_id, { deprecated: false }), 'account.account', accounts.account_depreciation_expense_id, { deprecated: false });
+  const increasedDb = modifyAsset(restoredDb, read(restoredDb, 'account.asset', made.id), {
     date: '2026-02-01',
     valueChange: 200,
     accountId: counterpart,
@@ -345,13 +363,6 @@ test('AST-4 Qodo Finding 1: modifyAsset rejects newly selected deprecated accoun
   assert.ok(child);
   assert.equal(child.account_depreciation_id, accounts.account_depreciation_id);
   assert.equal(child.account_depreciation_expense_id, accounts.account_depreciation_expense_id);
-
-  const decreasedDb = modifyAsset(historicalDb, historicalAsset, {
-    date: '2026-02-01',
-    valueChange: -100,
-    expenseAccountId: accounts.account_depreciation_expense_id,
-  });
-  assert.equal(read(decreasedDb, 'account.asset', made.id).original_value, 900);
 });
 
 test('AST-4 Qodo Finding 2: switching to rate mode after posted periods derives rate from remaining unposted periods', () => {
@@ -476,14 +487,16 @@ test('AST-4 Qodo: a rate derived by the wizard is rebuilt when the date posts an
   assert.equal(read(kept, 'account.asset', made.id).method_rate, 0.25);
 });
 
-test('AST-4 Qodo: a confirmed payslip is paid and a category edited although its recorded account was deprecated since', () => {
+test('AST-4 Qodo: a payslip whose recorded payable was deprecated since is not paid, and a category stays editable', () => {
   let db = seed();
   const slip = create(db, 'hr.payslip', { employee_id: 1, date_from: '2037-01-01', date_to: '2037-01-31' });
   const run = (d, label) => models['hr.payslip'].form.buttons.find((b) => b.label === label).run(d, read(d, 'hr.payslip', slip.id)).db;
   db = run(run(slip.db, 'Compute Sheet'), 'Confirm');
   const payable = read(db, 'hr.payslip', slip.id).payable_account_id;
   assert.ok(payable);
-  db = write(db, 'account.account', payable, { deprecated: true });
+  // The recorded payable still resolves, but Odoo 18 books no new journal item on a deprecated account.
+  const deprecatedPayable = write(db, 'account.account', payable, { deprecated: true });
+  assert.throws(() => run(deprecatedPayable, 'Mark as Paid'), /Deprecated accounts cannot be selected on journal items or invoice lines/);
   assert.equal(read(run(db, 'Mark as Paid'), 'hr.payslip', slip.id).state, 'paid');
 
   const income = create(db, 'account.account', { code: '419001', name: 'Category Income', account_type: 'income', company_id: 1 });
