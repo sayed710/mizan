@@ -449,7 +449,10 @@ test('a vendor line in another unit category, expired or not, never blocks a buy
   };
   let { rfq } = confirm(db);
   assert.equal(rfq.state, 'draft', 'the sale confirms and procures');
-  assert.equal(rfq.order_line[0].date_planned, undefined, 'no vendor line applies: the line keeps no planned date');
+  // Odoo purchase_stock: a procured line is expected the day the sale needs it, with or without a vendor line; with
+  // none, no vendor lead days bring the order date earlier.
+  assert.equal(rfq.order_line[0].date_planned, today(), 'no vendor line applies: the line is planned for the sale\'s day');
+  assert.equal(rfq.date_order, today());
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: 4, price: 30, min_qty: 1, delay: 4 }).db;
   const next = confirm(db);
   rfq = next.rfq;
