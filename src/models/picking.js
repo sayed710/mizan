@@ -10,6 +10,7 @@ import {
   applyPackageReservation, applyPackageValidationUpdates, isReusablePackage,
   prepareValidationPackageData, validatePackagesBeforeMove,
 } from './package-ops.js';
+import { lineOwner, sameOwner } from './consignment.js';
 
 const EPS = 1e-8;
 const entered = (l) => l.quantity != null && l.quantity !== '';
@@ -119,19 +120,21 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
   for (const picking of db.records['stock.picking'] ?? []) {
     if (picking.id === exceptPickingId || (picking.company_id ?? 1) !== company || !OPEN_STEPS.includes(picking.state) || !RESERVING.includes(picking.picking_type)) continue;
     const date = picking.scheduled_date || today();
-    for (const line of picking.move_ids ?? []) if (line.product_id === productId && heldQty(picking, line) > 0) demands.push({ qty: heldQty(picking, line), location: line.location_id ?? picking.location_id ?? defaultLocation, place: line.location_id || null, lot: ['lot', 'serial'].includes(product?.tracking) ? line.lot_name : null, packageId: line.package_id || null, date });
+    for (const line of picking.move_ids ?? []) if (line.product_id === productId && heldQty(picking, line) > 0) demands.push({ qty: heldQty(picking, line), location: line.location_id ?? picking.location_id ?? defaultLocation, place: line.location_id || null, lot: ['lot', 'serial'].includes(product?.tracking) ? line.lot_name : null, packageId: line.package_id || null, owner: lineOwner(picking, line), date });
   }
   for (const mo of db.records['mrp.production'] ?? []) {
     if (mo.id === exceptMoId || (mo.company_id ?? 1) !== company || !['confirmed', 'progress'].includes(mo.state) || mo.components_availability !== 'available') continue;
     for (const line of mo.move_raw ?? []) if (line.product_id === productId) demands.push({ qty: Number(line.to_consume) || 0, location: defaultLocation, lot: null, packageId: null, date: today() });
   }
   const deepest = deepestFirst(db, (d) => d.place);
-  demands.sort((a, b) => constraints(b.lot, b.packageId, b.place) - constraints(a.lot, a.packageId, a.place) || deepest(a, b));
+  demands.sort((a, b) => constraints(b.lot, b.packageId, b.place, b.owner) - constraints(a.lot, a.packageId, a.place, a.owner) || deepest(a, b));
   for (const demand of demands) {
     let left = demand.qty;
     for (const q of orderedFor(demand.location)) {
       if (demand.lot && lotNameOf(q.lot_id) !== demand.lot) continue;
       if (demand.packageId && (q.package_id || null) !== demand.packageId) continue;
+      // A held line holds stock of the owner its reservation found, none meaning stock without an owner.
+      if (!sameOwner(q.owner_id, demand.owner)) continue;
       if (!demand.lot && q.lot_id && pastRemoval(db, q.lot_id, demand.date)) continue;
       const take = Math.min(left, Math.max(0, q.quantity - reserved.get(q.id)));
       reserved.set(q.id, reserved.get(q.id) + take); left -= take;
@@ -158,8 +161,12 @@ function procurementAvailable(db, picking, line) {
   return Math.max(0, supplied - delivered);
 }
 
-/** Allocate constrained lines (lot, package, location) first, then unrestricted demand from non-past-removal stock. */
-function pickingShortage(db, picking, moveLines) {
+/**
+ * Allocate constrained lines (lot, package, location, owner) first, then unrestricted demand from non-past-removal stock.
+ * A line without an owner may use anyone's stock, as a reservation would; `strictOwner` (validation) limits it to stock
+ * without an owner, which is what it moves.
+ */
+function pickingShortage(db, picking, moveLines, { strictOwner = false } = {}) {
   const company = picking.company_id ?? getActiveCompany() ?? 1;
   const defaultLocation = defaultStockLocationId(db, company);
   const source = picking.location_id ?? defaultLocation;
@@ -169,12 +176,13 @@ function pickingShortage(db, picking, moveLines) {
     const lotName = ['lot', 'serial'].includes(read(db, 'product', l.product_id)?.tracking) ? l.lot_name : null;
     const package_id = l.package_id || null;
     const location_id = l.location_id || null;
-    const key = `${l.product_id}|${lotName || ''}|${package_id || ''}|${location_id || ''}`;
-    const demand = demands.get(key) ?? { product_id: l.product_id, lot_name: lotName, package_id, location_id, places: location_id ? childLocationIds(db, location_id) : null, qty: 0 };
+    const owner_id = lineOwner(picking, l);
+    const key = `${l.product_id}|${lotName || ''}|${package_id || ''}|${location_id || ''}|${owner_id || ''}`;
+    const demand = demands.get(key) ?? { product_id: l.product_id, lot_name: lotName, package_id, location_id, owner_id, places: location_id ? childLocationIds(db, location_id) : null, qty: 0 };
     demand.qty += Number(l.qty) || 0; demands.set(key, demand);
   }
   const deepest = deepestFirst(db, (d) => d.location_id);
-  const lines = [...demands.values()].sort((a, b) => constraints(b.lot_name, b.package_id, b.location_id) - constraints(a.lot_name, a.package_id, a.location_id) || deepest(a, b));
+  const lines = [...demands.values()].sort((a, b) => constraints(b.lot_name, b.package_id, b.location_id, b.owner_id) - constraints(a.lot_name, a.package_id, a.location_id, a.owner_id) || deepest(a, b));
   const sourcePlaces = childLocationIds(db, source);
   const state = new Map();
   const stateFor = (productId) => {
@@ -192,6 +200,7 @@ function pickingShortage(db, picking, moveLines) {
         lotName: q.lot_id ? (read(db, 'stock.lot', q.lot_id)?.name ?? null) : null,
         packageId: q.package_id || null,
         locationId: q.location_id,
+        ownerId: q.owner_id || null,
         past: q.lot_id ? pastRemoval(db, q.lot_id, date) : false,
         free: Math.max(0, q.quantity - (reserved.get(q.id) || 0)),
       }));
@@ -212,6 +221,7 @@ function pickingShortage(db, picking, moveLines) {
       for (const b of line.places ? [...st.buckets].sort(ownFirst(line.location_id, (x) => x.locationId)) : st.buckets) {
         if (line.lot_name ? b.lotName !== line.lot_name : b.past) continue;
         if (line.package_id && b.packageId !== line.package_id) continue;
+        if ((line.owner_id || strictOwner) && !sameOwner(b.ownerId, line.owner_id)) continue;
         if (line.places && !line.places.has(b.locationId)) continue;
         const used = Math.min(left, b.free);
         b.free -= used;
@@ -252,6 +262,8 @@ function splitReservedLine(line, chunks, isSerial) {
     };
     if (c.packageId) out.package_id = c.packageId;
     else if ('package_id' in out) delete out.package_id;
+    if (c.ownerId) out.owner_id = c.ownerId;
+    else if ('owner_id' in out) delete out.owner_id;
     return out;
   });
 }
@@ -265,13 +277,14 @@ export function releasePlaces(lines) {
   const out = [];
   const byKey = new Map();
   for (const l of lines) {
-    const { location_id, ...line } = l;
+    // The owner a reservation found goes with the place: the next reservation looks again (Odoo drops the move lines).
+    const { location_id, owner_id, ...line } = l;
     if (line.quantity != null && line.quantity !== '') { out.push(l); continue; }
     const { qty, ...rest } = line;
     const key = JSON.stringify(Object.entries(rest).filter(([, v]) => v != null && v !== '').sort(([a], [b]) => (a < b ? -1 : 1)));
-    const at = location_id ? byKey.get(key) : undefined;
+    const at = location_id || owner_id ? byKey.get(key) : undefined;
     if (at !== undefined) { out[at] = { ...out[at], qty: (Number(out[at].qty) || 0) + (Number(qty) || 0) }; continue; }
-    if (location_id) byKey.set(key, out.length);
+    if (location_id || owner_id) byKey.set(key, out.length);
     out.push(line);
   }
   return out;
@@ -300,7 +313,7 @@ function freeStock(db, picking, productId, { company, source, sourcePlaces }) {
 }
 
 /** Where up to `want` of a line can come from, best place first; the stock is taken from `stock`. */
-function takeStock(db, stock, line, want, { tracked, assignLots, sourcePlaces, date, lotNameOf }) {
+function takeStock(db, stock, line, want, { tracked, assignLots, sourcePlaces, date, lotNameOf, picking }) {
   if (stock.ordered === undefined) {
     const qty = tracked && line.lot_name ? 0 : Math.min(want, stock.loose);
     stock.loose -= qty;
@@ -308,6 +321,7 @@ function takeStock(db, stock, line, want, { tracked, assignLots, sourcePlaces, d
   }
   const wantLot = tracked && line.lot_name ? line.lot_name : null;
   const wantPkg = line.package_id || null;
+  const wantOwner = lineOwner(picking, line);
   const wantPlaces = line.location_id ? childLocationIds(db, line.location_id) : null;
   const chunks = [];
   let left = want;
@@ -315,6 +329,8 @@ function takeStock(db, stock, line, want, { tracked, assignLots, sourcePlaces, d
     if (left <= EPS) break;
     if (wantLot && lotNameOf(q.lot_id) !== wantLot) continue;
     if (wantPkg && (q.package_id || null) !== wantPkg) continue;
+    // Odoo's reservation gathers any owner's stock unless the line names one (stock.quant _get_gather_domain).
+    if (wantOwner && !sameOwner(q.owner_id, wantOwner)) continue;
     if (wantPlaces && !wantPlaces.has(q.location_id)) continue;
     if (!wantLot && q.lot_id && pastRemoval(db, q.lot_id, date)) continue;
     const take = Math.min(left, stock.free.get(q.id) || 0);
@@ -323,15 +339,15 @@ function takeStock(db, stock, line, want, { tracked, assignLots, sourcePlaces, d
     left -= take;
     const chunk = { qty: take, lotName: tracked && assignLots ? (wantLot ?? lotNameOf(q.lot_id)) : null, packageId: q.package_id || null,
       // A source without shelves needs no place on its lines: all its stock is in one location.
-      locationId: sourcePlaces.size > 1 ? q.location_id : null };
+      locationId: sourcePlaces.size > 1 ? q.location_id : null, ownerId: q.owner_id || null };
     const prev = chunks.at(-1);
-    if (prev && prev.lotName === chunk.lotName && prev.packageId === chunk.packageId && prev.locationId === chunk.locationId) prev.qty += take;
+    if (prev && prev.lotName === chunk.lotName && prev.packageId === chunk.packageId && prev.locationId === chunk.locationId && prev.ownerId === chunk.ownerId) prev.qty += take;
     else chunks.push(chunk);
   }
   return chunks;
 }
 
-const placed = (chunks) => chunks.length > 1 || chunks.some((c) => c.lotName || c.packageId || c.locationId);
+const placed = (chunks) => chunks.length > 1 || chunks.some((c) => c.lotName || c.packageId || c.locationId || c.ownerId);
 export const typedDone = (l) => entered(l) && !autoQuantity(l);
 const unmarked = ({ auto_qty: _held, ...l }) => l;
 
@@ -342,7 +358,7 @@ function partlyReserved(line, chunks, isSerial) {
   const held = (l) => ({ ...l, quantity: Number(l.qty) || 0, auto_qty: Number(l.qty) || 0 });
   // The line keeps its whole demand when the stock found is where (and the lot) the line already asks for.
   const [only] = chunks;
-  const asAsked = chunks.length === 1 && (only.lotName || null) === (line.lot_name || null) && (only.packageId || null) === (line.package_id || null) && (only.locationId || null) === (line.location_id || null);
+  const asAsked = chunks.length === 1 && (only.lotName || null) === (line.lot_name || null) && (only.packageId || null) === (line.package_id || null) && (only.locationId || null) === (line.location_id || null) && sameOwner(only.ownerId, line.owner_id);
   if (asAsked || !placed(chunks)) return [{ ...line, quantity: found, auto_qty: found }];
   return [...splitReservedLine(line, chunks, isSerial).map(held), ...(rest > EPS ? [{ ...line, quantity: 0, auto_qty: 0, qty: rest }] : [])];
 }
@@ -381,10 +397,10 @@ export function reserveMoveLines(db, picking) {
   const assignLots = !(type && !type.use_existing_lots && !picking.return_of);
   const company = picking.company_id ?? getActiveCompany() ?? 1;
   const source = picking.location_id ?? defaultStockLocationId(db, company);
-  const where = { company, source, sourcePlaces: childLocationIds(db, source), date: picking.scheduled_date || today(), lotNameOf: lotNameLookup(db), assignLots };
+  const where = { company, source, sourcePlaces: childLocationIds(db, source), date: picking.scheduled_date || today(), lotNameOf: lotNameLookup(db), assignLots, picking };
   const deepest = deepestFirst(db, ({ l }) => l.location_id);
   const goods = lines.map((l, i) => ({ l, i, tracked: ['lot', 'serial'].includes(read(db, 'product', l.product_id)?.tracking) })).filter(({ l }) => isGoods(db, l) && Number(l.qty) > 0);
-  const fixed = ({ l, tracked }) => (tracked && l.lot_name) || l.package_id || l.location_id;
+  const fixed = ({ l, tracked }) => (tracked && l.lot_name) || l.package_id || l.location_id || lineOwner(picking, l);
   const found = new Map();
   const stocks = new Map();
   const supplies = new Map();
@@ -486,7 +502,8 @@ export const arrivedWith = (picking, lines) => lines.map((l) => ({ product_id: l
 export function validatePicking(db, picking, { backorder, apply, date = today() }) {
   if (!['ready', 'waiting', 'draft'].includes(picking.state)) throw new Error('This transfer is already processed');
   const lines = picking.move_ids ?? [];
-  const done = lines.map((l) => ({ ...l, qty: doneQty(l) })).filter((l) => l.qty > 0);
+  // Assign Owner goes on every line done (Odoo stock.picking _action_done writes it on the move lines).
+  const done = lines.map((l) => ({ ...l, qty: doneQty(l), ...(picking.owner_id ? { owner_id: picking.owner_id } : {}) })).filter((l) => l.qty > 0);
   if (!done.length) throw new Error('Set the quantities done before validating (or cancel the transfer)');
   if (lines.some((l) => doneQty(l) < 0)) throw new Error('Quantities cannot be negative');
   if (done.some((l) => l.qty > procurementAvailable(db, picking, l) + 1e-8)) throw new Error('The order replenishment must be received or produced before delivery');
@@ -499,7 +516,7 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
   const sign = picking.picking_type === 'incoming' ? 1 : picking.picking_type === 'outgoing' ? -1 : 0;
   // Stock reserved for other transfers or manufacturing orders cannot be shipped by this one.
   if (sign < 0 || picking.picking_type === 'internal') {
-    const { short } = pickingShortage(db, picking, done);
+    const { short } = pickingShortage(db, picking, done, { strictOwner: true });
     if (short && short.lot_name && ['lot', 'serial'].includes(read(db, 'product', short.product_id)?.tracking) && !(db.records['stock.lot'] ?? []).some((lot) => lot.name === short.lot_name && lot.product_id === short.product_id && (lot.company_id ?? 1) === (picking.company_id ?? 1))) throw new Error(`Lot ${short.lot_name} is not in stock`);
     if (short?.location_id) throw new Error(`Not enough free stock for ${read(db, 'product', short.product_id)?.name ?? 'a product'} in ${read(db, 'stock.location', short.location_id)?.name ?? 'its location'}: use Unreserve and Check Availability to take it from other locations`);
     if (short) throw new Error(`Not enough free stock for ${read(db, 'product', short.product_id)?.name ?? 'a product'}: the rest is reserved for other operations`);
@@ -530,6 +547,7 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
       partner_id: picking.partner_id ?? null, origin: picking.origin ?? '', scheduled_date: scheduled ?? date,
       sale_id: picking.sale_id ?? null, purchase_id: picking.purchase_id ?? null, carrier_id: picking.carrier_id ?? null,
       location_id: picking.location_id ?? null, location_dest_id: picking.location_dest_id ?? null, backorder_id: picking.id, return_of: picking.return_of ?? null, user_id: null, ...(picking.date_deadline ? { date_deadline: picking.date_deadline } : {}), move_ids: rest, state: 'draft',
+      ...(picking.owner_id ? { owner_id: picking.owner_id } : {}),
     });
     const createdBo = read(res.db, 'stock.picking', res.id);
     const boMethod = effectivePickingType(res.db, createdBo)?.reservation_method ?? 'at_confirm';
@@ -583,6 +601,8 @@ export function buildReturnSpec(db, picking, { excludePickingId = null, allowEmp
     return {
       product_id: l.product_id, qty, lot_name: l.lot_name ?? '', lot_id: l.lot_id ?? null,
       ...(held ? { package_id: l.result_package_id } : {}),
+      // Goods owned by another partner go back as theirs.
+      ...(l.owner_id ? { owner_id: l.owner_id } : {}),
       ...(destInternal && lineSource !== picking.location_dest_id ? { location_id: lineSource } : {}),
       ...(Number.isInteger(l.so_line) ? { so_line: l.so_line } : {}),
       ...(Number.isInteger(l.po_line) ? { po_line: l.po_line } : {}),
@@ -601,6 +621,8 @@ export function createReturnDraft(db, picking, { zero = false } = {}) {
     company_id: picking.company_id ?? 1, picking_type: type, partner_id: picking.partner_id ?? null, origin: `Return of ${picking.name}`, scheduled_date: today(),
     location_id: picking.location_dest_id ?? null, location_dest_id: picking.location_id ?? null, return_of: picking.id, user_id: null,
     sale_id: picking.sale_id ?? null, purchase_id: picking.purchase_id ?? null, move_ids: lines, state: 'draft',
+    // Odoo copies the transfer into its return, Assign Owner included.
+    ...(picking.owner_id ? { owner_id: picking.owner_id } : {}),
   });
 }
 

@@ -75,6 +75,10 @@ export function InventorySection({ db, company, readOnly, onWriteCompany, onErro
               onChange={(e) => toggleFeature('group_lot_on_delivery_slip', e.target.checked)} />
           </SettingRow>
         )}
+        <SettingRow id="group_stock_tracking_owner" label="Consignment" description="Set owner on stored products">
+          <input id="group_stock_tracking_owner" type="checkbox" checked={inventoryFeature(db, 'group_stock_tracking_owner')} disabled={readOnly}
+            onChange={(e) => toggleFeature('group_stock_tracking_owner', e.target.checked)} />
+        </SettingRow>
       </div>
       <div className="settings-block" data-block="inventory_warehouse">
         <h3>{t('Warehouse')}</h3>

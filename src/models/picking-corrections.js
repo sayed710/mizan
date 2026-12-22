@@ -84,7 +84,7 @@ function splitCopyVals(src, move_ids, extra = {}) {
   return {
     company_id: src.company_id ?? 1, picking_type: src.picking_type,
     ...opt('picking_type_id'), ...opt('warehouse_id'), ...opt('move_type'), ...opt('priority'),
-    ...opt('manual_scheduled_date'), ...opt('date_deadline'), ...opt('orderpoint_id'), ...opt('repair_id'),
+    ...opt('manual_scheduled_date'), ...opt('date_deadline'), ...opt('orderpoint_id'), ...opt('repair_id'), ...opt('owner_id'),
     ...(src.warehouse_route ? { warehouse_route: true } : {}),
     partner_id: src.partner_id ?? null, origin: src.origin ?? '', scheduled_date: src.scheduled_date ?? today(),
     sale_id: src.sale_id ?? null, purchase_id: src.purchase_id ?? null, carrier_id: src.carrier_id ?? null,

@@ -14,6 +14,7 @@ import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-loc
 import { isPeriodicValuation } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
 import { quantContainerGuard } from './package-tree.js';
+import { CONSIGNMENT_OFF, consigned, consignmentOn, lineOwner, ownerError, sameOwner } from './consignment.js';
 
 const companyOf = (db) => getActiveCompany() ?? db.settings?.current_company_id ?? 1;
 const records = (db, model) => db.records[model] ?? [];
@@ -26,17 +27,17 @@ function defaultLocation(db, company) {
 }
 
 /**
- * Add `delta` to the quant of a product, place, lot and package. Goods coming in date it as Odoo's _update_available_quantity:
+ * Add `delta` to the quant of a product, place, lot, package and owner. Goods coming in date it as Odoo's _update_available_quantity:
  * the oldest of what is there and what comes (`arrival`, for goods moved from another place), else a new arrival.
  */
-function change(db, product_id, location_id, lot_id, company_id, delta, package_id = null, arrival = null) {
+function change(db, product_id, location_id, lot_id, company_id, delta, package_id = null, arrival = null, owner_id = null) {
   const pkgId = package_id || null;
-  const q = companyRows(db, 'stock.quant', company_id).find((r) => r.product_id === product_id && r.location_id === location_id && (r.lot_id || null) === (lot_id || null) && (r.package_id || null) === pkgId);
+  const q = companyRows(db, 'stock.quant', company_id).find((r) => r.product_id === product_id && r.location_id === location_id && (r.lot_id || null) === (lot_id || null) && (r.package_id || null) === pkgId && sameOwner(r.owner_id, owner_id));
   const known = [...(q && q.quantity > EPS ? [arrivalOrder(q)] : []), ...(arrival != null ? [arrival] : [])];
   const dated = delta > 0 ? { arrival_order: known.length ? Math.min(...known)
     : records(db, 'stock.quant').reduce((last, r) => (r.product_id === product_id ? Math.max(last, arrivalOrder(r)) : last), 0) + 1 } : {};
   return q ? write(db, 'stock.quant', q.id, { quantity: q.quantity + delta, ...dated })
-    : create(db, 'stock.quant', { product_id, location_id, lot_id: lot_id || null, package_id: pkgId, company_id, quantity: delta, ...dated }).db;
+    : create(db, 'stock.quant', { product_id, location_id, lot_id: lot_id || null, package_id: pkgId, ...(owner_id ? { owner_id } : {}), company_id, quantity: delta, ...dated }).db;
 }
 
 /** One-time upgrade: preserve located done-move history and allocate unlocated legacy opening stock. */
@@ -74,7 +75,8 @@ export function ensureQuants(db, productIds) {
 
 /**
  * Quantity primitive for valuation, manufacturing, rentals and legacy callers. Goods leave the location itself first, then
- * the shelves below it.
+ * the shelves below it. A line's `owner_id` names whose stock moves; without one only stock without an owner moves
+ * (Odoo gathers the quants of a done move line strictly on its owner).
  */
 export function moveQuantStock(db, lines, sign) {
   let next = ensureQuants(db, lines.map((l) => l.product_id));
@@ -98,15 +100,16 @@ export function moveQuantStock(db, lines, sign) {
       if ((pkg.company_id ?? 1) !== company) throw new Error('Package must belong to the same company');
     }
     const delta = sign * Number(l.qty || 0);
+    const owner = l.owner_id || null;
     const places = delta < 0
       ? new Set([...childLocationIds(next, loc.id)].filter((id) => id === loc.id || read(next, 'stock.location', id)?.usage !== 'transit'))
       : new Set([loc.id]);
     if (delta >= 0 || pkgId) {
-      const q = companyRows(next, 'stock.quant', company).find((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (r.package_id || null) === pkgId);
+      const q = companyRows(next, 'stock.quant', company).find((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (r.package_id || null) === pkgId && sameOwner(r.owner_id, owner));
       if (delta < 0 && (Number(q?.quantity) || 0) + delta < -1e-8) throw new Error('Not enough stock at the source location');
-      next = change(next, p.id, q?.location_id ?? loc.id, lot, company, delta, pkgId, l.arrival_order ?? null);
+      next = change(next, p.id, q?.location_id ?? loc.id, lot, company, delta, pkgId, l.arrival_order ?? null, owner);
     } else {
-      const candidates = companyRows(next, 'stock.quant', company).filter((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && (Number(r.quantity) || 0) > EPS);
+      const candidates = companyRows(next, 'stock.quant', company).filter((r) => r.product_id === p.id && places.has(r.location_id) && (r.lot_id || null) === (lot || null) && sameOwner(r.owner_id, owner) && (Number(r.quantity) || 0) > EPS);
       const totalAvail = candidates.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
       const need = -delta;
       if (totalAvail + EPS < need) throw new Error('Not enough stock at the source location');
@@ -117,7 +120,7 @@ export function moveQuantStock(db, lines, sign) {
       for (const cand of nearest) {
         const take = Math.min(left, Number(cand.quantity) || 0);
         if (take <= EPS) continue;
-        next = change(next, p.id, cand.location_id, lot, company, -take, cand.package_id || null);
+        next = change(next, p.id, cand.location_id, lot, company, -take, cand.package_id || null, null, owner);
         left -= take;
         if (left <= EPS) break;
       }
@@ -143,8 +146,8 @@ export function transferQuants(db, picking) {
     const product = read(next, 'product', line.product_id);
     checkTrackedLine(product, line);
     const before = ensureQuants(next, [line.product_id]);
-    next = moveQuantStock(before, [{ ...line, package_id: line.package_id || null, location_id: line.location_id ?? picking.location_id, company_id: picking.company_id }], -1);
-    moves.push({ ...line, arrival_order: takenArrival(before, next, line.product_id) });
+    next = moveQuantStock(before, [{ ...line, owner_id: lineOwner(picking, line), package_id: line.package_id || null, location_id: line.location_id ?? picking.location_id, company_id: picking.company_id }], -1);
+    moves.push({ ...line, owner_id: lineOwner(picking, line), arrival_order: takenArrival(before, next, line.product_id) });
   }
   for (const line of moves) {
     next = moveQuantStock(next, [{ ...line, package_id: line.result_package_id || null, location_id: lineDestination(picking, line), company_id: picking.company_id }], 1);
@@ -253,15 +256,20 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
             // syncStockValuation.js recognises a count's own transfer by this origin; the reason goes on the valuation.
             origin: 'Physical Inventory', company_id: q.company_id,
             location_id: difference > 0 ? adjustment.id : q.location_id, location_dest_id: difference > 0 ? q.location_id : adjustment.id,
-            move_ids: [{ product_id: q.product_id, qty: Math.abs(difference), lot_name: lot?.name || '', ...(difference > 0 ? { result_package_id: q.package_id || null } : { package_id: q.package_id || null }) }] });
+            move_ids: [{ product_id: q.product_id, qty: Math.abs(difference), lot_name: lot?.name || '', ...(q.owner_id ? { owner_id: q.owner_id } : {}), ...(difference > 0 ? { result_package_id: q.package_id || null } : { package_id: q.package_id || null }) }] });
           next = applyLots(move.db, read(move.db, 'stock.picking', move.id), Math.sign(difference));
-          // The valuation is dated on the accounting date; the count keeps its own sequence number once the reason is booked.
-          const count = startCount(next, { productIds: [q.product_id], date: accounted || date });
-          const p = read(count.db, 'product', q.product_id);
-          const number = read(count.db, 'stock.inventory.count', count.id).name;
-          next = write(count.db, 'stock.inventory.count', count.id, { name: reference, line_ids: [{ product_id: p.id, theoretical_qty: p.qty_available, counted_qty: p.qty_available + difference }] });
-          next = applyCount(next, count.id, { stockLine: { location_id: q.location_id, lot_id: q.lot_id, package_id: q.package_id || null, company_id: q.company_id }, pickingId: move.id, movedOn: date });
-          next = write(next, 'stock.inventory.count', count.id, { name: number, ...(sheetId ? { sheet_id: sheetId } : {}) });
+          if (consigned(next, q.owner_id, q.company_id)) {
+            // Odoo: the inventory move of stock owned by another partner keeps its owner and is not valued (stock_account).
+            next = moveQuantStock(next, [{ product_id: q.product_id, qty: Math.abs(difference), location_id: q.location_id, lot_id: q.lot_id || null, package_id: q.package_id || null, owner_id: q.owner_id, company_id: q.company_id }], Math.sign(difference));
+          } else {
+            // The valuation is dated on the accounting date; the count keeps its own sequence number once the reason is booked.
+            const count = startCount(next, { productIds: [q.product_id], date: accounted || date });
+            const p = read(count.db, 'product', q.product_id);
+            const number = read(count.db, 'stock.inventory.count', count.id).name;
+            next = write(count.db, 'stock.inventory.count', count.id, { name: reference, line_ids: [{ product_id: p.id, theoretical_qty: p.qty_available, counted_qty: p.qty_available + difference }] });
+            next = applyCount(next, count.id, { stockLine: { location_id: q.location_id, lot_id: q.lot_id, package_id: q.package_id || null, owner_id: q.owner_id || null, company_id: q.company_id }, pickingId: move.id, movedOn: date });
+            next = write(next, 'stock.inventory.count', count.id, { name: number, ...(sheetId ? { sheet_id: sheetId } : {}) });
+          }
         }
         if (q.location_id && !updatedLocs.has(q.location_id)) {
           const loc = read(next, 'stock.location', q.location_id);
@@ -297,6 +305,7 @@ function quickCountResolution(db, productId, company) {
   const ensured = ensureQuants(db, [productId]);
   const quants = companyRows(ensured, 'stock.quant', company).filter((q) => q.product_id === productId);
   if (quants.some((q) => q.inventory_quantity_set)) return { error: 'This product already has a count to apply in Physical Inventory' };
+  if (quants.some((q) => q.owner_id && Math.abs(q.quantity) > EPS)) return { error: 'Count this product per location in Physical Inventory' };
   const stocked = quants.filter((q) => Math.abs(q.quantity) > EPS);
   if (stocked.length > 1) return { error: 'Count this product per location in Physical Inventory' };
   if (stocked.length === 1) {
@@ -404,6 +413,13 @@ export const quantModels = {
         hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.package_id,
         hideColumnWhen: (db, recs) => !inventoryFeature(db, 'group_stock_tracking_lot') && !(recs ?? []).some((r) => r?.package_id),
       },
+      // Odoo stock.quant owner_id (Consignment): whose goods these are; stock owned by another partner is not valued.
+      owner_id: {
+        ...relation('res.partner', 'Owner'),
+        hideWhen: (r, db) => !consignmentOn(db) && !r?.owner_id,
+        hideColumnWhen: (db, recs) => !consignmentOn(db) && !(recs ?? []).some((r) => r?.owner_id),
+        groupByWhen: (db) => consignmentOn(db),
+      },
       quantity: { type: 'float', label: 'On Hand', readonly: true },
       reserved_quantity: { type: 'float', label: 'Reserved Quantity', readonly: true, compute: (q, db) => reserved(db, q) },
       available_quantity: { type: 'float', label: 'Available Quantity', compute: (q, db) => q.quantity - reserved(db, q) },
@@ -445,8 +461,12 @@ export const quantModels = {
       const lot = read(db, 'stock.lot', q.lot_id);
       if (q.lot_id && (!lot || lot.product_id !== q.product_id || (lot.company_id ?? 1) !== q.company_id)) return 'Select a lot for this product and company';
       if (q.user_id && !companyRows(db, 'hr.employee', q.company_id).some((u) => u.id === q.user_id)) return 'Select an existing counter';
-      if (records(db, 'stock.quant').some((r) => r.id !== q.id && (r.company_id ?? 1) === (q.company_id ?? 1) && r.product_id === q.product_id && r.location_id === q.location_id && (r.lot_id || null) === (q.lot_id || null) && (r.package_id || null) === (q.package_id || null))) return 'A quant already exists for this product, location, lot and package';
-      if (before && (['product_id', 'location_id', 'lot_id', 'company_id'].some((k) => before[k] !== q[k]) || (before.package_id || null) !== (q.package_id || null))) return 'Quant identity cannot change';
+      if (records(db, 'stock.quant').some((r) => r.id !== q.id && (r.company_id ?? 1) === (q.company_id ?? 1) && r.product_id === q.product_id && r.location_id === q.location_id && (r.lot_id || null) === (q.lot_id || null) && (r.package_id || null) === (q.package_id || null) && sameOwner(r.owner_id, q.owner_id))) return 'A quant already exists for this product, location, lot and package';
+      // The owner decides whether the stock is valued, so it is part of the quant's identity like its place and lot.
+      if (before && (['product_id', 'location_id', 'lot_id', 'company_id'].some((k) => before[k] !== q[k]) || (before.package_id || null) !== (q.package_id || null) || !sameOwner(before.owner_id, q.owner_id))) return 'Quant identity cannot change';
+      const badOwner = ownerError(db, q.owner_id);
+      if (badOwner) return badOwner;
+      if (!before && q.owner_id && !consignmentOn(db)) return CONSIGNMENT_OFF;
       if (q.package_id) {
         const pkg = read(db, 'stock.quant.package', q.package_id);
         // An emptied quant may outlive its deleted package.
@@ -494,9 +514,9 @@ export const quantModels = {
     protectDelete: () => 'Quants are maintained by stock movements',
     invariant: (db, q) => Math.abs(records(db, 'stock.quant').filter((r) => r.product_id === q.product_id).reduce((s, r) => s + r.quantity, 0)
       - Number(read(db, 'product', q.product_id)?.qty_available || 0)) > 1e-8 ? 'Quants must match the product on-hand quantity' : null,
-    list: ['product_id', 'location_id', 'lot_id', 'package_id', 'quantity', 'inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date'],
+    list: ['product_id', 'location_id', 'lot_id', 'package_id', 'owner_id', 'quantity', 'inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'user_id', 'accounting_date'],
     editableList: ['inventory_quantity', 'inventory_date', 'user_id', 'accounting_date'],
-    groupBys: ['location_id', 'product_id', 'package_id'],
+    groupBys: ['location_id', 'product_id', 'package_id', 'owner_id'],
     filters: [[{ id: 'to_count', label: 'To Count', fn: (q) => !!q.inventory_date && q.inventory_date <= today() }], [{ id: 'to_apply', label: 'To Apply', fn: (q) => !!q.inventory_quantity_set }]],
     listActions: [
       {
@@ -513,7 +533,7 @@ export const quantModels = {
       { label: 'Clear', wizard: () => resetWarning(), run: (db, ids) => clearInventory(db, ids) },
       { label: 'Request a count', run: (db, ids, options) => requestCount(db, ids, options) },
     ],
-    form: { title: 'name', groups: [['product_id', 'location_id', 'lot_id', 'package_id'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'last_count_date', 'user_id', 'accounting_date']], buttons: [
+    form: { title: 'name', groups: [['product_id', 'location_id', 'lot_id', 'package_id', 'owner_id'], ['quantity', 'reserved_quantity', 'available_quantity'], ['inventory_quantity', 'inventory_diff_quantity', 'inventory_date', 'last_count_date', 'user_id', 'accounting_date']], buttons: [
       // A row's Apply takes no reason (Odoo action_apply_inventory); it asks only when stock moved since the count.
       { label: 'Apply', wizard: (db, q) => (isOutdated(read(db, 'stock.quant', q.id) ?? q) ? { title: 'Conflict in Inventory Adjustment', fields: conflictFields(db, [read(db, 'stock.quant', q.id) ?? q]) } : null),
         run: (db, q, values) => ({ db: applyInventory(db, [q.id], { conflict: values && !Array.isArray(values) ? values.conflict || undefined : undefined }) }) },

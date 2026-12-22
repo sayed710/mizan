@@ -11,6 +11,7 @@ import { convert, uomForLegacy } from './uom.js';
 import { resolveStockAccount, stockAccount } from './stock-accounts.js';
 import { defaultStockLocationId, inventoryAdjustmentLocation } from './stock-location.js';
 import { lineDestination } from './putaway.js';
+import { valuedQuant } from './consignment.js';
 import {
   correctLotValuatedMethodChange, lotStockQuantity, lotValuatedSwitchGuard as lotSwitchGuard,
   openingLotPlans, resolveLotId, revalueLotCostChange as revalueLotCost, revalueLotValuatedProduct,
@@ -36,10 +37,11 @@ export function writeCost(db, productId, cost) {
 const layers = (db, id, company = companyOf(db), lotId = null) => (db.records['stock.valuation.layer'] ?? []).filter((l) => l.product_id === id && (company === 'all' || (l.company_id ?? 1) === company) && (lotId == null || l.lot_id === lotId));
 const quantity = (ls) => ls.reduce((s, l) => s + l.quantity, 0);
 const valueOf = (ls) => round(ls.reduce((s, l) => s + l.value, 0));
-// Product totals are shared across companies; scoped valuation must consume only that company's stock.
+// Product totals are shared across companies; scoped valuation must consume only that company's stock. Stock owned by
+// another partner (consignment) is on hand but never valued (stock_account qty_available with owners [False, company]).
 export const stockQuantity = (db, p, company = companyOf(db)) => {
   const qs = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === p.id);
-  if (qs.length) return (company === 'all' ? qs : qs.filter((q) => (q.company_id ?? 1) === company)).reduce((s, q) => s + q.quantity, 0);
+  if (qs.length) return (company === 'all' ? qs : qs.filter((q) => (q.company_id ?? 1) === company)).filter((q) => valuedQuant(db, q)).reduce((s, q) => s + q.quantity, 0);
   // Unlocated legacy stock is attributed in the same way as ensureQuants.
   return (company === 'all' || (p.company_id || 1) === company) ? Number(p.qty_available) || 0 : 0;
 };
@@ -725,7 +727,7 @@ export function valuationReport(db, {
   if (allowedLocIds) {
     quantsByProduct = new Map();
     for (const q of db.records['stock.quant'] ?? []) {
-      if (!allowedLocIds.has(q.location_id)) continue;
+      if (!allowedLocIds.has(q.location_id) || !valuedQuant(db, q)) continue;
       const cId = q.company_id ?? 1;
       if (comp !== 'all' && cId !== comp) continue;
       let compMap = quantsByProduct.get(q.product_id);
@@ -886,7 +888,7 @@ export function valuationProductLayers(db, productId, {
   if (!allowedLocIds) return dateFiltered;
 
   const productQuants = (db.records['stock.quant'] ?? []).filter(
-    (q) => q.product_id === id && (comp === 'all' || (q.company_id ?? 1) === comp) && Math.abs(q.quantity || 0) > 1e-8,
+    (q) => q.product_id === id && (comp === 'all' || (q.company_id ?? 1) === comp) && Math.abs(q.quantity || 0) > 1e-8 && valuedQuant(db, q),
   );
   const allStockInScope = productQuants.length > 0 && productQuants.every((q) => allowedLocIds.has(q.location_id));
 

@@ -11,6 +11,7 @@ import {
 import { productProperty } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
 import { transferQuants } from './quant.js';
+import { CONSIGNED_CORRECTION, consigned, lineOwner } from './consignment.js';
 import { moveStock } from './sales.js';
 import { defaultStockLocationId } from './stock-location.js';
 import {
@@ -252,6 +253,8 @@ export function correctDoneQuantities(db, picking, quantities, { date = today() 
     const lines = r.move_ids ?? [];
     const changes = validateLineQuantities(db, lines, quantities);
     checkChangesAllowed(db, r, lines, changes);
+    // Mizan corrects receipts and deliveries through their valuation; goods owned by another partner have none.
+    if (r.picking_type !== 'internal' && changes.some((c) => consigned(db, lineOwner(r, c.move), compId))) throw new Error(CONSIGNED_CORRECTION);
     let next = db;
     for (const change of changes) {
       const p = change.product;

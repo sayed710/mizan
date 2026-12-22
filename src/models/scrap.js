@@ -54,7 +54,8 @@ function availableAtLocation(db, product, source, lot, company) {
   }
   const places = childLocationIds(db, source);
   return quants
-    .filter((q) => (q.company_id ?? 1) === company && places.has(q.location_id) && (!lot || q.lot_id === lot.id))
+    // A scrap writes off the company's own goods (Mizan has no scrap owner): stock owned by a partner is not counted.
+    .filter((q) => (q.company_id ?? 1) === company && places.has(q.location_id) && (!lot || q.lot_id === lot.id) && !q.owner_id)
     .reduce((sum, q) => sum + (Number(q.quantity) || 0), 0);
 }
 

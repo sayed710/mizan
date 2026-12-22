@@ -51,8 +51,9 @@ export function unpackPackageTree(db, pkg, assertAccess) {
   const company = pkg.company_id ?? 1;
   for (const q of directQuants) {
     const qty = Number(q.quantity) || 0;
-    next = moveQuantStock(next, [{ product_id: q.product_id, location_id: q.location_id, lot_id: q.lot_id || null, package_id: pkg.id, company_id: q.company_id ?? company, qty }], -1);
-    next = moveQuantStock(next, [{ product_id: q.product_id, location_id: q.location_id, lot_id: q.lot_id || null, package_id: null, company_id: q.company_id ?? company, qty, arrival_order: arrivalOrder(q) }], 1);
+    const owner_id = q.owner_id || null;
+    next = moveQuantStock(next, [{ product_id: q.product_id, location_id: q.location_id, lot_id: q.lot_id || null, package_id: pkg.id, owner_id, company_id: q.company_id ?? company, qty }], -1);
+    next = moveQuantStock(next, [{ product_id: q.product_id, location_id: q.location_id, lot_id: q.lot_id || null, package_id: null, owner_id, company_id: q.company_id ?? company, qty, arrival_order: arrivalOrder(q) }], 1);
   }
   return next;
 }
@@ -81,7 +82,7 @@ export function movePackageTree(db, pkg, locationDestId, assertAccess, validateP
   const move_ids = qs.map((q) => ({
     product_id: q.product_id, qty: q.quantity, quantity: q.quantity,
     lot_id: q.lot_id || null, lot_name: q.lot_id ? (read(next, 'stock.lot', q.lot_id)?.name ?? '') : '',
-    package_id: q.package_id, result_package_id: q.package_id,
+    package_id: q.package_id, result_package_id: q.package_id, ...(q.owner_id ? { owner_id: q.owner_id } : {}),
   }));
   const created = create(next, 'stock.picking', {
     company_id: company, picking_type: 'internal', location_id: srcLocId, location_dest_id: dest.id,

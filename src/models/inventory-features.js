@@ -9,6 +9,7 @@ export const INVENTORY_FEATURE_DEFAULTS = {
   group_lot_on_delivery_slip: false,
   group_stock_multi_locations: true,
   group_stock_adv_location: true,
+  group_stock_tracking_owner: false,
 };
 
 export const INVENTORY_FEATURE_KEYS = Object.keys(INVENTORY_FEATURE_DEFAULTS);

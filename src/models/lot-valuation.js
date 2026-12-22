@@ -3,6 +3,7 @@ import { create, read, write } from '../orm.js';
 import { allocateCents, findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
 import { today } from './common.js';
 import { productProperty } from './productconfig-helpers.js';
+import { valuedQuant } from './consignment.js';
 
 // Cost writes made by valuation itself (receipts, deliveries, counts, switching, product cost edits) follow the
 // stock value already; only an edit of stock.lot.cost from outside revalues that lot.
@@ -73,7 +74,7 @@ export function resolveLotId(db, p, options = {}, company = 1) {
 export function lotStockQuantity(db, p, company, lotId) {
   const qs = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === p.id);
   if (qs.length) {
-    return qs.filter((q) => (q.company_id ?? 1) === company && (q.lot_id ?? null) === lotId)
+    return qs.filter((q) => (q.company_id ?? 1) === company && (q.lot_id ?? null) === lotId && valuedQuant(db, q))
       .reduce((s, q) => s + (Number(q.quantity) || 0), 0);
   }
   const lot = lotId ? read(db, 'stock.lot', lotId) : null;
@@ -85,7 +86,7 @@ export function openingLotPlans(db, p, company) {
   const qs = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === p.id);
   const byLot = new Map();
   if (qs.length) {
-    const compQs = qs.filter((q) => (q.company_id ?? 1) === company);
+    const compQs = qs.filter((q) => (q.company_id ?? 1) === company && valuedQuant(db, q));
     if (compQs.some((q) => !q.lot_id && Math.abs(Number(q.quantity) || 0) > 1e-8)) {
       throw new Error('Opening stock of a lot-valued product requires a lot on every unit');
     }
