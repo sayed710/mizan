@@ -384,10 +384,8 @@ export const lotExpiryModels = {
             try { return seq ? peekSequence(seq) : ''; } catch { return ''; }
           },
         },
-        // Odoo stock product.template responsible_id: who gets the product's logistic activities (the expiry alert).
-        responsible_id: { type: 'many2one', relation: 'hr.employee', label: 'Responsible', hideWhen: (r) => r?.type === 'combo', help: 'This user will be responsible of the next activities related to logistic operations for this product.' },
       },
-      // Odoo defaults the Responsible to the user creating the product: in the web client, the signed-in user.
+      // Odoo defaults the Responsible (product-inventory-info.js) to the user creating the product: in the web client, the signed-in user.
       createDefaults: (db, vals = {}) => {
         const out = { ...base.createDefaults?.(db, vals) };
         return { ...out, ...responsibleDefault(db, vals, out, currentActor()?.login) };
@@ -425,7 +423,7 @@ export const lotExpiryModels = {
         }
         return null;
       },
-      form: { ...base.form, groups: [...base.form.groups.map((g) => (g.includes('weight') && !g.includes('responsible_id') ? g.flatMap((k) => (k === 'weight' ? ['responsible_id', k] : [k])) : g)), ['serial_prefix_format', 'next_serial'], ['use_expiration_date', 'expiration_time', 'use_time', 'removal_time', 'alert_time']] },
+      form: { ...base.form, groups: [...base.form.groups, ['serial_prefix_format', 'next_serial'], ['use_expiration_date', 'expiration_time', 'use_time', 'removal_time', 'alert_time']] },
     };
   },
 
