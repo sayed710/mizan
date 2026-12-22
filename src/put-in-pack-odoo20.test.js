@@ -308,13 +308,15 @@ test('SCENARIO: two-step delivery keeps the package across Pick -> Ship', () => 
   db = validate(r.db, r.id);
 
   db = createOrderTransfers(db, { type: 'outgoing', warehouse_id: wh.id, origin: 'TwoStepPkg', lines: [{ product_id: prod, qty: 5 }] });
-  const [pick, ship] = search(db, 'stock.picking').filter((p) => p.origin === 'TwoStepPkg');
+  const [pick] = search(db, 'stock.picking').filter((p) => p.origin === 'TwoStepPkg');
 
   // Pack during Pick
   db = runBtn(db, 'stock.picking', pick.id, 'Put in Pack', {}).db;
   const pkgId = read(db, 'stock.picking', pick.id).move_ids[0].result_package_id;
   db = validate(db, pick.id);
 
+  // The ship step is pushed from the done pick, with the package the goods were put in.
+  const ship = search(db, 'stock.picking').find((p) => p.origin === 'TwoStepPkg' && p.move_orig_picking_id === pick.id);
   const readyShip = read(db, 'stock.picking', ship.id);
   assert.equal(readyShip.state, 'ready');
   assert.equal(readyShip.move_ids[0].package_id, pkgId);

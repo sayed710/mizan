@@ -442,11 +442,13 @@ test('Two- and three-step receipt and delivery counted once', () => {
   assert.equal(q.incoming, 5);
   assert.equal(q.outgoing, 4);
   assert.equal(q.forecasted, 11);
-  // A pick step that found only part of its demand reserves that part of the Ship demand.
+  // The pick is the delivery's demand until it pushes its pack and ship steps (its goods are needed by the customer):
+  // having found only part of it, it reserves that part.
   const short = createOrderTransfers(db, { type: 'outgoing', warehouse_id: w.id, origin: 'SO-SHORT', lines: [{ product_id: prod.id, qty: 9 }] });
-  const ship = search(short, 'stock.picking').find((p) => p.origin === 'SO-SHORT' && p.picking_type === 'outgoing');
-  assert.deepEqual(forecastReport(short, prod.id).lines.filter((l) => l.usedById === ship.id).map((l) => [l.kind, l.qty]), [['reserved', 6], ['supply', 3]]);
-  // Pick step is ready -> reserved from stock on the 3-step Ship demand
+  const [pick, ...later] = search(short, 'stock.picking').filter((p) => p.origin === 'SO-SHORT');
+  assert.deepEqual(later, []);
+  assert.deepEqual(forecastReport(short, prod.id).lines.filter((l) => l.usedById === pick.id).map((l) => [l.kind, l.qty]), [['reserved', 6], ['supply', 3]]);
+  // Pick step is ready -> reserved from stock on the 3-step delivery demand
   const f = forecastReport(db, prod.id);
   assert.equal(f.lines.find((l) => l.usedBy)?.replenishment, 'Reserved from stock');
 });

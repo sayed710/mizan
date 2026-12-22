@@ -160,7 +160,9 @@ test('a resupply through transit: the supplier ship step is pushed and the recei
   assert.deepEqual(shape(db, made()), [['DEP/Stock', 'DEP/Output', 'Pick', 'ready', [2]], ['Inter-warehouse transit', 'WH/Input', 'Receipts', 'waiting', [2]]]);
   const [pick, receipt] = made();
   assert.equal(receipt.move_orig_picking_id, pick.id);
+  assert.equal(read(db, 'stock.picking', receipt.id).display_state, 'waiting_another');
   db = validate(db, pick.id);
+  assert.equal(read(db, 'stock.picking', receipt.id).display_state, 'waiting_another', 'it now waits for the ship step');
   const ship = made().find((p) => p.move_orig_picking_id === pick.id);
   assert.deepEqual(shape(db, [ship]), [['DEP/Output', 'Inter-warehouse transit', 'Delivery Orders', 'ready', [2]]]);
   assert.equal(ship.picking_type, 'internal', 'transit stock stays company stock: an internal step');
@@ -313,4 +315,32 @@ test('the planner keeps the pull steps and checks that the push rules carry the 
   db = setRules(db, wh.reception_route_id, (r) => (r.location_src_id === wh.wh_qc_stock_loc_id ? { active: false } : {}));
   const [fixed] = planTransferChains(db, wh.id, 'incoming', [{ product_id: 7, qty: 1 }]);
   assert.deepEqual(fixed.map((s) => [locName(db, s.location_id), locName(db, s.location_dest_id)]), [['Vendors', 'WH/Input'], ['WH/Input', 'WH/Quality Control'], ['WH/Quality Control', 'WH/Stock']]);
+});
+
+test('a later step made up front and cancelled stops the push, as Odoo skips a move whose next move exists in any state', () => {
+  let db = ensureWarehouseLocations(configured({ reception_steps: 'two_steps' }), 1);
+  const wh = mainWh(db);
+  const path = warehouseStepPath(db, wh, 'incoming');
+  const known = new Set(search(db, 'stock.picking').map((p) => p.id));
+  db = createChain(db, [
+    { warehouse_id: wh.id, location_id: path[0], location_dest_id: path[1], picking_type: 'incoming', picking_type_id: wh.in_type_id, move_ids: [{ product_id: 7, qty: 2 }] },
+    { warehouse_id: wh.id, location_id: path[1], location_dest_id: path[2], picking_type: 'internal', picking_type_id: wh.store_type_id, move_ids: [{ product_id: 7, qty: 2 }] },
+  ], { partner_id: 2, origin: 'OLD' });
+  const [receipt, storage] = search(db, 'stock.picking').filter((p) => !known.has(p.id)).sort((a, b) => a.id - b.id);
+  db = run(db, 'stock.picking', storage.id, 'Cancel');
+  db = validate(db, receipt.id);
+  assert.deepEqual(search(db, 'stock.picking').filter((p) => !known.has(p.id)).map((p) => p.state), ['done', 'cancel']);
+});
+
+test('the pushed step keeps the order links, the carrier and the reordering rule of the step before', () => {
+  let db = configured({ delivery_steps: 'pick_ship' });
+  const carrier = search(db, 'delivery.carrier')[0];
+  let id;
+  ({ db, id } = confirmSale(db, [{ product_id: 7, qty: 1, price_unit: 5, tax: 0 }], carrier ? { carrier_id: carrier.id } : {}));
+  const [pick] = pickings(db, 'sale_id', id);
+  db = validate(db, pick.id);
+  const ship = pickings(db, 'sale_id', id).find((p) => p.move_orig_picking_id === pick.id);
+  assert.deepEqual([ship.sale_id, ship.partner_id, ship.origin, ship.carrier_id ?? null, ship.company_id],
+    [id, pick.partner_id, pick.origin, pick.carrier_id ?? null, pick.company_id ?? 1]);
+  assert.deepEqual(ship.move_ids.map((m) => [m.product_id, m.qty, m.so_line]), [[7, 1, 0]]);
 });
