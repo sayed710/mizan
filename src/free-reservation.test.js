@@ -10,6 +10,7 @@ import { today } from './models/common.js';
 import { applyInventory } from './models/quant.js';
 import { deliver } from './models/valuation.js';
 import { validateScrap } from './models/scrap.js';
+import { confirmMo, produce } from './models/more.js';
 import { correctDoneQuantities } from './models/picking-correct-done.js';
 import { reservationShortfall } from './models/picking.js';
 import { applyDiff, diffDb } from './sync.js';
@@ -174,4 +175,48 @@ test('sync: a scrap and a count that free reservations are accepted by the serve
   const counting = write(scrapped, 'stock.quant', quant.id, { inventory_quantity: 1 });
   const counted = applyInventory(counting, [quant.id], { date });
   assert.deepEqual(holding(sync(counting, counted), held.id), ['ready', [[3, 1]]]);
+});
+
+test('manufacturing consumes beyond the free stock: a delivery gives up its reservation, and an MO gives up its components', () => {
+  const comp = goods();
+  const fin = create(comp.db, 'product', { name: 'Freed finished', type: 'goods', cost: 0, qty_available: 0 });
+  const bom = create(fin.db, 'mrp.bom', { name: 'Freed BoM', product_id: fin.id, product_qty: 1, components: [{ product_id: comp.id, qty: 1 }] });
+  let db = received(bom.db, comp.id, 4);
+  const held = reserved(db, [{ product_id: comp.id, qty: 3 }]);
+  const mo = create(held.db, 'mrp.production', { product_id: fin.id, bom_id: bom.id, product_qty: 3 });
+  db = confirmMo(mo.db, read(mo.db, 'mrp.production', mo.id));
+  assert.equal(read(db, 'mrp.production', mo.id).components_availability, 'waiting');
+  // Three consumed of four, three of them reserved: the delivery keeps the one unit left.
+  const made = produce(db, read(db, 'mrp.production', mo.id)).db;
+  assert.equal(read(made, 'product', comp.id).qty_available, 1);
+  assert.deepEqual(holding(made, held.id), ['ready', [[3, 1]]]);
+
+  // A delivery taking the components an MO reserved: the MO waits for them again; one that still finds them stays.
+  const big = create(bom.db, 'mrp.production', { product_id: fin.id, bom_id: bom.id, product_qty: 3, date_start: '2035-03-01' });
+  db = confirmMo(received(big.db, comp.id, 4), read(big.db, 'mrp.production', big.id));
+  const small = create(db, 'mrp.production', { product_id: fin.id, bom_id: bom.id, product_qty: 1, date_start: '2035-01-01' });
+  db = confirmMo(small.db, read(small.db, 'mrp.production', small.id));
+  assert.deepEqual([big.id, small.id].map((id) => read(db, 'mrp.production', id).components_availability), ['available', 'available']);
+  db = forced(db, comp.id, 2).db;
+  assert.deepEqual([big.id, small.id].map((id) => read(db, 'mrp.production', id).components_availability), ['waiting', 'available']);
+});
+
+test('a rental pickup frees the reservations it takes', () => {
+  const p = goods();
+  const held = reserved(received(p.db, p.id, 3), [{ product_id: p.id, qty: 3 }]);
+  const rental = create(held.db, 'sale.rental', { partner_id: 1, product_id: p.id, qty: 2, pickup_date: '2035-01-10', return_date: '2035-01-15', state: 'reserved' });
+  const db = run(rental.db, 'sale.rental', rental.id, 'Pickup');
+  assert.deepEqual(holding(db, held.id), ['ready', [[3, 1]]]);
+});
+
+test('sync: a manufacturing order that frees reservations is accepted by the server', () => {
+  const p = goods();
+  const held = reserved(received(p.db, p.id, 1), [{ product_id: p.id, qty: 1 }]);
+  const fin = create(held.db, 'product', { name: 'Freed synced', type: 'goods', cost: 0, qty_available: 0 });
+  const bom = create(fin.db, 'mrp.bom', { name: 'Freed synced BoM', product_id: fin.id, product_qty: 1, components: [{ product_id: p.id, qty: 1 }] });
+  const mo = create(bom.db, 'mrp.production', { product_id: fin.id, bom_id: bom.id, product_qty: 1 });
+  const confirmed = confirmMo(mo.db, read(mo.db, 'mrp.production', mo.id));
+  const made = produce(confirmed, read(confirmed, 'mrp.production', mo.id)).db;
+  const maker = { ...STOCK, apps: ['inventory', 'manufacturing', 'accounting'], allowed: writableModelsForApps(['inventory', 'manufacturing', 'accounting']), readOnly: null };
+  assert.deepEqual(holding(sync(confirmed, made, maker), held.id), ['waiting', [[1, null]]]);
 });

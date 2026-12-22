@@ -405,22 +405,23 @@ test('validation: reserved stock is freed beyond the stock on hand, and a line l
   assertBooksAgree(done, r.id);
 });
 
-test('scraps, rentals and manufacturing that cannot ask or cannot go negative keep refusing a shortage', () => {
+test('a scrap nobody can confirm is refused, while rentals and manufacturing go negative like transfers', () => {
   // No browser prompt and no explicit answer: the warning cannot be answered, so the scrap is refused.
   const p = goods('average');
   const scrap = create(p.db, 'stock.scrap', { product_id: p.id, scrap_qty: 2 });
   assert.throws(() => validateScrap(scrap.db, read(scrap.db, 'stock.scrap', scrap.id), date), /Only 0 Negative average in stock at/);
 
-  // A rental pickup hands over units on the shelf only.
+  // A rental pickup is a done move: the shelf goes negative, and the shelf and the units out add up to the stock valued.
   const rented = goods('fifo');
   const stocked = received(rented.db, rented.id, 1).db;
   const rental = create(stocked, 'sale.rental', { partner_id: 1, product_id: rented.id, qty: 2, pickup_date: '2035-01-10', return_date: '2035-01-15', state: 'reserved' });
-  assert.throws(() => run(rental.db, 'sale.rental', rental.id, 'Pickup'), /Not enough stock at the source location/);
-  const one = create(stocked, 'sale.rental', { partner_id: 1, product_id: rented.id, qty: 1, pickup_date: '2035-01-10', return_date: '2035-01-15', state: 'reserved' });
-  assert.equal(read(run(one.db, 'sale.rental', one.id, 'Pickup'), 'product', rented.id).qty_available, 0);
+  const out = run(rental.db, 'sale.rental', rental.id, 'Pickup');
+  assert.deepEqual([read(out, 'product', rented.id).qty_available, read(out, 'product', rented.id).qty_rented], [-1, 2]);
+  assert.deepEqual(assertBooksAgree(out, rented.id), { qty: 1, value: 10, unitCost: 10 });
+  const back = run(out, 'sale.rental', rental.id, 'Return');
+  assert.deepEqual([read(back, 'product', rented.id).qty_available, read(back, 'product', rented.id).qty_rented], [1, 0]);
 
-
-  // An MO naming a lot needs that lot in stock, even when the product's other lots would cover it.
+  // An MO naming a lot consumes it even when it holds less, as a delivery of that lot would: the lot goes negative.
   const comp = goods('fifo', { tracking: 'lot' });
   let db = received(comp.db, comp.id, 1, { line: { lot_name: 'C1' } }).db;
   db = received(db, comp.id, 5, { line: { lot_name: 'C2' } }).db;
@@ -430,7 +431,10 @@ test('scraps, rentals and manufacturing that cannot ask or cannot go negative ke
   db = confirmMo(mo.db, read(mo.db, 'mrp.production', mo.id));
   const withLot = (lotName) => write(db, 'mrp.production', mo.id, { move_raw: read(db, 'mrp.production', mo.id).move_raw.map((m) => ({ ...m, lot_name: lotName })) });
   const shortLot = withLot('C1');
-  assert.throws(() => produce(shortLot, read(shortLot, 'mrp.production', mo.id)), /Not enough C1 of Negative fifo in stock/);
+  const short = produce(shortLot, read(shortLot, 'mrp.production', mo.id)).db;
+  assert.equal(search(short, 'stock.lot').find((l) => l.product_id === comp.id && l.name === 'C1').qty, -1);
+  assert.equal(read(short, 'product', comp.id).qty_available, 4);
+  assertBooksAgree(short, comp.id);
   const enough = withLot('C2');
   const made = produce(enough, read(enough, 'mrp.production', mo.id)).db;
   assert.equal(search(made, 'stock.lot').find((l) => l.product_id === comp.id && l.name === 'C2').qty, 3);
