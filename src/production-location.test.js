@@ -110,6 +110,33 @@ test('an order keeps the location it was made with until its product or company 
   assert.equal(productionLocationFor(archived, read(archived, 'product', f.finished), 1).id, line.id);
 });
 
+test('a backorder goes on at the location of the order it continues', () => {
+  const f = factory();
+  const first = place(f.db, { name: 'Line 1' });
+  const second = place(first.db, { name: 'Line 2' });
+  let db = write(second.db, 'product', f.finished, { property_stock_production: first.id });
+  const mo = order(db, f, { product_qty: 3 });
+  db = confirmMo(mo.db, read(mo.db, 'mrp.production', mo.id));
+  db = write(db, 'product', f.finished, { property_stock_production: second.id });
+  db = write(db, 'mrp.production', mo.id, { qty_producing: 1 });
+  db = produce(db, read(db, 'mrp.production', mo.id)).db;
+  const rest = search(db, 'mrp.production').find((m) => m.backorder_of === mo.id);
+  assert.equal(rest.product_qty, 2);
+  assert.equal(rest.production_location_id, first.id);
+  // An order of its own uses the product's location of today.
+  const other = order(db, f);
+  assert.equal(read(other.db, 'mrp.production', other.id).production_location_id, second.id);
+});
+
+test('a product cannot move to a company its production location does not belong to', () => {
+  const f = factory();
+  const here = place(f.db, { name: 'Line 1' });
+  const other = createCompany(here.db, { name: 'Second company' });
+  const goods = create(other.db, 'product', { name: 'Moved', type: 'goods', company_id: 1, property_stock_production: here.id });
+  assert.throws(() => write(goods.db, 'product', goods.id, { company_id: other.id }), /active production location of the product's company/);
+  assert.equal(read(write(goods.db, 'product', goods.id, { company_id: other.id, property_stock_production: null }), 'product', goods.id).company_id, other.id);
+});
+
 test('each company uses its own production location by default', () => {
   const f = factory();
   const branch = createCompany(f.db, { name: 'Branch' });
