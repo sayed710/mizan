@@ -7,7 +7,7 @@ import { CHARGE_BEARERS, DEFAULT_CHARGE_BEARER } from './sepa.js';
 import { appendDocumentSettlement, applyCreditNote, bookEarlyDiscount, discountAvailable, isInvoice, isPurchase, isRefund, liquidityForeignFields, liquidityLineCurrencyId, payWithDiscount, registerPayment, releaseCashBasis, residual, settleWriteoff, settlingEntries } from './accounting.js';
 import { bankStatementAllocationForRow, bookedByBank, datedLockDelete, datedLockGuard, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, paymentInvariant, paymentInvoiceError, recordLockDate, returnCompanies, rowPartialIds, SETTLES, settlementFxError, settlementOwnedFxIds, taxClosingSpec } from './finance.js';
 import { postAnalytic } from './analyticplus.js';
-import { checkPaymentCurrency, companyCurrencyRecord, documentCurrency, isCurrencyZero, round, roundCurrency } from '../money.js';
+import { checkPaymentCurrency, companyCurrencyRecord, documentCurrency, documentMoney, isCurrencyZero, round, roundCurrency } from '../money.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
 import { paymentCompanyAmount, settlementCompanyAmount } from './settlement.js';
 import { resolveAndValidateRecipientBank } from './partnerbank.js';
@@ -22,7 +22,6 @@ import { isOpeningDeferralMove } from './deferred.js';
 import { hasMultiCurrency } from './money.js';
 import { WITHHOLD_OPTIONS, buildWithholdingJournalItems, hasWithholdingTaxes, moveWithholdingNetResidual, moveWithholdingResidual, onchangeWithholdingLine, prepareDefaultWithholdingLines, rescaleWithholdingLines, totalWithholdingLineAmount, withholdingLineFieldsSpec, withholdingPaymentError, withholdingTaxUseFor } from './withholding.js';
 
-const money = (n) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 
 // Which open documents a payment settles, by direction and partner side.
 const amountMismatch = (a, b) => round(Number(a) - b) !== 0;
@@ -736,7 +735,7 @@ export function applyPaymentCredit(db, paymentIdOrRec, invoiceIdOrRec, date = to
   if (!(taken > 0)) throw new Error('Could not allocate payment credit to invoice');
 
   const withPayment = write(nextDb, 'account.payment', payment.id, { unapplied: left });
-  return postNote(withPayment, 'account.payment', payment.id, `Applied ${money(taken)} credit to ${invoice.name}`);
+  return postNote(withPayment, 'account.payment', payment.id, `Applied ${documentMoney(withPayment, invoice, taken)} credit to ${invoice.name}`);
 }
 
 /** Validate an exact application inverse before any journal entry or balance is changed. */
