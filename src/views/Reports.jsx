@@ -44,6 +44,7 @@ export { PERIODS };
 import { UnrealizedCurrencies } from './UnrealizedCurrencies.jsx';
 import { SalesReview } from './SalesReview.jsx';
 import { ForecastReport } from './ForecastReport.jsx';
+import { StockRulesReport } from './StockRulesReport.jsx';
 import { InventoryMovesReport, InventoryOverview, StockByLocationReport } from './InventoryReports.jsx';
 import { JournalItems } from './JournalItems.jsx';
 import { LoansAnalysis } from './LoansAnalysis.jsx';
@@ -1780,6 +1781,7 @@ export function Reports({ leaf, id, params }) {
   if (leaf.report === 'inventoryMoves') return <InventoryMovesReport leaf={leaf} params={params} />;
   if (leaf.report === 'stockByLocation') return <StockByLocationReport leaf={leaf} />;
   if (leaf.report === 'forecastReport') return <ForecastReport leaf={leaf} params={params} />;
+  if (leaf.report === 'stockRulesReport') return <StockRulesReport leaf={leaf} params={params} />;
   if (leaf.report === 'configurable') return <ConfigurableReportPage id={id} params={params} />;
   if (leaf.report === 'pnl' || leaf.report === 'balance') {
     return <ConfigurableReportPage key={leaf.report} statementKind={leaf.report} title={REPORTS[leaf.report].title} params={params} />;

@@ -138,6 +138,7 @@ import {
   extendPickingForCorrections, extendPurchaseOrderForDeadlines, extendSaleOrderForDeadlines,
 } from './picking-corrections.js';
 import { extendPickingForCorrectDone } from './picking-correct-done.js';
+import { viewDiagramButton } from './stock-rules-report.js';
 
 // Generic entry menus search like Journal Entries, not like invoices.
 const entriesSearch = Object.fromEntries(['searchFields', 'filters', 'groupBys', 'groupByLabels'].filter((k) => k in journalEntriesView).map((k) => [k, journalEntriesView[k]]));
@@ -196,6 +197,8 @@ for (const m of ['product', 'stock.lot', 'stock.location', 'stock.picking', 'sto
   models[m].form = { ...models[m].form, buttons: [...(models[m].form?.buttons ?? []), printLabelsButton(m, extra)] };
   models[m].listActions = [...(models[m].listActions ?? []), printLabelsListAction(m)];
 }
+// The product form's View Diagram opens the Stock Rules Report (Odoo action_open_routes_diagram).
+models.product.form = { ...models.product.form, buttons: [...(models.product.form?.buttons ?? []), viewDiagramButton()] };
 
 // A button's `when` is its precondition, not just whether it is shown: every caller (a stale form, a double click,
 // a server action) runs through this check, so a hidden transition cannot run.
@@ -624,6 +627,7 @@ const allApps = [
         { key: 'report', label: 'Stock', model: 'product', view: 'pivot', domain: (r) => r.type === 'goods' },
         { key: 'valuation-report', label: 'Valuation', type: 'report', report: 'valuation' },
         { key: 'forecast', label: 'Forecasted', type: 'report', report: 'forecastReport', hidden: true },
+        { key: 'stock-rules', label: 'Stock Rules Report', type: 'report', report: 'stockRulesReport', hidden: true },
       ] },
     ],
   },
