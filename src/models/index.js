@@ -134,6 +134,7 @@ import { productQuantityModels } from './stock-forecast-report.js';
 import {
   extendPickingForCorrections, extendPurchaseOrderForDeadlines, extendSaleOrderForDeadlines,
 } from './picking-corrections.js';
+import { extendPickingForValueAdjustment, valuationAdjustmentsMenu } from './valuation-adjustments.js';
 import { extendPickingForCorrectDone } from './picking-correct-done.js';
 
 // Generic entry menus search like Journal Entries, not like invoices.
@@ -172,7 +173,7 @@ MODEL_MODULES.pickingExtensionModels = {
   get 'stock.picking'() { return extendPickingForPutaway(extendPickingForWave(extendPickingForPackages(extendPickingForBatch(extendPickingForScrap(lotExpiryModels['stock.picking']))))); },
 };
 MODEL_MODULES.pickingCorrectionModels = {
-  get 'stock.picking'() { return extendPickingForCorrectDone(extendPickingForCorrections(MODEL_MODULES.pickingExtensionModels['stock.picking'])); },
+  get 'stock.picking'() { return extendPickingForValueAdjustment(extendPickingForCorrectDone(extendPickingForCorrections(MODEL_MODULES.pickingExtensionModels['stock.picking']))); },
   get 'sale.order'() { return extendSaleOrderForDeadlines(quotePlusModels['sale.order']); },
   get 'purchase.order'() { return extendPurchaseOrderForDeadlines(purchaseAccountingModels['purchase.order']); },
 };
@@ -617,6 +618,8 @@ const allApps = [
         { key: 'stock-by-location', label: 'Locations', type: 'report', report: 'stockByLocation', feature: 'group_stock_multi_locations' },
         { key: 'report', label: 'Stock', model: 'product', view: 'pivot', domain: (r) => r.type === 'goods' },
         { key: 'valuation-report', label: 'Valuation', type: 'report', report: 'valuation' },
+        valuationAdjustmentsMenu,
+        { key: 'unit-cost-history', label: 'Unit Cost History', type: 'report', report: 'unitCostHistory', hidden: true },
         { key: 'forecast', label: 'Forecasted', type: 'report', report: 'forecastReport', hidden: true },
       ] },
     ],

@@ -1,6 +1,7 @@
 // Stock valuation and physical inventory over warehouse-wide product quantities.
+import { canSeeCost } from '../access.js';
 import { accountInCompany } from './account-company.js';
-import { create, getActiveCompany, postNote, read, readStoredField, search, setActiveCompany, write } from '../orm.js';
+import { create, currentAuthor, getActiveCompany, postNote, read, readStoredField, search, setActiveCompany, write } from '../orm.js';
 import { nextName, subtotal, today } from './common.js';
 import { balances, invoiceCurrencyRate, journalItems, postEntry } from './ledger.js';
 import { configuredAccount } from './configured-account.js';
@@ -450,6 +451,16 @@ export function capitalizeStock(db, productId, amount, { date = today(), referen
   return settleCost(next, p.id, lotId, compId, costMethod(next, p.id));
 }
 
+/** The figures of a cost change, kept on its layer and repeated by the server. */
+export const COST_CHANGE_KEYS = ['value_adjustment', 'adjusted_qty', 'old_unit_cost', 'new_unit_cost', 'old_value', 'new_value'];
+/** What a cost change did: the quantity it priced, the unit cost and value before and after, and who did it. */
+export const costChange = (qty, oldValue, newValue, newUnitCost = null) => ({
+  adjusted_qty: qty,
+  old_unit_cost: qty > 1e-8 ? round(oldValue) / qty : 0,
+  new_unit_cost: newUnitCost ?? (qty > 1e-8 ? round(newValue) / qty : 0),
+  old_value: round(oldValue), new_value: round(newValue), done_by: currentAuthor(),
+});
+
 /** Set on-hand value to quantity times the new cost without rewriting historical layer values. */
 export function revalue(db, productId, newUnitCost, { date = today(), company_id, lot_id = null, description = 'Stock revaluation' } = {}) {
   nonnegative(newUnitCost, 'Unit cost');
@@ -469,7 +480,8 @@ export function revalue(db, productId, newUnitCost, { date = today(), company_id
   for (const [i, l] of remaining.entries()) next = write(next, 'stock.valuation.layer', l.id, { remaining_value: shares[i] });
   next = lot_id != null ? setLotCost(next, lot_id, newUnitCost) : writeCost(next, productId, newUnitCost);
   return addLayer(next, { product_id: productId, ...(lot_id != null ? { lot_id } : {}), date, quantity: 0, unit_cost: newUnitCost,
-    value: round(target - (lot_id != null ? oldValue : valueOf(ls))), description, kind: 'revaluation', company_id: company });
+    value: round(target - (lot_id != null ? oldValue : valueOf(ls))), description, kind: 'revaluation', company_id: company,
+    ...costChange(qty, lot_id != null ? oldValue : valueOf(ls), target, newUnitCost) });
 }
 
 /** Companies whose stock of a product is valued: its own company, or every company for a shared product. */
@@ -518,7 +530,7 @@ export function revalueCostChange(db, before, after, { date = today() } = {}) {
 }
 
 /** Layers of one company in the order they happened. */
-const history = (db, productId, company, lotId = null) => layers(db, productId, company, lotId).slice().sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+export const history = (db, productId, company, lotId = null) => layers(db, productId, company, lotId).slice().sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
 
 /**
  * The layers a costing method is replayed over. Corrections posted by earlier method changes are left out: they
@@ -623,13 +635,14 @@ export function correctCostMethodChange(db, productId, fromMethod, { date = toda
       const want = plan.get(l.id) ?? { remaining_qty: 0, remaining_value: 0 };
       if (Math.abs(want.remaining_qty - l.remaining_qty) > 1e-8 || round(want.remaining_value - l.remaining_value) !== 0) next = write(next, 'stock.valuation.layer', l.id, want);
     }
-    changes.push({ company, value: round(target - valueOf(ls)) });
+    const qty = ls.reduce((sum, l) => sum + (Number(l.remaining_qty) || 0), 0);
+    changes.push({ company, qty, old: valueOf(ls), target, value: round(target - valueOf(ls)) });
   }
   const cost = to === 'standard' ? price : round(totals('remaining_value')) / totals('remaining_qty');
   next = writeCost(next, productId, cost);
-  for (const { company, value } of changes) {
+  for (const { company, qty, old, target, value } of changes) {
     if (value) next = addLayer(next, { product_id: productId, date, quantity: 0, unit_cost: cost, value, method_change: true,
-      description: `Costing method changed from ${fromMethod} to ${to}`, kind: 'revaluation', company_id: company });
+      description: `Costing method changed from ${fromMethod} to ${to}`, kind: 'revaluation', company_id: company, ...costChange(qty, old, target, cost) });
   }
   return next;
 }
@@ -1234,7 +1247,7 @@ export function applyCount(db, countId, { stockLine, pickingId, movedOn } = {}) 
 }
 
 const lotOps = {
-  prepare, addLayer, costMethod, methodPlan, writeCost, layers, ownedQuantity, valuedCompanyIds, history, revalue, valueOf,
+  costChange, prepare, addLayer, costMethod, methodPlan, writeCost, layers, ownedQuantity, valuedCompanyIds, history, revalue, valueOf,
   averageValue: (ls) => round(replayAverage(ls)),
 };
 export { addLayer, consume, layers, prepare, product as valuedProduct, settleCost, valueOf };
@@ -1256,7 +1269,18 @@ export const valuationModels = {
       valuation: { type: 'selection', label: 'Inventory Valuation', options: [['manual_periodic', 'Manual Periodic'], ['real_time', 'Automated']] },
     },
     defaults: (id) => ({ ...salesModels.product.defaults?.(id), cost_method: 'standard', valuation: null }),
-    form: { ...salesModels.product.form, groups: [...salesModels.product.form.groups, ['cost_method', 'valuation']] },
+    form: {
+      ...salesModels.product.form,
+      buttons: [
+        ...(salesModels.product.form?.buttons ?? []),
+        {
+          label: 'Unit Cost History',
+          when: (r, db, user) => Boolean(r?.id) && r.type === 'goods' && canSeeCost(db, user),
+          run: (_db, r) => ({ go: `#/inventory/unit-cost-history?product_id=${r.id}` }),
+        },
+      ],
+      groups: [...salesModels.product.form.groups, ['cost_method', 'valuation']],
+    },
     };
   },
   'stock.valuation.layer': {
@@ -1272,6 +1296,11 @@ export const valuationModels = {
       so_line: { type: 'integer', label: 'Order Line', readonly: true, hidden: true },
       reference: { type: 'char', label: 'Reference' }, move_id: { ...relation('account.move', 'Journal Entry'), readonly: true },
       method_change: { type: 'boolean', label: 'Costing Method Change', readonly: true, hidden: true },
+      value_adjustment: { type: 'boolean', label: 'Receipt Value Adjustment', readonly: true, hidden: true },
+      adjusted_qty: { ...number('Quantity', true), hidden: true }, old_unit_cost: { ...money('Old Unit Cost'), hidden: true, sum: false }, new_unit_cost: { ...money('New Unit Cost'), hidden: true, sum: false },
+      old_value: { ...money('Old Value'), hidden: true, sum: false }, new_value: { ...money('New Value'), hidden: true, sum: false },
+      adjustment: { ...money('Adjustment'), hidden: true, compute: (layer) => (layer.new_value == null ? null : round(layer.new_value - layer.old_value)) },
+      done_by: { type: 'char', label: 'Done By', readonly: true, hidden: true },
       reversed_layer_id: { type: 'many2one', relation: 'stock.valuation.layer', ref: 'stock.valuation.layer', label: 'Reversed Layer', readonly: true },
       counterpart: { type: 'many2one', relation: 'account.account', label: 'Counterpart Account', readonly: true, hidden: true },
       price_difference: money('Price Difference'), opening: { type: 'boolean', label: 'Opening Balance', readonly: true },
@@ -1284,7 +1313,7 @@ export const valuationModels = {
       return settleCost(db, rec.product_id, rec.lot_id ?? null, rec.company_id ?? 1, costMethod(db, rec.product_id));
     },
     guard: (db, before, layer) => {
-      if (before && ['product_id', 'lot_id', 'company_id', 'picking_id', 'location_id', 'so_line', 'date', 'moved_on', 'quantity', 'value', 'unit_cost', 'kind', 'opening', 'method_change', 'switched_qty', 'switched_value'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null))) {
+      if (before && ['product_id', 'lot_id', 'company_id', 'picking_id', 'location_id', 'so_line', 'date', 'moved_on', 'quantity', 'value', 'unit_cost', 'kind', 'opening', 'method_change', 'switched_qty', 'switched_value', ...COST_CHANGE_KEYS, 'done_by'].some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(layer[key] ?? null))) {
         return 'Stock valuation history cannot be changed';
       }
       if (!before && layer.location_id != null && layer.picking_id != null && !transferPlaces(db, layer).has(layer.location_id)) return 'The location must be one the transfer uses for this product';
