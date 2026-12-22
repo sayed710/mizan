@@ -7,6 +7,7 @@ export const INVENTORY_FEATURE_DEFAULTS = {
   group_warning_stock: false,
   group_stock_production_lot: true,
   group_lot_on_delivery_slip: false,
+  group_lot_on_invoice: false,
   group_stock_multi_locations: true,
   group_stock_adv_location: true,
 };

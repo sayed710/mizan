@@ -4,6 +4,7 @@ import { subtotal, today, validDate } from '../src/models/common.js';
 import { addressLines, documentCompany, documentTaxBreakdown, effectiveInvoicePdfReportId } from '../src/models/company.js';
 import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, preparePrintInvoiceLines, printableInvoiceSigner } from '../src/models/invoicePrint.js';
 import { moveDocumentTitle } from '../src/models/accounting.js';
+import { invoiceLotTable } from '../src/models/invoice-lots.js';
 import { invoiceTaxTotals } from '../src/models/ledger.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../src/models/qr.js';
 import { invoiceTaxLegalNotes, lineTaxDisplay } from '../src/models/taxes.js';
@@ -147,6 +148,7 @@ export function invoicePdfFingerprint(db, id, { pdfReportId = null, lang = null 
     termNote: invoiceTermNote(db, rec),
     termDisplay: term?.display_on_invoice ? { note: term.note ?? null, line_ids: term.line_ids ?? null } : null,
     legalNotes: ['out_invoice', 'out_refund'].includes(rec.move_type) ? invoiceTaxLegalNotes(lines) : null,
+    lots: invoiceLotTable(db, rec),
   });
 }
 
@@ -462,6 +464,34 @@ export async function generateInvoicePdf(db, move, { pdfReportId = null, company
       pdf.drawText(labelX, pdf.y, label, { size: strong ? 10.5 : 9.5, bold: strong, color: dark, align: textAlign });
       pdf.drawText(valX, pdf.y, val, { size: strong ? 10.5 : 9.5, bold: strong, color: dark, align: numAlign });
       pdf.y += strong ? 18 : 15;
+    }
+    pdf.y += 8;
+  }
+
+  // Lots & serial numbers delivered for this invoice (Odoo stock_account report_invoice, group_lot_on_invoice).
+  const lotRows = invoiceLotTable(db, move);
+  if (lotRows.length) {
+    const half = CONTENT_W / 2;
+    const left = isRtl ? PAGE_W - MARGIN_X - half : MARGIN_X;
+    const lotProductX = isRtl ? PAGE_W - MARGIN_X - 4 : MARGIN_X + 4;
+    const lotQtyX = isRtl ? left + half * 0.45 : left + half * 0.65;
+    const lotNameX = isRtl ? left + 4 : left + half - 4;
+    const drawLotHeader = () => {
+      pdf.ensureSpace(24);
+      pdf.fillRect(left, pdf.y - 4, half, 18, [0.94, 0.95, 0.97]);
+      pdf.drawText(lotProductX, pdf.y + 8, tr('Product'), { size: 8.5, bold: true, color: dark, align: textAlign });
+      pdf.drawText(lotQtyX, pdf.y + 8, tr('Quantity'), { size: 8.5, bold: true, color: dark, align: numAlign });
+      pdf.drawText(lotNameX, pdf.y + 8, tr('SN/LN'), { size: 8.5, bold: true, color: dark, align: numAlign });
+      pdf.drawLine(left, pdf.y + 15, left + half, pdf.y + 15, { width: 0.75, color: [0.12, 0.14, 0.19] });
+      pdf.y += 28;
+    };
+    drawLotHeader();
+    for (const row of lotRows) {
+      pdf.ensureSpace(16, drawLotHeader);
+      pdf.drawText(lotProductX, pdf.y, row.product_name, { size: 9, color: dark, align: textAlign });
+      pdf.drawText(lotQtyX, pdf.y, `${row.quantity}${row.uom_name ? ` ${tr(row.uom_name)}` : ''}`, { size: 9, color: dark, align: numAlign });
+      pdf.drawText(lotNameX, pdf.y, row.lot_name, { size: 9, color: dark, align: numAlign });
+      pdf.y += 16;
     }
     pdf.y += 8;
   }
