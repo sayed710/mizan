@@ -594,3 +594,12 @@ test('sync keeps one waiting payment per document, and accepts pay, match and pa
   const wholeLine = statementLine(whole.db, { amount: 1000 });
   assert.equal(read(syncAdmin(inv.db, reconcileWith(wholeLine.db, lineOf(wholeLine.db, wholeLine.id), inv.id)), 'account.move', inv.id).payment_state, 'paid');
 });
+
+test('the note of a payment without entry gives the amount in the currency paid, not the invoice one', () => {
+  const ctx = foreignSetup();
+  const inv = document(ctx.db, { company: ctx.co, partner: ctx.partner, currency: ctx.usd, amount: 1000, date: '2026-01-16' });
+  const paid = pay(inv.db, inv.id, { amount: 50000, company: ctx.co, journal: ctx.bank.id, currency: ctx.egp, date: '2026-01-20' });
+  const note = paid.db.messages.map((m) => m.body).find((body) => /registered without a journal entry/.test(body));
+  assert.match(note, /EGP/);
+  assert.match(note, /50,000\.00/);
+});
