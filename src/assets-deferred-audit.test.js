@@ -208,7 +208,8 @@ test('second company disposal uses its own sale and gain accounts', () => {
   assert.equal(move.company_id, company.id);
   assert.ok(isBalanced(move.line_ids));
   assert.equal(move.line_ids.find((l) => l.account_id === saleAccount.id).debit, 150);
-  assert.equal(move.line_ids.find((l) => l.account_id === gainAccount.id).credit, 50);
+  // Two days of depreciation (33.33 a year x 2/31 / 12 = 0.18) are booked first, so the gain is 150 - 99.82.
+  assert.equal(move.line_ids.find((l) => l.account_id === gainAccount.id).credit, 50.18);
   assert.equal(read(db, 'account.asset', asset.id).cancelled_depreciation_ids.length, 3);
 });
 

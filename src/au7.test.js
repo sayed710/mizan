@@ -345,7 +345,8 @@ test('Area B: Assets - vendor bill with model, depreciation, sale and scrap', ()
   assert.ok(disposalMove2);
   assert.ok(isBalanced(disposalMove2.line_ids));
   const lossAcc = search(db, 'account.account').find((a) => a.code === '690300').id;
-  assert.ok(disposalMove2.line_ids.some((l) => l.account_id === lossAcc && l.debit === 550));
+  // February 1 accrues 1/28 of the 50 monthly line (1.79) before the scrap, as Odoo does.
+  assert.ok(disposalMove2.line_ids.some((l) => l.account_id === lossAcc && l.debit === 548.21));
 });
 
 test('Area B: Cross-company account asset model validation and bill posting', () => {
