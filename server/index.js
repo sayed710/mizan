@@ -42,6 +42,7 @@ import { dueAbWinners, dueMailings, selectWinner, sendWinner } from '../src/mode
 import { handleWebhook, MAX_WEBHOOK_BODY, readRaw, verifyWebhook, WEBHOOK_WRITE } from './whatsapp.js';
 import { aiDraft, createDigitizedBill, finishDigitizedBill, ingestIot, integrationStatus, issueIotToken, quoteShipping, sendSmsCampaign, sendWhatsApp, syncMarketplace } from './integrations.js';
 import { etaConfig, refreshEtaStatus, submitEtaDocument } from './etaEg.js';
+import { flickConfig, pollFlickDocuments, refreshFlickStatus, submitFlickDocument } from './flickAe.js';
 import { checkPagePassword, resolveUrl, robots, sitemap } from '../src/models/websiteplus.js';
 import { SHARED_MODELS, read, search } from '../src/orm.js';
 import { countProduct } from '../src/models/valuation.js';
@@ -91,6 +92,17 @@ const ACTIONS = {
       }, b);
     },
   },
+  // UAE e-invoices through Flick: the server writes the Flick filing fields, so the store runs with manager rights.
+  '/api/integrations/flick-submit': {
+    need: 'flick',
+    model: () => 'account.move',
+    run: (b, u) => submitFlickDocument(ENV, flickStore(u), b),
+  },
+  '/api/integrations/flick-status': {
+    need: 'flick',
+    model: () => 'account.move',
+    run: (b, u) => refreshFlickStatus(ENV, flickStore(u), b),
+  },
   '/api/integrations/shipping-rate': { need: 'shipping_api', model: () => 'sale.order', run: (b, _u, _store, view) => quoteShipping(ENV, view, b) },
   '/api/integrations/marketplace-sync': { need: 'marketplace', admin: true, model: () => 'marketplace.connector', run: (b, _u, _store, view) => syncMarketplace(view, b) },
   '/api/iot/token': { admin: true, model: () => 'iot.device', run: (b, _u, _store, view) => issueIotToken(view, b) },
@@ -107,6 +119,18 @@ const ACTIONS = {
 };
 
 const SMTP = smtpConfig();
+
+/** Store for a Flick action: manager rights for the Flick fields, and refused once a restore replaced the database. */
+function flickStore(u) {
+  const startEpoch = epoch;
+  const s = storeFor({ ...writeOptions(u), isAdmin: true }, u.login, () => scopeFor(u));
+  return {
+    ...s,
+    get: () => { sameEpoch(startEpoch); return s.get(); },
+    commit: (next) => { sameEpoch(startEpoch); return s.commit(next); },
+    check: () => { sameEpoch(startEpoch); return s.check?.(); },
+  };
+}
 import { menuModelsForApps, models, modelsForApps, redactForApps, writableModelsForApps, readOnlyForApps, scopedWritableModels, uninstalledModels } from '../src/models/index.js';
 const MAX_AUDIT_MODELS = 20;
 
@@ -932,7 +956,7 @@ async function api(req, res, path) {
 
   if (path === '/api/session' && req.method === 'GET') {
     const status = integrationStatus();
-    return send(res, 200, { ...user, selection: undefined, canReset: user.isAdmin && RESET_ALLOWED, smtp: !!SMTP, integrations: { ...status, ...(status.eta ? { eta_env: etaConfig(ENV).apiUrl } : {}), smtp: !!SMTP } });
+    return send(res, 200, { ...user, selection: undefined, canReset: user.isAdmin && RESET_ALLOWED, smtp: !!SMTP, integrations: { ...status, ...(status.eta ? { eta_env: etaConfig(ENV).apiUrl } : {}), ...(status.flick ? { flick_env: flickConfig(ENV).env } : {}), smtp: !!SMTP } });
   }
   const action = ACTIONS[path];
   if (action && req.method === 'POST') {
@@ -1576,6 +1600,10 @@ const runJobs = async () => {
       const store = storeFor({ author: 'Scheduler', isAdmin: true }, 'scheduler');
       const pending = search(db, 'sms.campaign').filter((campaign) => campaign.followup_sms && search(db, 'sms.trace').some((trace) => trace.campaign_id === campaign.id && trace.state === 'outgoing'));
       for (const campaign of pending) await sendSmsCampaign(ENV, store, { id: campaign.id });
+    }
+    // Documents still open at Flick: refresh their status, and finish sends whose answer was lost (same Idempotency-Key).
+    if (integrationStatus(ENV).flick) {
+      await pollFlickDocuments(ENV, storeFor({ author: 'Scheduler', isAdmin: true }, 'scheduler'), { onError: (id, error) => log('error', 'Flick status refresh failed', { id, error }) });
     }
   } catch (e) {
     log('error', 'scheduled job failed', { error: e });

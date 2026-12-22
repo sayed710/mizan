@@ -4,6 +4,7 @@ import { create, read, search, updateSettings, write } from './orm.js';
 import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { postMove, payMove } from './models/accounting.js';
+import { upsertCurrencyRate } from './models/currency.js';
 import { postPayment, applyPaymentCredit, reverseEntry } from './models/pay.js';
 import { createCompanyWithDefaultInvoiceJournals } from './test-support/accounting-company.js';
 
@@ -236,4 +237,24 @@ test('P1 finding 2: foreign credit note exchange difference cannot be independen
   assert.throws(() => {
     reverseEntry(db, fxEntry, '2037-02-03');
   }, /settle|reconciliation|exchange/i);
+});
+
+test('payment notes give amounts in the currency of the document, not in dollars', () => {
+  const db0 = seed();
+  const eur = search(db0, 'res.currency').find((c) => c.name === 'EUR');
+  const rated = upsertCurrencyRate(write(db0, 'res.currency', eur.id, { active: true }), eur.id, { date: '2026-01-01', rate: 0.9, companyId: 1 });
+  const partner = create(rated, 'res.partner', { name: 'Euro Buyer', is_company: true });
+  const invoice = (db, price) => {
+    const made = create(db, 'account.move', { move_type: 'out_invoice', partner_id: partner.id, currency_id: eur.id, invoice_date: '2026-06-01', invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: price, tax: 0 }] });
+    return { db: postMove(made.db, made.id), id: made.id };
+  };
+  const first = invoice(partner.db, 100);
+  let db = payMove(first.db, first.id, 150, '2026-06-02');
+  const second = invoice(db, 80);
+  const payment = search(second.db, 'account.payment').find((p) => p.invoice_id === first.id);
+  db = applyPaymentCredit(second.db, payment.id, second.id, '2026-06-10');
+  const notes = db.messages.map((m) => m.body).filter((body) => /^(Payment of|Applied) |paid above/.test(body));
+  assert.equal(notes.length, 3, JSON.stringify(notes));
+  for (const body of notes) assert.match(body, /€/);
+  assert.ok(notes.every((body) => !body.includes('$')));
 });
