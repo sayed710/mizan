@@ -35,7 +35,7 @@ function mountDom(hash) {
 function buildFixture() {
   let db = seed();
   const baseCurrId = db.records['res.company'][0].currency_id;
-  const prod = create(db, 'product', { name: 'Desk Lamp', type: 'goods', list_price: 200, standard_price: 80 });
+  const prod = create(db, 'product', { name: 'Desk Lamp', type: 'goods', list_price: 200, cost: 80 });
   db = prod.db;
   const partnerEgypt = create(db, 'res.partner', { name: 'Nile Buyer', is_company: true, country: 'Egypt' });
   db = partnerEgypt.db;

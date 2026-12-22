@@ -23,7 +23,7 @@ const suppliedBankMoveError = 'A bank entry cannot be supplied when creating a t
 
 const inboundTypes = ['out_invoice', 'in_refund'];
 const outboundTypes = ['in_invoice', 'out_refund'];
-export const eligibleCounterpart = (account, company) => Boolean(account && account.active !== false && accountInCompany(account, company) && !['asset_cash', 'asset_receivable', 'liability_payable'].includes(account.account_type));
+export const eligibleCounterpart = (account, company) => Boolean(account && account.active !== false && !account.deprecated && accountInCompany(account, company) && !['asset_cash', 'asset_receivable', 'liability_payable'].includes(account.account_type));
 
 /** Why this line cannot settle this invoice/bill. */
 export function matchError(db, line, move) {

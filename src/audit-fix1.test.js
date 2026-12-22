@@ -218,7 +218,7 @@ test('PKG-03 item 3: intercompanyBill keeps untaxed Co1 invoice lines untaxed an
   const buyerExpense = search(db, 'account.account').find((a) => a.company_id === buyer.id && a.account_type === 'expense');
   const productRes = create(db, 'product', {
     name: 'Untaxed IC Item',
-    sale_price: 100,
+    list_price: 100,
     cost: 60,
     supplier_tax_id: null,
     purchase_tax: 14,

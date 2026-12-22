@@ -19,7 +19,7 @@ const sync = (base, next, opts = { isAdmin: false, author: 'Clerk' }) => applyDi
 const goods = (db, minQty = 5) => search(db, 'product').find((p) => p.type === 'goods' && Number(p.qty_available) >= minQty);
 
 function stockProduct(db, { name = 'Split Goods', qty = 10, cost = 10, tracking = 'none', valuation = 'real_time' } = {}) {
-  const p = create(db, 'product', { name, type: 'goods', cost, list_price: cost * 2, qty_available: 0, tracking, valuation, sale_tax: 0, tax: 0 });
+  const p = create(db, 'product', { name, type: 'goods', cost, list_price: cost * 2, qty_available: 0, tracking, valuation, sale_tax: 0 });
   if (qty <= 0) return { db: p.db, id: p.id };
   const rec = create(p.db, 'stock.picking', {
     picking_type: 'incoming', state: 'ready',

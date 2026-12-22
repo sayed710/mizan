@@ -584,7 +584,7 @@ test('5. Readonly due date row: in readonly mode renders both populated fields w
   let db = seed();
   const termRes = create(db, 'account.payment.term', {
     name: '30 Days Net',
-    line_ids: [{ value: 'balance', value_amount: 0, days: 30, end_of_month: false }],
+    line_ids: [{ value: 100, value_type: 'balance', nb_days: 30, delay_type: 'days_after' }],
   });
   db = termRes.db;
   const term = read(db, 'account.payment.term', termRes.id);
@@ -898,7 +898,7 @@ test('9. Inter-company bill due date: draft without onchange and stale due date 
 
   const productRes = create(db, 'product', {
     name: 'IC Item',
-    sale_price: 100,
+    list_price: 100,
     cost: 60,
     supplier_tax_id: null,
     purchase_tax: null,
