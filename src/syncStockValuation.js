@@ -88,7 +88,9 @@ function valuationOutcome(db, base, scope) {
 const inScope = (db, layer, { pickings, corrected, products, costed, counted, scrapped, landed, adjusted }) => (layer.kind === 'landed' ? (layer.value_adjustment ? adjusted.has(layer.product_id) : landed.size > 0 && products.has(layer.product_id)) : pickings.has(layer.picking_id) || corrected.has(layer.picking_id)) || (layer.opening && products.has(layer.product_id))
   || (layer.kind === 'revaluation' && costed.has(layer.product_id))
   || (layer.kind === 'adjustment' && layer.picking_id != null && counted.has(layer.product_id))
-  || (scrapped.has(layer.product_id) && isScrapLayer(db, layer));
+  || (scrapped.has(layer.product_id) && isScrapLayer(db, layer))
+  // Settling negative stock books a layer on the earlier delivery when the goods arrive.
+  || (layer.vacuum_of != null && products.has(layer.product_id));
 
 /** Transfers in the order the client validated them: a batch in its line order, the rest by id. */
 function validationOrder(original, changed, pickings) {
@@ -175,9 +177,10 @@ const nearToday = (date) => date >= addDays(today(), -1) && date <= addDays(toda
 function validateAgain(db, original, staged, rec, date) {
   const validate = models['stock.picking'].form.buttons.find((button) => button.label === 'Validate');
   const before = read(original, 'stock.picking', rec.id);
+  // The client validated these done quantities: they ship as set, beyond the stock on hand too (negative stock).
   const move_ids = (rec.move_ids ?? []).map(({ quantity, lot_id, ...line }) => {
     const lotName = line.lot_name || (lot_id ? read(staged, 'stock.lot', lot_id)?.name : '') || '';
-    return { ...line, ...(lotName ? { lot_name: lotName } : {}) };
+    return { ...line, quantity: line.qty, ...(lotName ? { lot_name: lotName } : {}) };
   });
   const pending = { ...(before ?? rec), state: before?.state === 'waiting' ? 'waiting' : 'ready', date_done: null, move_ids };
   const list = db.records['stock.picking'] ?? [];

@@ -55,7 +55,7 @@ test('delivery availability aggregates duplicate product demands', () => {
 test('delivery validation aggregates duplicate done quantities before consuming stock', () => {
   const p = stock();
   const picking = create(p.db, 'stock.picking', { picking_type: 'outgoing', state: 'waiting', move_ids: [{ product_id: p.id, qty: 6 }, { product_id: p.id, qty: 6 }] });
-  assert.throws(() => validatePicking(picking.db, read(picking.db, 'stock.picking', picking.id), { apply: () => { throw new Error('must not consume stock'); } }), /reserved for other operations/);
+  assert.throws(() => validatePicking(picking.db, read(picking.db, 'stock.picking', picking.id), { apply: () => { throw new Error('must not consume stock'); } }), /Not enough stock for Qodo stock: set the quantity to ship beyond the stock on hand/);
 });
 
 function manufacturing() {
