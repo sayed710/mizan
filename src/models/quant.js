@@ -466,7 +466,10 @@ export const quantModels = {
       if (before && (['product_id', 'location_id', 'lot_id', 'company_id'].some((k) => before[k] !== q[k]) || (before.package_id || null) !== (q.package_id || null) || !sameOwner(before.owner_id, q.owner_id))) return 'Quant identity cannot change';
       const badOwner = ownerError(db, q.owner_id);
       if (badOwner) return badOwner;
-      if (!before && q.owner_id && !consignmentOn(db)) return CONSIGNMENT_OFF;
+      // A new owner needs the setting; stock already kept for that owner still moves to new places, packages and returns
+      // with the setting off (Odoo's group only hides the owner fields), as pickingOwnerGuard allows its transfers.
+      if (!before && q.owner_id && !consignmentOn(db)
+        && !records(db, 'stock.quant').some((r) => r.id !== q.id && r.product_id === q.product_id && (r.company_id ?? 1) === (q.company_id ?? 1) && r.owner_id === q.owner_id)) return CONSIGNMENT_OFF;
       if (q.package_id) {
         const pkg = read(db, 'stock.quant.package', q.package_id);
         // An emptied quant may outlive its deleted package.

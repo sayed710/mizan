@@ -273,18 +273,22 @@ function splitReservedLine(line, chunks, isSerial) {
  * it only differed from by quantity (an Odoo move keeps one demand, however many move lines reserve it). A line whose
  * done quantity was entered stays as it is.
  */
-export function releasePlaces(lines) {
+export function releasePlaces(lines, { keepOwner = false } = {}) {
   const out = [];
   const byKey = new Map();
   for (const l of lines) {
     // The owner a reservation found goes with the place: the next reservation looks again (Odoo drops the move lines).
-    const { location_id, owner_id, ...line } = l;
-    if (line.quantity != null && line.quantity !== '') { out.push(l); continue; }
+    // `keepOwner` (a later route step) keeps it: Odoo reserves a chained move from what the earlier step's lines brought,
+    // owner by owner (stock.move _get_available_move_lines).
+    const { location_id, owner_id, ...bare } = l;
+    if (bare.quantity != null && bare.quantity !== '') { out.push(l); continue; }
+    const line = keepOwner && owner_id ? { ...bare, owner_id } : bare;
     const { qty, ...rest } = line;
     const key = JSON.stringify(Object.entries(rest).filter(([, v]) => v != null && v !== '').sort(([a], [b]) => (a < b ? -1 : 1)));
-    const at = location_id || owner_id ? byKey.get(key) : undefined;
+    const placed = location_id || owner_id;
+    const at = placed ? byKey.get(key) : undefined;
     if (at !== undefined) { out[at] = { ...out[at], qty: (Number(out[at].qty) || 0) + (Number(qty) || 0) }; continue; }
-    if (location_id || owner_id) byKey.set(key, out.length);
+    if (placed) byKey.set(key, out.length);
     out.push(line);
   }
   return out;
