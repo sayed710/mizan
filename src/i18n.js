@@ -6527,6 +6527,12 @@ const ar = {
   'Alert Date Reached': 'تم بلوغ تاريخ التنبيه',
   'The alert date has been reached for this lot/serial number': 'تم بلوغ تاريخ التنبيه لهذه الدفعة/الرقم التسلسلي',
   'This user will be responsible of the next activities related to logistic operations for this product.': 'سيكون هذا المستخدم مسؤولاً عن الأنشطة التالية المتعلقة بالعمليات اللوجستية لهذا المنتج.',
+  'Send Recall Email': 'إرسال بريد استدعاء المنتج',
+  'Select at least one delivery': 'اختر تسليماً واحداً على الأقل',
+  'Only deliveries of this lot/serial number can be recalled': 'لا يمكن الاستدعاء إلا لتسليمات رقم الدفعة/التسلسل هذا',
+  'Enter a subject': 'أدخل الموضوع',
+  'Enter the email body': 'أدخل نص البريد',
+  'Placeholders such as {{ object.partner_id.name }} and {{ object.recalled_lots }} are filled in for each delivery.': 'تُملأ العناصر النائبة مثل {{ object.partner_id.name }} و{{ object.recalled_lots }} لكل تسليم.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
