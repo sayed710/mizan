@@ -1170,3 +1170,40 @@ test('QODO R5-2: sync refuses a disposal partial row whose running balances disa
   assert.throws(() => synced(db, tamper({ cumulated: local.cumulated + 50 })));
   assert.throws(() => synced(db, tamper({ remaining: local.remaining - 50 })));
 });
+
+test('MEASURED Odoo 20: No Prorata disposal depreciates the period up to the disposal date, counted from the period start', () => {
+  // sina1 2026-12-18: 12000, 3 x 12 months, No Prorata, acquired 2026-07-15 (Odoo prorata date 2026-01-01), board 4000 / year.
+  // Disposed 2026-12-14: depreciation 4000 x (11 + 14/31) / 12 = 3817.20 on 2026-12-14, then loss 8182.80.
+  const baseDb = seed();
+  const accs = assetAccounts(baseDb, 1);
+  const lossAcc = accountId(baseDb, '680000', 1);
+  const made = create(baseDb, 'account.asset', {
+    name: 'Desk No Prorata', company_id: 1, acquisition_date: '2026-07-15', prorata_computation_type: 'none',
+    original_value: 12000, salvage_value: 0, method: 'linear', method_number: 3, method_period: '12', state: 'draft', ...accs,
+  });
+  const db = confirmAsset(made.db, read(made.db, 'account.asset', made.id));
+  assert.deepEqual(read(db, 'account.asset', made.id).depreciation_ids.map((l) => [l.date, l.amount]), [['2026-12-31', 4000], ['2027-12-31', 4000], ['2028-12-31', 4000]]);
+  const disposed = disposeAsset(db, read(db, 'account.asset', made.id), { date: '2026-12-14', lossAccountId: lossAcc });
+  const asset = read(disposed, 'account.asset', made.id);
+  assert.deepEqual(asset.depreciation_ids.map((l) => [l.date, l.amount, l.posted]), [['2026-12-14', 3817.2, true]]);
+  const disposal = read(disposed, 'account.move', asset.disposal_move_id);
+  assert.ok(disposal.line_ids.some((l) => l.account_id === accs.account_depreciation_id && l.debit === 3817.2));
+  assert.ok(disposal.line_ids.some((l) => l.account_id === lossAcc && l.debit === 8182.8));
+  assert.equal(read(applyDiff(db, diffDb(db, disposed), { isAdmin: false }), 'account.asset', made.id).state, 'close');
+});
+
+test('No Prorata: a resume that moves the first board line into the next month keeps the period start for a disposal', () => {
+  // Monthly, acquired 2026-01-10 (No Prorata start 2026-01-01). Paused 01-15, resumed 01-20: the January line moves to 02-05.
+  const baseDb = seed();
+  const made = create(baseDb, 'account.asset', {
+    name: 'Shifted No Prorata', company_id: 1, acquisition_date: '2026-01-10', prorata_computation_type: 'none',
+    original_value: 1200, salvage_value: 0, method: 'linear', method_number: 12, method_period: '1', state: 'draft', ...assetAccounts(baseDb, 1),
+  });
+  let db = confirmAsset(made.db, read(made.db, 'account.asset', made.id));
+  db = pauseAsset(db, read(db, 'account.asset', made.id), '2026-01-15');
+  db = resumeAsset(db, read(db, 'account.asset', made.id), '2026-01-20');
+  const resumed = read(db, 'account.asset', made.id);
+  assert.equal(resumed.depreciation_ids[0].date, '2026-02-05');
+  // Days earned in January count: the period still starts on 2026-01-01, not 2026-02-01.
+  assert.ok(partialDepreciationCents(resumed, '2026-01-30') > 0);
+});

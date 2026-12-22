@@ -72,7 +72,7 @@ test('D1-D2: scrap reason tags, legacy reason readable, transfer Scrap button an
   assert.equal(read(legacy.db, 'stock.scrap', legacy.id).reason, 'Legacy water damage');
 });
 
-test('D3: scrapping more than available at the location refuses with a clear message naming the available quantity', () => {
+test('D3: scrapping more than available at the location warns with the available quantity, and scraps anyway once confirmed', () => {
   let db = ensureMainWarehouse(seed());
   const w = wh(db);
   const shelf = create(db, 'stock.location', { name: 'Shelf B', parent_id: w.lot_stock_id, usage: 'internal' });
@@ -82,7 +82,18 @@ test('D3: scrapping more than available at the location refuses with a clear mes
   db = run(r2.db, 'stock.picking', r2.id, 'Validate').db;
 
   const sc = create(db, 'stock.scrap', { product_id: prod.id, scrap_qty: 5, location_id: shelf.id });
-  assert.throws(() => validateScrap(sc.db, read(sc.db, 'stock.scrap', sc.id)), /Only 3 Mug in stock/);
+  // Odoo's Insufficient Quantity To Scrap warning: declining keeps the draft, confirming scraps and the shelf goes negative.
+  const asked = [];
+  globalThis.confirm = (message) => { asked.push(message); return false; };
+  try {
+    const kept = validateScrap(sc.db, read(sc.db, 'stock.scrap', sc.id));
+    assert.equal(read(kept, 'stock.scrap', sc.id).state, 'draft');
+    assert.match(asked[0], /^Mug: Insufficient Quantity To Scrap\. The scrap of 5 is more than the 3 at .*Shelf B\. Scrap anyway\?$/);
+  } finally { delete globalThis.confirm; }
+  assert.equal(read(validateScrap(sc.db, read(sc.db, 'stock.scrap', sc.id), undefined, { confirmInsufficient: false }), 'stock.scrap', sc.id).state, 'draft');
+  const scrapped = validateScrap(sc.db, read(sc.db, 'stock.scrap', sc.id), undefined, { confirmInsufficient: true });
+  assert.equal(read(scrapped, 'stock.scrap', sc.id).state, 'done');
+  assert.equal(search(scrapped, 'stock.quant').filter((q) => q.product_id === prod.id && q.location_id === shelf.id).reduce((s, q) => s + q.quantity, 0), -2);
 
   // Quantity must be positive.
   const zeroSc = create(db, 'stock.scrap', { product_id: prod.id, scrap_qty: 0, location_id: shelf.id });

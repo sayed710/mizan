@@ -83,7 +83,8 @@ export function applyLots(db, picking, sign) {
       next = create(next, 'stock.lot', { name: m.lot_name, product_id: product.id, company_id: company, qty: Number(m.qty), expiration_date: m.expiration_date || null }).db;
     } else {
       const qty = (Number(lot.qty) || 0) + sign * Number(m.qty);
-      if (qty < 0) throw new Error(`Lot ${m.lot_name} has only ${lot.qty} units`);
+      // A lot may go negative like its quants (Odoo 20); a serial number holds one unit, so it cannot pass -1.
+      if (product.tracking === 'serial' && qty < -1 - 1e-8) throw new Error(`Serial ${m.lot_name} is already out of stock`);
       if (product.tracking === 'serial' && qty > 1) throw new Error(`Serial ${m.lot_name} is already in stock`);
       checkLotPermission(next, picking, lot, sign);
       next = write(next, 'stock.lot', lot.id, { qty });
@@ -155,7 +156,9 @@ export const logisticsModels = {
     guard: (db, before, lot) => {
       const company = lot.company_id ?? 1;
       if ((db.records['stock.lot'] ?? []).some((other) => other.id !== lot.id && (other.company_id ?? 1) === company && other.product_id === lot.product_id && other.name === lot.name)) return 'Lot name must be unique for this product and company';
-      if (!Number.isFinite(Number(lot.qty)) || Number(lot.qty) < 0) return 'Lot quantity must be nonnegative';
+      // A lot goes negative with its quants (Odoo 20 negative stock); a serial number by one unit at most.
+      if (!Number.isFinite(Number(lot.qty))) return 'Lot quantity must be a number';
+      if (read(db, 'product', lot.product_id)?.tracking === 'serial' && Number(lot.qty) < -1) return 'A serial number cannot be short by more than one unit';
       if (lot.cost != null && (!Number.isFinite(Number(lot.cost)) || Number(lot.cost) < 0)) return 'Cost must be a nonnegative number';
       if (read(db, 'product', lot.product_id)?.tracking === 'serial' && Number(lot.qty) > 1) return 'A serial number cannot have more than one unit';
       if (before && ['name', 'product_id', 'company_id'].some((key) => (before[key] ?? null) !== (lot[key] ?? null)) && (db.records['stock.quant'] ?? []).some((q) => q.lot_id === lot.id)) return 'A lot in stock cannot change its identity';
