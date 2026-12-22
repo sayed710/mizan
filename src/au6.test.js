@@ -155,16 +155,16 @@ test('Finding 14: Asset disposal clears the invoice line account and does not fo
   assert.ok(disposalMove, 'Disposal move must exist');
   assert.ok(isBalanced(disposalMove.line_ids), 'Disposal move must be balanced');
 
-  // Disposal move lines:
+  // Disposal move lines (Jan-Jun 2024 is depreciated first: half of the 800 yearly line = 400):
   // Credit Asset $10,000
-  // Debit Accumulated Depreciation $6,000
+  // Debit Accumulated Depreciation $6,400
   // Debit Clearing Account $5,000
-  // Credit Gain on Disposal $1,000
+  // Credit Gain on Disposal $1,400
   const lineFor = (accId) => disposalMove.line_ids.find((l) => l.account_id === accId);
   assert.equal(lineFor(assetAccountId).credit, 10000);
-  assert.equal(lineFor(depAccountId).debit, 6000);
+  assert.equal(lineFor(depAccountId).debit, 6400);
   assert.equal(lineFor(clearingAccountId).debit, 5000);
-  assert.equal(lineFor(gainAccountId).credit, 1000);
+  assert.equal(lineFor(gainAccountId).credit, 1400);
 
   // Clearing account 101401 nets to 0 from the invoice credit ($5,000) and disposal debit ($5,000)
   const clearingItems = journalItems(db, { from: '2024-01-01', to: '2024-12-31' })

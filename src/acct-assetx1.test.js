@@ -529,7 +529,10 @@ test('full taxed refund disposes depreciated bill asset and clears variant tax',
   const posted = postMove(bill.db, bill.id);
   const main = posted.records['account.asset'].find((a) => a.bill_id === bill.id);
   const variant = posted.records['account.asset'].find((a) => a.main_variant_id === main.id);
-  const running = confirmAsset(posted, main);
+  // The refund disposes on 2027-02-01: each ledger accrues its own January share, so the variant's excess needs a recovery account.
+  const recovery = create(posted, 'account.account', { name: 'Variant recovery', code: '799115', account_type: 'income_other' });
+  const withRecovery = write(recovery.db, 'account.asset', variant.id, { account_recovery_id: recovery.id });
+  const running = confirmAsset(withRecovery, read(withRecovery, 'account.asset', main.id));
   const runningBoth = confirmAsset(running, read(running, 'account.asset', variant.id));
   const depreciated = postDepreciation(runningBoth, read(runningBoth, 'account.asset', main.id), '2026-12-31');
   const refund = create(depreciated, 'account.move', { move_type: 'in_refund', partner_id: 2, invoice_date: '2027-02-01', reversed_entry_id: bill.id, invoice_line_ids: [{ name: 'Refund', qty: 1, price_unit: 1000, account_id: account.id, source_line_id: 'tax-disposal', ...snap }] });

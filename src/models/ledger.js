@@ -1725,6 +1725,41 @@ export function isPaymentMatched(db, payment, excludeLineId = null) {
   return matches.some((lineId) => !excludeLineId || lineId !== excludeLineId);
 }
 
+/**
+ * Odoo 20 books no entry for a payment whose method line has no outstanding account. Mizan keeps its journal and
+ * company fallbacks, so this mode needs the company to opt in (`payments_without_entry`) and no outstanding account
+ * to resolve for the payment; otherwise the payment is booked exactly as before.
+ */
+export function noEntryPaymentAllowed(db, journal, company, inbound, methodLine = null) {
+  if (read(db, 'res.company', company ?? 1)?.payments_without_entry !== true || !isLiquidityJournal(journal)) return false;
+  return !outstandingAccount(db, journal, company ?? 1, inbound, methodLine);
+}
+
+/** A posted invoice payment that has no journal entry; the bank match of its invoice settles it. */
+export const isNoEntryPayment = (p) => Boolean(p && p.state === 'posted' && !p.move_id && p.invoice_id != null
+  && !p.is_internal_transfer && !p.is_tax_payment && !p.return_id);
+
+const noEntryIndexes = new WeakMap();
+
+/** Posted no-entry payments of an invoice, built once per immutable payments array. */
+export function noEntryPaymentsOf(db, invoiceId) {
+  const records = db.records?.['account.payment'];
+  if (!records?.length) return [];
+  let index = noEntryIndexes.get(records);
+  if (!index) {
+    index = new Map();
+    for (const p of records) {
+      if (isNoEntryPayment(p)) index.set(p.invoice_id, [...(index.get(p.invoice_id) ?? []), p]);
+    }
+    noEntryIndexes.set(records, index);
+  }
+  return index.get(invoiceId) ?? [];
+}
+
+/** No-entry payments of an invoice that no bank statement line has matched yet, in payment order. */
+export const pendingNoEntryPayments = (db, invoice) => (invoice?.id == null ? [] : noEntryPaymentsOf(db, invoice.id)
+  .filter((p) => !isPaymentMatched(db, p)).sort((a, b) => a.id - b.id));
+
 const paymentStatementLinesCache = new WeakMap();
 
 /** Statement lines currently matched to a payment, using the same index as matching guards. */
@@ -1780,6 +1815,7 @@ function reconcileIndex(db) {
     for (const allocation of statement.allocations ?? []) {
       markPaymentMove(allocation.payment_move_id, statement.id);
       for (const paymentId of allocation.payment_ids ?? []) markPaymentId(paymentId, statement.id);
+      for (const paymentId of allocation.no_entry_payment_ids ?? []) markPaymentId(paymentId, statement.id);
     }
     if (statement.state === 'reconciled') {
       markPaymentMove(statement.payment_move_id, statement.id);
