@@ -6151,6 +6151,10 @@ const ar = {
   'Transfers with validated landed costs cannot be corrected; use a return or a new receipt instead': 'لا يمكن تصحيح التحويلات التي لها تكاليف إضافية معتمدة؛ استخدم مرتجعاً أو استلاماً جديداً بدلاً من ذلك',
   'Cannot go below the quantity already returned': 'لا يمكن النزول عن الكمية المرتجعة بالفعل',
   'The next transfer already took this quantity': 'أخذ التحويل التالي هذه الكمية بالفعل',
+  'Expiry has been reminded': 'تم التذكير بانتهاء الصلاحية',
+  'Alert Date Reached': 'تم بلوغ تاريخ التنبيه',
+  'The alert date has been reached for this lot/serial number': 'تم بلوغ تاريخ التنبيه لهذه الدفعة/الرقم التسلسلي',
+  'This user will be responsible of the next activities related to logistic operations for this product.': 'سيكون هذا المستخدم مسؤولاً عن الأنشطة التالية المتعلقة بالعمليات اللوجستية لهذا المنتج.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
