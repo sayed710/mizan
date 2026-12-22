@@ -20,7 +20,15 @@ function dayDiff(fromDate, toDate) {
 
 const isExpiredAlert = (r) => Boolean(r?.expiration_date && dayOf(r.expiration_date) <= today());
 
-const currentEmployeeId = (db) => employeeFor(db, currentActor()?.login)?.id ?? null;
+/**
+ * Odoo stock product.template responsible_id defaults to the creating user (default=lambda self: self.env.uid): the
+ * employee linked to `login`, unless the values set a Responsible themselves (null included) or an earlier default did.
+ */
+function responsibleDefault(db, vals, out, login) {
+  if (vals?.responsible_id !== undefined || out?.responsible_id !== undefined) return {};
+  const id = employeeFor(db, login)?.id ?? null;
+  return id ? { responsible_id: id } : {};
+}
 
 const EXPIRY_TIMES = ['expiration_time', 'use_time', 'removal_time', 'alert_time'];
 const MAX_GENERATED_LOTS = 1000;
@@ -294,12 +302,14 @@ export const lotExpiryModels = {
         // Odoo stock product.template responsible_id: who gets the product's logistic activities (the expiry alert).
         responsible_id: { type: 'many2one', relation: 'hr.employee', label: 'Responsible', hideWhen: (r) => r?.type === 'combo', help: 'This user will be responsible of the next activities related to logistic operations for this product.' },
       },
-      // Odoo defaults the Responsible to the user creating the product.
+      // Odoo defaults the Responsible to the user creating the product: in the web client, the signed-in user.
       createDefaults: (db, vals = {}) => {
         const out = { ...base.createDefaults?.(db, vals) };
-        const me = vals?.responsible_id === undefined && out.responsible_id === undefined ? currentEmployeeId(db) : null;
-        return me ? { ...out, responsible_id: me } : out;
+        return { ...out, ...responsibleDefault(db, vals, out, currentActor()?.login) };
       },
+      // The server has no process-wide signed-in user, so its REST create passes the authenticated caller's login for
+      // that request (server/api.js), and an API-created product gets its creator as Responsible too.
+      creatorDefaults: (db, vals = {}, login = null) => ({ ...base.creatorDefaults?.(db, vals, login), ...responsibleDefault(db, vals, null, login) }),
       defaults: (id) => ({ ...base.defaults?.(id), use_expiration_date: false, expiration_time: 0, use_time: 0, removal_time: 0, alert_time: 0 }),
       prepareCreate: (db, vals = {}) => {
         const prepared = base.prepareCreate?.(db, vals);
