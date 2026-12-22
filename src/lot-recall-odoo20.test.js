@@ -124,12 +124,21 @@ test('the recall wizard offers the deliveries, Odoo\'s recall text and a preview
   const foreign = create(other.db, 'mail.template', { name: 'Other company', model: 'stock.picking', subject: 'x', body: 'y', company_id: 2 });
   db = foreign.db;
   const spec2 = lotRecallWizard(db, read(db, 'stock.lot', lot.id));
-  assert.equal(field(spec2, 'template_id').default, tpl.id, 'a saved recall template is the default');
+  // Odoo opens on its own recall template: a saved transfer template (here any, recall or not) is never pre-selected,
+  // so the built-in recall text stays the default until the user picks one (Qodo, PR #473).
+  const unrelated = create(db, 'mail.template', { name: 'Delivery slip note', model: 'stock.picking', subject: 'Your delivery {{ object.name }} is on its way', body: 'Thank you for your order.' });
+  const spec3 = lotRecallWizard(unrelated.db, read(unrelated.db, 'stock.lot', lot.id));
+  assert.equal(field(spec3, 'template_id').default, null, 'an unrelated transfer template is not pre-selected');
+  assert.equal(defaults(spec3).subject, RECALL_DEFAULTS.en.subject);
+  assert.equal(defaults(spec3).body, RECALL_DEFAULTS.en.body);
+  assert.equal(field(spec2, 'template_id').default, null, 'no saved template is pre-selected');
+  assert.equal(defaults(spec2).subject, RECALL_DEFAULTS.en.subject);
+  assert.deepEqual(spec2.onchange({ ...defaults(spec2), template_id: tpl.id, lang: 'en' }, 'template_id', db), { subject: 'Recall {{ object.name }}', body: 'Return {{ object.recalled_lots }}' }, 'picking a saved template loads it');
   assert.equal(field(spec2, 'template_id').domain(read(db, 'mail.template', tpl.id)), true);
   assert.equal(field(spec2, 'template_id').domain(read(db, 'mail.template', other.id)), false);
   assert.equal(field(spec2, 'template_id').domain(read(db, 'mail.template', foreign.id)), false);
-  assert.equal(defaults(spec2).subject, 'Recall {{ object.name }}');
-  assert.deepEqual(spec2.onchange({ ...defaults(spec2), lang: 'ar' }, 'lang', db), { subject: 'استدعاء {{ object.name }}', body: 'Return {{ object.recalled_lots }}' });
+  assert.deepEqual(spec2.onchange({ ...defaults(spec2), template_id: tpl.id, lang: 'ar' }, 'lang', db), { subject: 'استدعاء {{ object.name }}', body: 'Return {{ object.recalled_lots }}' });
+  assert.deepEqual(spec2.onchange({ ...defaults(spec2), lang: 'ar' }, 'lang', db), RECALL_DEFAULTS.ar, 'with no template, the language switches the built-in text');
   assert.deepEqual(spec2.onchange({ ...defaults(spec2), template_id: null, lang: 'en' }, 'template_id', db), RECALL_DEFAULTS.en);
   assert.deepEqual(spec2.onchange({ ...defaults(spec2), template_id: other.id, lang: 'en' }, 'template_id', db), RECALL_DEFAULTS.en, 'a template of another kind is ignored');
   assert.deepEqual(spec2.onchange(defaults(spec2), 'subject', db), {});

@@ -140,10 +140,11 @@ const chosen = (db, lot, ids) => {
 export function lotRecallWizard(db, lot) {
   // The button shows only for a delivered lot; with no delivery left the wizard opens empty and Send explains why.
   const entries = lotRecallDeliveries(db, lot);
-  const templates = recallMailTemplates(db, lot);
-  const template = templates[0] ?? null;
+  // Odoo opens the composer on its own recall template (stock.mail_template_data_stock_picking_recall), never on
+  // whichever transfer template comes first: the wizard starts from the built-in recall text with no saved template,
+  // and a saved transfer template replaces it only when the user picks one (clearing it brings the recall text back).
   const langCode = defaultLang();
-  const text = templateText(template, langCode);
+  const text = templateText(null, langCode);
   const offered = new Set(entries.map((entry) => entry.picking.id));
   const preview = (vals, currentDb) => {
     const activeDb = currentDb ?? db;
@@ -172,7 +173,7 @@ export function lotRecallWizard(db, lot) {
         type: 'many2one',
         relation: 'mail.template',
         label: 'Mail Template',
-        default: template?.id ?? null,
+        default: null,
         domain: (tpl) => recallMailTemplates(db, lot).some((t) => t.id === tpl.id),
       },
       { name: 'lang', type: 'selection', label: 'Language', options: LANGUAGES, default: langCode },
