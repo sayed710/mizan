@@ -2,8 +2,8 @@
 // Transfers, Pick, Pack, Delivery Orders) plus a company Dropship type. A transfer's operation type sets its
 // `picking_type` code, which the rest of Mizan still reads, so transfers stored without an operation type keep working.
 // Extends warehouse.js stock.warehouse and stock.picking (which spreads sales.js stock.picking).
-import { create, getActiveCompany, read, write } from '../orm.js';
-import { SHIPPING_POLICIES, today } from './common.js';
+import { create, getActiveCompany, nextId, read, write } from '../orm.js';
+import { SHIPPING_POLICIES, pad, today } from './common.js';
 import { pickingActionModels } from './picking-actions.js';
 import { warehouseModels } from './warehouse.js';
 import { externalLocationId, nextPickingName, resolvePickingTypeId, transferWarehouse, transitEdgeCode, warehouseTypeField } from './stock-location.js';
@@ -386,8 +386,9 @@ export const pickingTypeModels = {
           const order = v.sale_id && !v.return_of && v.picking_type === 'outgoing' ? read(next, 'sale.order', v.sale_id) : null;
           v = { ...v, move_type: order?.picking_policy || type?.move_type || 'direct' };
         }
-        if (!v.name && type?.sequence_code?.trim()) {
-          v = { ...v, name: nextPickingName(next, type.sequence_code) };
+        // Numbered here, not in the defaults: a new form would save a default name over the operation type's number.
+        if (!v.name) {
+          v = { ...v, name: type?.sequence_code?.trim() ? nextPickingName(next, type.sequence_code) : `WH/${pad(nextId(next, 'stock.picking'))}` };
         }
         return { db: next, vals: v };
       },
