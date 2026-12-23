@@ -171,7 +171,8 @@ export const quotePlusModels = {
     fields: {
       ...order.fields,
       sale_order_template_id: { type: 'many2one', relation: 'sale.order.template', label: 'Quotation Template' },
-      validity_date: { ...order.fields.validity_date },
+      // A copy starts with a fresh expiry date and without the customer's acceptance (Odoo copy=False).
+      validity_date: { ...order.fields.validity_date, copy: false },
       option_ids: {
         ...productLines('Optional Products', 'list_price'),
         fields: {
@@ -182,9 +183,9 @@ export const quotePlusModels = {
         },
       },
       ...acceptanceFields,
-      signed_by: { type: 'char', label: 'Signed By', readonly: true },
-      signed_on: { type: 'date', label: 'Signed On', readonly: true },
-      signature: { type: 'text', label: 'Signature' },
+      signed_by: { type: 'char', label: 'Signed By', readonly: true, copy: false },
+      signed_on: { type: 'date', label: 'Signed On', readonly: true, copy: false },
+      signature: { type: 'text', label: 'Signature', copy: false },
       is_expired: { type: 'boolean', label: 'Expired', compute: (r) => expired(r, r.expiry_checked_date > today() ? r.expiry_checked_date : today()) },
     },
     defaults: (id) => ({ ...order.defaults(id), option_ids: [], require_signature: false, require_payment: false, prepayment_percent: 0 }),
