@@ -40,3 +40,57 @@ test('W10: the draft from an order has no dates and takes its rate when posted',
   assert.equal(posted.invoice_currency_rate, rateAt(db, 2, today(), 1));
   assert.notEqual(posted.invoice_currency_rate, draft.invoice_currency_rate);
 });
+
+const lamp = { product_id: 7, qty: 10, price_unit: 100, tax: 14 };
+const onDelivery = () => write(seed(), 'product', 7, { invoice_policy: 'delivery' });
+const transferOf = (db, orderId) => search(db, 'stock.picking').find((p) => p.sale_id === orderId && !['done', 'cancel'].includes(p.state));
+/** Validate the order's open transfer with `quantity` done and no backorder. */
+const deliver = (db, orderId, quantity) => {
+  const picking = transferOf(db, orderId);
+  db = write(db, 'stock.picking', picking.id, { move_ids: picking.move_ids.map((l) => ({ ...l, quantity })) });
+  const button = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
+  return button.run(db, read(db, 'stock.picking', picking.id), {}, { backorder: false }).db;
+};
+const giveBack = (db, pickingId, quantity) => {
+  db = press(db, 'stock.picking', pickingId, 'Return');
+  const back = search(db, 'stock.picking').at(-1);
+  db = write(db, 'stock.picking', back.id, { move_ids: back.move_ids.map((l) => ({ ...l, qty: quantity, quantity })) });
+  if (read(db, 'stock.picking', back.id).state === 'draft') db = press(db, 'stock.picking', back.id, 'Mark as Todo');
+  return press(db, 'stock.picking', back.id, 'Validate');
+};
+const statusOf = (db, orderId) => read(db, 'sale.order', orderId).invoice_status;
+
+test('W2: returned goods show To Invoice and the regular invoice is a credit note', () => {
+  const order = confirmed(onDelivery(), [lamp]);
+  const picking = transferOf(order.db, order.id);
+  let db = deliver(order.db, order.id, 10);
+  db = press(db, 'sale.order', order.id, 'Create Invoice');
+  db = press(db, 'account.move', lastInvoice(db, order.id).id, 'Confirm');
+  db = giveBack(db, picking.id, 2);
+  assert.equal(statusOf(db, order.id), 'to_invoice');
+  db = press(db, 'sale.order', order.id, 'Create Invoice');
+  const credit = lastInvoice(db, order.id);
+  assert.equal(credit.move_type, 'out_refund');
+  assert.deepEqual(credit.invoice_line_ids.map((l) => l.qty), [2]);
+  assert.equal(credit.amount_total, 228);
+  assert.equal(read(db, 'sale.order', order.id).order_line[0].qty_invoiced, 8);
+  db = press(db, 'account.move', credit.id, 'Confirm');
+  assert.equal(read(db, 'account.move', credit.id).state, 'posted');
+  assert.notEqual(statusOf(db, order.id), 'to_invoice');
+});
+
+test('W2: an advance above what was delivered is paid back by the final credit note, once', () => {
+  const order = confirmed(onDelivery(), [lamp]);
+  let db = press(order.db, 'sale.order', order.id, 'Down Payment', { method: 'percentage', amount: 50 });
+  db = press(db, 'account.move', lastInvoice(db, order.id).id, 'Confirm');
+  db = deliver(db, order.id, 2);
+  db = press(db, 'sale.order', order.id, 'Create Invoice');
+  const credit = lastInvoice(db, order.id);
+  assert.equal(credit.move_type, 'out_refund');
+  // Delivered 228 less the whole 570 advance.
+  assert.equal(credit.amount_total, 342);
+  assert.throws(() => press(db, 'sale.order', order.id, 'Create Invoice'), /Nothing left to invoice/);
+  db = press(db, 'account.move', credit.id, 'Confirm');
+  const net = invoicesOf(db, order.id).reduce((s, m) => s + (m.move_type === 'out_refund' ? -1 : 1) * read(db, 'account.move', m.id).amount_total, 0);
+  assert.equal(Math.round(net * 100), 22800);
+});

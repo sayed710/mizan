@@ -5,6 +5,7 @@ import { billLineOf, purchaseLineId } from './purchase-links.js';
 import { dueDate } from './terms.js';
 import { amounts, parseAmount, today } from './common.js';
 import { mapLineAccount, resolveDocumentJournal } from './ledger.js';
+import { documentCurrency } from '../money.js';
 // Function-only cycle with sales.js (the picking-to-order quantity sync it shares); nothing runs at import time.
 import { addLineQty, fromStock, linesWithAddedQty, toStock } from './sales.js';
 
@@ -63,10 +64,12 @@ function advanceDeductions(db, order, exceptId = null) {
       balances.set(line.down_payment_key, { line, qty: Number(line.qty) });
     }
   }
+  // A credit note made from the order (goods and the advance it pays back) holds that advance back while still a draft.
+  const paysBack = (m, line) => Number(line.qty) > 0 && m.invoice_line_ids.some((l) => !l.down_payment_key);
   for (const m of moves) for (const line of m.invoice_line_ids ?? []) {
     const balance = balances.get(line.down_payment_key);
     if (!balance) continue;
-    if (m.move_type === 'out_refund' && m.state === 'posted') balance.qty -= Number(line.qty) || 0;
+    if (m.move_type === 'out_refund' && (m.state === 'posted' || paysBack(m, line))) balance.qty -= Number(line.qty) || 0;
     else if (m.move_type === 'out_invoice' && Number(line.qty) < 0) balance.qty += Number(line.qty);
   }
   return [...balances.values()].filter((b) => b.qty > 1e-9).map(({ line, qty }) => ({ ...line, qty: -qty }));
@@ -131,7 +134,7 @@ const invoiceableQty = (db, line) => (read(db, 'product', line.product_id)?.invo
 export const qtyToInvoice = (db, line, order = null) => {
   if (order && read(db, 'product', line.product_id)?.type === 'combo') {
     const items = (order.order_line ?? []).filter((item) => line.sale_line_key && item.combo_parent_key === line.sale_line_key);
-    if (!items.some((item) => qtyToInvoice(db, item) > 1e-9)) return 0;
+    if (!items.some((item) => Math.abs(qtyToInvoice(db, item)) > 1e-9)) return 0;
     // The parent follows its components: invoiceable in proportion to the least-invoiceable one.
     const ratio = Math.min(...items.map((item) => (Number(item.qty) ? invoiceableQty(db, item) / Number(item.qty) : 0)));
     return (Number(line.qty) || 0) * ratio - (Number(line.qty_invoiced) || 0);
@@ -141,7 +144,6 @@ export const qtyToInvoice = (db, line, order = null) => {
 /** Invoice/bill what is not invoiced yet (ordered quantities) and return where to go. */
 export function invoiceFrom(db, order, moveType, originField, options = {}) {
   const companyId = order.company_id ?? 1;
-  const journal = resolveDocumentJournal(db, { move_type: moveType, company_id: companyId }, { required: true }).id;
   const method = options.method ?? 'regular';
   if (!['regular', 'percentage', 'fixed'].includes(method)) throw new Error('Choose a valid invoicing method');
   if (moveType === 'out_invoice' && order.order_line.some((l) => !l.sale_line_key)) {
@@ -151,7 +153,8 @@ export function invoiceFrom(db, order, moveType, originField, options = {}) {
   const invoiceable = (l) => invoiceableQty(db, l);
   let lines = order.order_line
     .map((l) => ({ ...l, qty: qtyToInvoice(db, l, order) }))
-    .filter((l) => l.qty > 0)
+    // Goods taken back after invoicing are billed as a negative quantity; a vendor bill only takes what is left to bill.
+    .filter((l) => (moveType === 'out_invoice' ? Math.abs(l.qty) > 1e-9 : l.qty > 0))
     // A line without its own description is labelled with the product, as when the product is picked on the invoice.
     .map(({ qty_invoiced, qty_delivered, purchase_method, ...l }) => (l.name?.trim() || !l.product_id ? l : { ...l, name: read(db, 'product', l.product_id)?.name || '' }))
     // A bill line keeps the link to its order line; receipt and billing bookkeeping stays on the order.
@@ -159,14 +162,20 @@ export function invoiceFrom(db, order, moveType, originField, options = {}) {
   if (method !== 'regular') lines = downPaymentLines(db, order, method, options.amount);
   else if (lines.length && moveType === 'out_invoice') {
     if (order.order_line.every((l) => invoiceable(l) >= (Number(l.qty) || 0)) && search(db, 'account.move').some((m) => m.sale_id === order.id && m.move_type === 'out_invoice' && m.state === 'draft' && (m.invoice_line_ids ?? []).some((l) => l.down_payment_key && Number(l.qty) > 0))) throw new Error('Post or cancel the draft down payment before creating the final invoice');
-    lines = refreshAdvanceDeductions(db, order, lines);
+    // Odoo takes every advance not yet deducted off the regular invoice, even when that leaves it negative.
+    lines = [...lines, ...advanceDeductions(db, order)];
   }
   if (!lines.length) throw new Error('Nothing left to invoice: everything ordered or delivered is already invoiced');
+  // Odoo action_switch_move_type: a negative regular invoice (a return, or an advance above what was delivered) is a credit note.
+  const credit = moveType === 'out_invoice' && method === 'regular' && amounts(lines, documentCurrency(db, order)).total < 0;
+  if (credit) lines = lines.map((l) => ({ ...l, qty: -l.qty }));
+  const type = credit ? 'out_refund' : moveType;
+  const journal = resolveDocumentJournal(db, { move_type: type, company_id: companyId }, { required: true }).id;
   const term = read(db, 'account.payment.term', order.payment_term_id);
   const { db: next, id } = create(db, 'account.move', {
     company_id: companyId,
     journal_id: journal ?? null,
-    move_type: moveType,
+    move_type: type,
     partner_id: order.partner_invoice_id ?? order.partner_id,
     invoice_payment_term_id: term?.id ?? null,
     // Odoo: a draft made from a sales order has no date; posting sets the date, the due date and the currency rate.
@@ -182,7 +191,7 @@ export function invoiceFrom(db, order, moveType, originField, options = {}) {
     [originField]: order.id,
     invoice_line_ids: lines,
   });
-  return { db: syncInvoicedQty(next, read(next, 'account.move', id)), go: `#/accounting/${moveType === 'out_invoice' ? 'invoices' : 'bills'}/${id}` };
+  return { db: syncInvoicedQty(next, read(next, 'account.move', id)), go: `#/accounting/${credit ? 'credit-notes' : moveType === 'out_invoice' ? 'invoices' : 'bills'}/${id}` };
 }
 
 export function invoiceSelectedSalesOrders(db, ids) {

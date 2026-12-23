@@ -299,7 +299,7 @@ const invoiceStatus = (r, confirmed) => {
 };
 const saleInvoiceStatus = (r, db) => {
   if (r.state !== 'sale' || !r.order_line?.length) return 'no';
-  if (r.order_line.some((l) => qtyToInvoice(db, l, r) > 1e-9)) return 'to_invoice';
+  if (r.order_line.some((l) => Math.abs(qtyToInvoice(db, l, r)) > 1e-9)) return 'to_invoice';
   return r.order_line.every((l) => (Number(l.qty_invoiced) || 0) >= (Number(l.qty) || 0) - 1e-9) ? 'invoiced' : 'no';
 };
 const INVOICE_STATUS = [['no', 'Nothing to Invoice'], ['to_invoice', 'To Invoice'], ['invoiced', 'Fully Invoiced']];
