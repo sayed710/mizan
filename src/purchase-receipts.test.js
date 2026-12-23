@@ -413,7 +413,7 @@ test('Deliver To only accepts an active warehouse of the order company; a compan
 });
 
 test("an inter-company quote plans its lines on the buying company's vendor lines, never the seller company's", async () => {
-  const { createCompany, ensureMainCompany, interCompanyRules } = await import('./models/company.js');
+  const { createCompany, ensureMainCompany } = await import('./models/company.js');
   const main = ensureMainCompany(seed());
   let db = createCompany(main, { name: 'Buyer Co', currency_id: read(main, 'res.company', 1).currency_id, intercompany_rule: 'sale_purchase' }).db;
   db = write(db, 'product', 2, { company_id: null });
