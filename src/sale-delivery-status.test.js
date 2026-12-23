@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { create, read, search, write } from './orm.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
-import { today } from './models/common.js';
+import { addDays, today } from './models/common.js';
 import { openReturnPicking, returnAllLines } from './models/picking-corrections.js';
 import { applyDiff, diffDb } from './sync.js';
 import { duplicateValues } from './duplicate.js';
@@ -103,4 +103,19 @@ test('the server refuses a forged warehouse change on a confirmed order', () => 
   const db = run(made.db, 'sale.order', made.id, 'Confirm');
   const forged = { ...db, records: { ...db.records, 'sale.order': db.records['sale.order'].map((o) => (o.id === made.id ? { ...o, warehouse_id: two.id } : o)) } };
   assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /confirmed order/);
+});
+
+test('a delivery is due on the promised date, else the expected date, on the client and the server', () => {
+  const made = order(seed(), { order_line: [{ product_id: 7, qty: 4, price_unit: 100, tax: 0, customer_lead: 5 }] });
+  const confirmed = run(made.db, 'sale.order', made.id, 'Confirm');
+  const deadline = (db) => pickingsOf(db, made.id)[0].date_deadline;
+  assert.equal(deadline(confirmed), addDays(today(), 5));
+  assert.equal(deadline(applyDiff(made.db, diffDb(made.db, confirmed), { isAdmin: true })), addDays(today(), 5));
+
+  const promised = write(confirmed, 'sale.order', made.id, { commitment_date: addDays(today(), 9) });
+  assert.equal(deadline(promised), addDays(today(), 9));
+  const cleared = write(promised, 'sale.order', made.id, { commitment_date: null });
+  assert.equal(deadline(cleared), addDays(today(), 5));
+  assert.equal(deadline(applyDiff(promised, diffDb(promised, cleared), { isAdmin: true })), addDays(today(), 5));
+  assert.throws(() => write(cleared, 'stock.picking', pickingsOf(cleared, made.id)[0].id, { date_deadline: null }), /Deadline cannot be changed/);
 });

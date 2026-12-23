@@ -52,10 +52,10 @@ test('Sale delivery deadline follows commitment_date and moves only on open deli
   assert.equal(read(orderOnly, 'stock.picking', openCopy.id).scheduled_date, d1);
   assert.equal(read(orderOnly, 'stock.picking', del.id).date_deadline, d1);
 
-  // Sale order without commitment_date -> empty deadline
+  // Sale order without commitment_date -> due on the expected date (today without a lead time)
   const noDate = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: prod.id, qty: 1, price_unit: 50, tax: 0 }] });
   const noDateDb = run(noDate.db, 'sale.order', noDate.id, 'Confirm');
-  assert.equal(search(noDateDb, 'stock.picking').find((p) => p.sale_id === noDate.id).date_deadline ?? null, null);
+  assert.equal(search(noDateDb, 'stock.picking').find((p) => p.sale_id === noDate.id).date_deadline, today());
 });
 
 test('Purchase receipt deadline follows policy (earliest for ASAP, latest for all at once) and planned date changes', () => {
