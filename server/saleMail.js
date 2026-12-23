@@ -66,8 +66,7 @@ export function orderPdfSpec(db, order) {
     ...totals.subtotals.flatMap((s) => [[tr(s.name), s.amount], ...s.groups.map((g) => [tr(g.name), g.amount])]),
     ...(totals.subtotals.some((s) => s.groups.length) ? [] : [[tr('Taxes'), order.amount_tax]]),
     [tr('Total'), totals.total],
-  // Plain rows: the renderer's 'total' kind rules a line through the text.
-  ].map(([label, value]) => row(label, money(value)));
+  ].map(([label, value], i, all) => row(label, money(value), i === all.length - 1 ? { kind: 'total' } : {}));
   const terms = saleTerms(db, order);
   return {
     title: `${tr(saleTitle(order))} ${order.name}`, company, lang,

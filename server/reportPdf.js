@@ -10,6 +10,8 @@ const SECTION_BG = [0.96, 0.97, 0.98];
 const RULE = [0.12, 0.14, 0.19];
 
 const ROW_H = 13;
+/** From a row's top to its text baseline: the rule above the row and its band stay clear of the letters. */
+const BASELINE = 8;
 const ROW_GAP = 4;
 const HEADER_H = 20;
 const MIN_LABEL_W = 90;
@@ -312,10 +314,10 @@ export async function renderReportPdf(spec, builderFactory = createPdfBuilder) {
     const drawHalfRowLine = (info, boxLeft, boxSlots, rowY, lineIdx) => {
       if (!info) return;
       const { row, kind, bold, labelSlot, labelX, labelLines, textWraps } = info;
-      if (kind === 'section') pdf.fillRect(boxLeft, rowY - 3, halfW, ROW_H - 2, SECTION_BG);
+      if (kind === 'section') pdf.fillRect(boxLeft, rowY - 3, halfW, ROW_H + 3, SECTION_BG);
       if (kind === 'total' && lineIdx === 0) pdf.drawLine(boxLeft, rowY - 3, boxLeft + halfW, rowY - 3, { width: 0.75, color: RULE });
       if (lineIdx < labelLines.length) {
-        pdf.drawText(labelX, rowY, labelLines[lineIdx], {
+        pdf.drawText(labelX, rowY + BASELINE, labelLines[lineIdx], {
           size: 8.5,
           bold,
           color: bold ? DARK : (row.muted ? MUTED : DARK),
@@ -327,7 +329,7 @@ export async function renderReportPdf(spec, builderFactory = createPdfBuilder) {
         const slot = boxSlots[vIdx];
         if (wrapped) {
           if (lineIdx < wrapped.lines.length) {
-            pdf.drawText(slot.x, rowY, wrapped.lines[lineIdx], { size: wrapped.size, bold, color: DARK, align: slot.align });
+            pdf.drawText(slot.x, rowY + BASELINE, wrapped.lines[lineIdx], { size: wrapped.size, bold, color: DARK, align: slot.align });
           }
           continue;
         }
@@ -338,7 +340,7 @@ export async function renderReportPdf(spec, builderFactory = createPdfBuilder) {
         const maxTextW = Math.max(14, slot.width - CELL_PAD_X);
         const measured = pdf.measureText(text, 8.5, bold);
         const size = measured > maxTextW && measured > 0 ? Math.max(5.5, (8.5 * maxTextW) / measured) : 8.5;
-        pdf.drawText(slot.x, rowY, text, { size, bold, color: DARK, align: slot.align });
+        pdf.drawText(slot.x, rowY + BASELINE, text, { size, bold, color: DARK, align: slot.align });
       }
     };
     drawSplitHeaders();
@@ -414,10 +416,10 @@ export async function renderReportPdf(spec, builderFactory = createPdfBuilder) {
       for (let line = 0; line < lineCount; line += 1) {
         pdf.ensureSpace(ROW_H, drawTableHeader);
         const rowY = pdf.y;
-        if (kind === 'section') pdf.fillRect(MARGIN_X, rowY - 3, CONTENT_W, ROW_H - 2, SECTION_BG);
+        if (kind === 'section') pdf.fillRect(MARGIN_X, rowY - 3, CONTENT_W, ROW_H + 3, SECTION_BG);
         if (kind === 'total' && line === 0) pdf.drawLine(MARGIN_X, rowY - 3, PAGE_W - MARGIN_X, rowY - 3, { width: 0.75, color: RULE });
         if (line < labelLines.length) {
-          pdf.drawText(labelX, rowY, labelLines[line] ?? '', {
+          pdf.drawText(labelX, rowY + BASELINE, labelLines[line] ?? '', {
             size: 9,
             bold,
             color: bold ? DARK : (row.muted ? MUTED : DARK),
@@ -429,7 +431,7 @@ export async function renderReportPdf(spec, builderFactory = createPdfBuilder) {
           const slot = slots[sIndex + 1];
           if (wrapped) {
             if (line < wrapped.lines.length) {
-              pdf.drawText(slot.x, rowY, wrapped.lines[line], { size: wrapped.size, bold, color: DARK, align: slot.align });
+              pdf.drawText(slot.x, rowY + BASELINE, wrapped.lines[line], { size: wrapped.size, bold, color: DARK, align: slot.align });
             }
             continue;
           }
@@ -440,7 +442,7 @@ export async function renderReportPdf(spec, builderFactory = createPdfBuilder) {
           const maxTextW = Math.max(16, slot.width - CELL_PAD_X);
           const measured = pdf.measureText(text, 9, bold);
           const size = measured > maxTextW && measured > 0 ? Math.max(2, (9 * maxTextW) / measured) : 9;
-          pdf.drawText(slot.x, rowY, text, {
+          pdf.drawText(slot.x, rowY + BASELINE, text, {
             size,
             bold,
             color: DARK,
