@@ -77,6 +77,7 @@ import { extendBatchForWave, extendPickingForWave } from './wave.js';
 import { packageModels } from './package.js';
 import { extendPickingForPackages } from './put-in-pack.js';
 import { lotExpiryModels } from './lot-expiry.js';
+import { lotSequenceModels } from './lot-sequence.js';
 import { putawayModels, extendPickingForPutaway } from './putaway-models.js';
 import { lotTraceModels } from './lot-trace.js';
 import { scrapModels, extendPickingForScrap } from './scrap.js';
@@ -165,6 +166,7 @@ MODEL_MODULES.physicalInventoryModels = physicalInventoryModels;
 MODEL_MODULES.locationFieldModels = locationFieldModels; // stock.location and product.category (valuation-changes.js)
 MODEL_MODULES.pickingTypeModels = pickingTypeModels; // stock.warehouse (warehouse.js), stock.picking (picking-actions.js)
 MODEL_MODULES.productionWarehouseModels = productionWarehouseModels; // mrp.production (workorder.js)
+MODEL_MODULES.lotSequenceModels = lotSequenceModels;
 MODEL_MODULES.lotExpiryModels = lotExpiryModels;
 MODEL_MODULES.packageModels = packageModels;
 MODEL_MODULES.lotTraceModels = lotTraceModels;
@@ -966,6 +968,7 @@ const allApps = [
       { label: 'Email', children: [{ key: 'mail-templates', label: 'Email Templates', model: 'mail.template' }] },
       { key: 'sms-templates', label: 'SMS Templates', model: 'sms.template' },
       { key: 'activity-types', label: 'Activity Types', model: 'mail.activity.type' },
+      { key: 'sequences', label: 'Sequences', model: 'ir.sequence' },
     ] },
   ] },
 ];
