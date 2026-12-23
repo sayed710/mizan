@@ -57,41 +57,55 @@ const findLot = (db, productId, company, item) => {
   return lots.find((l) => l.product_id === productId && (l.company_id ?? 1) === company && l.name === item.lot_name) ?? null;
 };
 
-/**
- * Delivery transfers of this lot (Odoo stock.lot._find_delivery_ids_by_lot): done outgoing transfers, or done transfers
- * to a customer or transit location, that moved the lot; and, through done manufacturing orders that consumed the lot,
- * the deliveries of the lots they produced.
- */
-// The lot form reads the deliveries for several fields and its smart button: compute them once per saved state.
+// The lot form reads the deliveries for several fields, its smart button and the recall email: compute them once per
+// saved state.
 const deliveryCache = new WeakMap();
 
-export function lotDeliveryIds(db, lot) {
+/**
+ * Delivery lines of this lot (Odoo stock.lot._get_delivery_move_lines_by_lot): done lines of outgoing transfers, or of
+ * done transfers to a customer or transit location, that moved the lot; and, through done manufacturing orders that
+ * consumed the lot, the delivery lines of the lots they produced. Each entry names the transfer, the line, the lot the
+ * line moved and where the line went (`usage`).
+ */
+export function lotDeliveryLines(db, lot) {
   if (!lot?.id) return [];
   const records = db?.records;
   const key = `${lot.id}\u0000${lot.company_id ?? 1}\u0000${lot.product_id}\u0000${lot.name}`;
   let cached = records && typeof records === 'object' ? deliveryCache.get(records) : null;
-  if (cached?.has(key)) return [...cached.get(key)];
-  const ids = findLotDeliveryIds(db, lot);
+  if (cached?.has(key)) return cached.get(key).map((entry) => ({ ...entry }));
+  const lines = findLotDeliveryLines(db, lot);
   if (records && typeof records === 'object') {
     if (!cached) deliveryCache.set(records, (cached = new Map()));
-    cached.set(key, ids);
+    cached.set(key, lines);
   }
-  return [...ids];
+  return lines.map((entry) => ({ ...entry }));
 }
 
-function findLotDeliveryIds(db, lot) {
+/**
+ * Delivery transfers of this lot (Odoo stock.lot._find_delivery_ids_by_lot): the transfers of its delivery lines.
+ */
+export function lotDeliveryIds(db, lot) {
+  return [...new Set(lotDeliveryLines(db, lot).map((entry) => entry.picking_id))].sort((a, b) => a - b);
+}
+
+function findLotDeliveryLines(db, lot) {
   const company = lot.company_id ?? 1;
   const usage = (id) => (id ? read(db, 'stock.location', id)?.usage : null);
   const pickings = (db.records['stock.picking'] ?? []).filter((p) => p.state === 'done' && (p.company_id ?? 1) === company && !isAppliedCount(p));
   const productions = (db.records['mrp.production'] ?? []).filter((mo) => mo.state === 'done' && (mo.company_id ?? 1) === company);
-  const out = new Set();
+  const out = [];
   const seen = new Set([lot.id]);
   const queue = [lot];
   while (queue.length) {
     const current = queue.shift();
     for (const p of pickings) {
-      const lines = (p.move_ids ?? []).filter((m) => lotMatchesLine(current, m) && doneQty(m) > 0);
-      if (lines.some((m) => p.picking_type === 'outgoing' || ['customer', 'transit'].includes(usage(lineDestination(p, m))))) out.add(p.id);
+      (p.move_ids ?? []).forEach((m, index) => {
+        if (!lotMatchesLine(current, m) || !(doneQty(m) > 0)) return;
+        const dest = usage(lineDestination(p, m));
+        if (p.picking_type === 'outgoing' || ['customer', 'transit'].includes(dest)) {
+          out.push({ picking_id: p.id, line_index: index, lot_id: current.id, product_id: m.product_id, usage: dest ?? null });
+        }
+      });
     }
     for (const mo of productions) {
       // Only a component line that consumed the lot (Odoo traces done move lines; an unconsumed line has none).
@@ -103,7 +117,7 @@ function findLotDeliveryIds(db, lot) {
       }
     }
   }
-  return [...out].sort((a, b) => a - b);
+  return out.sort((a, b) => a.picking_id - b.picking_id || a.line_index - b.line_index);
 }
 
 /** IDs of all transfers in the lot's company that reference this lot. */

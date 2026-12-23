@@ -359,6 +359,12 @@ const patterns = {
   'The barcode {1} is too long for this label size. Choose a larger label or QR code.': 'الباركود {1} طويل جداً بالنسبة لمقاس الملصق هذا. اختر مقاس ملصق أكبر أو رمز QR.',
   'The barcode {1} has characters a barcode cannot hold. Choose QR code.': 'الباركود {1} يحتوي على أحرف لا يدعمها الباركود. اختر رمز QR.',
   'The QR code of {1} is too large for this label size.': 'رمز QR الخاص بـ {1} كبير جداً بالنسبة لمقاس الملصق هذا.',
+  '{1} ({2}) has no email address.': 'لا يوجد عنوان بريد إلكتروني لجهة الاتصال {1} ({2}).',
+  '{1} ({2}) has an invalid email address.': 'عنوان البريد الإلكتروني لجهة الاتصال {1} ({2}) غير صالح.',
+  'Product recall email sent to {1} for lot/serial number {2}': 'أُرسل بريد استدعاء المنتج إلى {1} لرقم الدفعة/التسلسل {2}',
+  'Product recall email sent to {1}': 'أُرسل بريد استدعاء المنتج إلى {1}',
+  'Product recall email not sent to {1}: {2}': 'لم يُرسل بريد استدعاء المنتج إلى {1}: {2}',
+  'Recall email sent for {1} of {2} deliveries. Not sent: {3}': 'أُرسل بريد الاستدعاء لـ {1} من {2} تسليمات. لم يُرسل إلى: {3}',
 };
 
 // Short English words and phrases that the code puts inside the messages above.
