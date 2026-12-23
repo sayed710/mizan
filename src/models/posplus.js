@@ -120,8 +120,8 @@ export function applyLoyaltyToOrder(db, orderId, code) {
   const resolvedConfigId = order.config_id ?? session?.config_id ?? search(db, 'pos.config')[0]?.id;
   if (!read(db, 'pos.config', resolvedConfigId)?.loyalty_enabled) throw new Error('Enable loyalty for this point of sale');
   if (order.loyalty_applied) throw new Error('Loyalty has already been applied to this bill');
-  let lines = order.lines;
-  let uses = [];
+  let lines;
+  let uses;
   if (code) {
     const applied = applyCode(db, order, code, { channel: 'pos' });
     lines = applied.lines;
