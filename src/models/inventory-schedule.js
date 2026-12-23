@@ -1,6 +1,7 @@
 import { read } from '../orm.js';
 import { addDays, today } from './common.js';
-import { appliedCounts } from '../syncStockCounts.js';
+import { appliedCounts, isCountAdjustment } from '../syncStockCounts.js';
+import { consigned, lineOwner } from './consignment.js';
 
 let applyingCountDepth = 0;
 
@@ -78,6 +79,14 @@ export function countedLocationsInDiff(original, staged, changed) {
   for (const { count, inbound } of appliedCounts(original, staged, changed, layers)) {
     const locId = inbound ? count.location_dest_id : count.location_id;
     if (locId) out.set(locId, count.date_done);
+  }
+  // A count of goods owned by another partner books no valuation layer (applyInventory); syncConsignment.js checks its quant.
+  for (const [model, rec] of changed) {
+    if (model !== 'stock.picking' || rec.state !== 'done' || read(original, 'stock.picking', rec.id) || !isCountAdjustment(staged, rec)) continue;
+    if (!(rec.move_ids ?? []).length || !(rec.move_ids ?? []).every((line) => consigned(staged, lineOwner(rec, line), rec.company_id ?? 1))) continue;
+    const inbound = read(staged, 'stock.location', rec.location_id)?.usage === 'inventory';
+    const locId = inbound ? rec.location_dest_id : rec.location_id;
+    if (locId && !out.has(locId)) out.set(locId, rec.date_done);
   }
   for (const [model, rec] of changed) {
     if (model !== 'stock.quant' || !rec.location_id) continue;

@@ -60,6 +60,7 @@ function splitPickingLines(db, picking, chosenIndices) {
     sale_id: picking.sale_id ?? null,
     purchase_id: picking.purchase_id ?? null,
     ...(picking.repair_id != null ? { repair_id: picking.repair_id } : {}),
+    ...(picking.owner_id ? { owner_id: picking.owner_id } : {}),
     carrier_id: picking.carrier_id ?? null,
     ...(picking.priority != null ? { priority: picking.priority } : {}),
     ...(picking.warehouse_id != null ? { warehouse_id: picking.warehouse_id } : {}),

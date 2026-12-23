@@ -9,6 +9,8 @@ import { deliver, moveValued } from './valuation.js';
 import { lineDestination } from './putaway.js';
 import { childLocationIds } from './location-strategy.js';
 import { freeTakenReservations } from './free-reservation.js';
+import { moveQuantStock } from './quant.js';
+import { consigned, consignmentOn, ownerError, sameOwner } from './consignment.js';
 
 function lotByName(db, productId, name, company) {
   if (!productId || !name) return null;
@@ -51,14 +53,18 @@ function resolveScrapLot(db, product, scrap, company) {
   return { lot, lotName };
 }
 
-function availableAtLocation(db, product, source, lot, company) {
+/**
+ * Stock of the scrap's owner at a place (Odoo stock.scrap check_available_qty, strict on owner_id): without an owner only
+ * stock without one, with an owner (the company's own contact included) only that owner's.
+ */
+function availableAtLocation(db, product, source, lot, company, owner = null) {
   const quants = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === product.id);
   if (!quants.length) {
-    return source === defaultStockLocationId(db, company) ? (Number(product.qty_available) || 0) : 0;
+    return !owner && source === defaultStockLocationId(db, company) ? (Number(product.qty_available) || 0) : 0;
   }
   const places = childLocationIds(db, source);
   return quants
-    .filter((q) => (q.company_id ?? 1) === company && places.has(q.location_id) && (!lot || q.lot_id === lot.id))
+    .filter((q) => (q.company_id ?? 1) === company && places.has(q.location_id) && (!lot || q.lot_id === lot.id) && sameOwner(q.owner_id, owner))
     .reduce((sum, q) => sum + (Number(q.quantity) || 0), 0);
 }
 
@@ -76,6 +82,9 @@ export function validateScrap(db, scrap, date = today(), { confirmInsufficient }
   if (!product) throw new Error('Choose a product to scrap');
   if (!Number.isFinite(qty) || !(qty > 0)) throw new Error('The quantity to scrap must be positive and finite');
   const company = scrap.company_id ?? 1;
+  const owner = scrap.owner_id || null;
+  const badOwner = ownerError(db, owner);
+  if (badOwner) throw new Error(badOwner);
   const previousCompany = getActiveCompany();
   if (previousCompany && previousCompany !== company) throw new Error('Scrap is not accessible in this company');
   setActiveCompany(company);
@@ -92,7 +101,7 @@ export function validateScrap(db, scrap, date = today(), { confirmInsufficient }
       if (!lot) throw new Error(`Lot ${lotName} of ${product.name} is not in stock`);
     }
     if (product.type === 'goods') {
-      const available = availableAtLocation(db, product, source, lot, company);
+      const available = availableAtLocation(db, product, source, lot, company, owner);
       if (available < qty - 1e-8) {
         // Without the browser's prompt nobody can answer the warning, so only an explicit answer scraps anyway.
         if (confirmInsufficient === undefined && typeof confirm !== 'function') {
@@ -122,16 +131,18 @@ export function validateScrap(db, scrap, date = today(), { confirmInsufficient }
       company_id: company,
       location_id: source,
       location_dest_id: destId,
-      move_ids: [{ product_id: product.id, qty, lot_name: lotName, ...(lot ? { lot_id: lot.id } : {}) }],
+      move_ids: [{ product_id: product.id, qty, lot_name: lotName, ...(lot ? { lot_id: lot.id } : {}), ...(owner ? { owner_id: owner } : {}) }],
     });
     next = applyLots(move.db, read(move.db, 'stock.picking', move.id), -1);
-    const automated = product.type === 'goods' && !isPeriodicValuation(next, product, company);
-    const stockLine = { location_id: source, company_id: company, lot_name: lotName, ...(lot ? { lot_id: lot.id } : {}) };
+    const stockLine = { location_id: source, company_id: company, lot_name: lotName, ...(lot ? { lot_id: lot.id } : {}), ...(owner ? { owner_id: owner } : {}) };
+    // Goods owned by another partner leave their owner's quant with no valuation (stock_account _should_exclude_for_valuation).
+    const unvalued = consigned(next, owner, company);
+    const automated = product.type === 'goods' && !unvalued && !isPeriodicValuation(next, product, company);
     const out = automated
       ? deliver(next, product.id, qty, { date, reference: `Scrap ${scrap.name}: ${product.name}`, counterpart_role: 'price_difference', pickingId: move.id, stockLine })
       : null;
-    const value = out?.value ?? round2(qty * (Number(product.lot_valuated && lot ? lot.cost : product.cost) || 0));
-    next = out?.db ?? moveValued(next, [{ product_id: product.id, qty }], -1, { stockLine, pickingId: move.id });
+    const value = unvalued ? 0 : out?.value ?? round2(qty * (Number(product.lot_valuated && lot ? lot.cost : product.cost) || 0));
+    next = out?.db ?? (unvalued ? moveQuantStock(next, [{ ...stockLine, product_id: product.id, qty }], -1) : moveValued(next, [{ product_id: product.id, qty }], -1, { stockLine, pickingId: move.id }));
     const moveId = out ? next.records['stock.valuation.layer'].at(-1).move_id ?? null : null;
     next = write(next, 'stock.scrap', scrap.id, {
       state: 'done',
@@ -192,7 +203,7 @@ export function openPickingScrap(db, picking) {
 }
 
 const IMMUTABLE_DONE_KEYS = [
-  'name', 'state', 'company_id', 'product_id', 'scrap_qty', 'lot_id', 'lot_name', 'location_id',
+  'name', 'state', 'company_id', 'product_id', 'scrap_qty', 'lot_id', 'lot_name', 'owner_id', 'location_id',
   'scrap_location_id', 'origin', 'picking_id', 'scrap_picking_id', 'production_id', 'reason',
   'scrap_reason_tag_ids', 'should_replenish', 'scrap_value', 'move_id', 'date_done',
 ];
@@ -228,6 +239,8 @@ export const scrapModels = {
         label: 'Lot/Serial Number',
         hideWhen: (r, db) => !['lot', 'serial'].includes(read(db, 'product', r?.product_id)?.tracking),
       },
+      // Odoo stock.scrap owner_id (Consignment): whose stock the scrap takes; without one, only stock without an owner.
+      owner_id: { type: 'many2one', relation: 'res.partner', label: 'Owner', hideWhen: (r, db) => !consignmentOn(db) && !r?.owner_id },
       location_id: {
         type: 'many2one',
         relation: 'stock.location',
@@ -321,7 +334,7 @@ export const scrapModels = {
     protectDelete: (db, r) => (r.state === 'done' ? 'Completed scrap orders cannot be deleted' : null),
     guard: (db, before, r) => (before?.state === 'done'
       && IMMUTABLE_DONE_KEYS.some((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(r[key] ?? null))
-      ? 'Completed scrap orders cannot be changed' : null),
+      ? 'Completed scrap orders cannot be changed' : ownerError(db, r?.owner_id)),
     groupBys: ['product_id', 'state'],
     kanban: { title: 'name', lines: ['product_id', 'scrap_qty', 'scrap_reason_tag_ids'], badge: 'state' },
     list: ['date_done', 'name', 'product_id', 'scrap_qty', 'scrap_value', 'origin', 'state'],
@@ -331,7 +344,7 @@ export const scrapModels = {
       buttons: [{ label: 'Validate', primary: true, when: (r) => r.state === 'draft', run: (db, r) => ({ db: validateScrap(db, r) }) }],
       title: 'name',
       groups: [
-        ['product_id', 'scrap_qty', 'lot_id', 'location_id', 'scrap_location_id', 'scrap_reason_tag_ids', 'reason', 'should_replenish'],
+        ['product_id', 'scrap_qty', 'lot_id', 'owner_id', 'location_id', 'scrap_location_id', 'scrap_reason_tag_ids', 'reason', 'should_replenish'],
         ['origin', 'picking_id', 'scrap_picking_id', 'production_id', 'company_id', 'scrap_value', 'move_id', 'date_done'],
       ],
       chatter: true,

@@ -6542,6 +6542,19 @@ const ar = {
   'Forecast Availability': 'التوفر المتوقع',
   'Exp {date}': 'متوقع {date}',
   'Forecasted Report': 'تقرير التوقعات',
+  // Consignment: stock owned by another partner (consignment.js).
+  Consignment: 'بضاعة الأمانة',
+  'Set owner on stored products': 'تحديد مالك للمنتجات المخزّنة',
+  'Assign Owner': 'تعيين المالك',
+  'When validating the transfer, the products will be assigned to this owner.': 'عند اعتماد التحويل ستُنسب المنتجات إلى هذا المالك.',
+  'From Owner': 'من المالك',
+  'When validating the transfer, the products will be taken from this owner.': 'عند اعتماد التحويل ستؤخذ المنتجات من مخزون هذا المالك.',
+  'No Owner': 'بدون مالك',
+  'Select an existing owner': 'اختر مالكاً موجوداً',
+  'Turn on Consignment in the Inventory settings to assign an owner': 'فعّل بضاعة الأمانة في إعدادات المخزون لتعيين مالك',
+  'Done quantities of goods owned by another partner cannot be corrected; create a return instead': 'لا يمكن تصحيح الكميات المنفَّذة لبضاعة يملكها شريك آخر؛ أنشئ مرتجعاً بدلاً من ذلك',
+  'Stock owned by another partner can only change through a transfer that moves it': 'لا يتغير مخزون يملكه شريك آخر إلا بتحويل ينقله',
+  'The company contact cannot change while it owns stock, or the new contact does': 'لا يمكن تغيير جهة اتصال الشركة ما دام لها أو لجهة الاتصال الجديدة مخزون مملوك باسمها',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

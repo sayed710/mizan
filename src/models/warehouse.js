@@ -305,7 +305,8 @@ export const releaseStep = (current, step, doneLines, sharedPacks = new Set()) =
     // A package whose content goes to several transfers is opened: each takes its part out of it.
     ...(resPkg ? { package_id: resPkg, ...(sharedPacks.has(resPkg) ? {} : { result_package_id: resPkg }) } : {}),
   });
-  const move_ids = releasePlaces(doneLines.map(({ quantity: _done, package_id: _pkg, ...l }) => l)).map((l) => ownDate(step, carryPackage(l)));
+  // Each owner's goods go on as theirs: the next step takes them, not another owner's stock.
+  const move_ids = releasePlaces(doneLines.map(({ quantity: _done, package_id: _pkg, ...l }) => l), { keepOwner: true }).map((l) => ownDate(step, carryPackage(l)));
   const due = move_ids.map((l) => l.date ?? step.scheduled_date).filter(Boolean).sort()[0];
   const stepMethod = effectivePickingType(current, step)?.reservation_method ?? 'at_confirm';
   const stepState = stepMethod === 'at_confirm' || !['outgoing', 'internal'].includes(step.picking_type) ? 'ready' : 'waiting';
@@ -370,7 +371,7 @@ export function validateWarehousePicking(db, picking, options = {}) {
   const forward = (current, step, lines, sharedPacks) => {
     const feeding = pushedFeeding(current, pushed, step);
     if (!feeding) return releaseStep(current, step, lines, sharedPacks);
-    const move_ids = releasePlaces(lines.map(({ quantity: _q, auto_qty: _a, location_id: _l, location_dest_id: _d, package_id: _p, result_package_id: _r, ...l }) => l)).map((l) => ownDate(step, l));
+    const move_ids = releasePlaces(lines.map(({ quantity: _q, auto_qty: _a, location_id: _l, location_dest_id: _d, package_id: _p, result_package_id: _r, ...l }) => l), { keepOwner: true }).map((l) => ownDate(step, l));
     return write(current, 'stock.picking', step.id, { move_ids, move_orig_picking_id: feeding });
   };
   const bo = search(next, 'stock.picking').find((p) => !before.has(p.id) && p.backorder_id === r.id);
