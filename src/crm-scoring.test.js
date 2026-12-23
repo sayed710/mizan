@@ -5,6 +5,7 @@ import { create, read, search, write } from './orm.js';
 import { applyDiff, diffDb } from './sync.js';
 import { MIN_TAG_LEADS, assignLeads, predictiveProbability, refreshProbabilities } from './models/crmteams.js';
 import { MIGRATIONS } from './migrations.js';
+import { restrictRecords } from './models/company.js';
 import { seed } from './seed.js';
 
 const NEW = 1;
@@ -156,11 +157,44 @@ test('sync refuses a forged outsider and keeps the company; an old mismatch stay
   assert.equal(read(push(stale, { name: 'Renamed' }), 'crm.team', team.id).name, 'Renamed');
 });
 
+test('new leads rank by their score, not by the default probability', () => {
+  let db = addLeads(addLeads(noLeads(), 5, { stage_id: WON, country: 'Egypt' }), 5, { ...lost, stage_id: NEW, country: 'France' });
+  db = addLeads(addLeads(db, 1, { name: 'weak', country: 'France' }), 1, { name: 'strong', country: 'Egypt' });
+  const team = addTeam(db, { member_ids: [{ name: 'A', capacity: 30 }] });
+  assert.deepEqual(run(team.db, team.id, '2026-06-01').records['crm.lead'].filter((l) => l.user === 'A').map((l) => l.name), ['strong']);
+});
+
+test('a team of one company is hidden from the others, who cannot change it; a shared one is not', () => {
+  const { db, second } = twoCompanies();
+  const own = addTeam(db, { name: 'Second only', company_id: second });
+  const shared = addTeam(own.db, { name: 'Everyone' });
+  const first = new Set([1]);
+  const seen = restrictRecords(shared.db, first).records['crm.team'].map((t) => t.name);
+  assert.ok(seen.includes('Everyone') && !seen.includes('Second only'));
+  const renamed = (id) => () => applyDiff(shared.db, diffDb(shared.db, write(shared.db, 'crm.team', id, { name: 'X' })), { companies: first });
+  assert.throws(renamed(own.id));
+  assert.doesNotThrow(renamed(shared.id));
+});
+
+test('a lead cannot take the team of another company, a forged change included; an old mismatch stays editable elsewhere', () => {
+  const { db, second } = twoCompanies();
+  const team = addTeam(db, { company_id: second });
+  const error = /belongs to another company/;
+  assert.throws(() => addLeads(team.db, 1, { company_id: 1, team_id: team.id }), error);
+  const ours = addLeads(team.db, 1, { company_id: second, team_id: team.id });
+  const { id } = ours.records['crm.lead'].at(-1);
+  assert.throws(() => write(ours, 'crm.lead', id, { company_id: 1 }), error);
+  const stale = { ...ours, records: { ...ours.records, 'crm.lead': ours.records['crm.lead'].map((l) => (l.id === id ? { ...l, company_id: 1 } : l)) } };
+  assert.throws(() => applyDiff(ours, diffDb(ours, stale), { isAdmin: true }), error);
+  assert.equal(read(write(stale, 'crm.lead', id, { name: 'Renamed' }), 'crm.lead', id).name, 'Renamed');
+});
+
 test('migration 119 turns the old unlimited capacity of 0 into an empty one, once', () => {
   const up = MIGRATIONS.find((m) => m.version === 119).up;
-  const old = { records: { 'crm.team': [{ id: 1, member_ids: [{ name: 'A', capacity: 0 }, { name: 'B', capacity: 20 }] }, { id: 2 }] } };
+  const old = { records: { 'crm.team': [{ id: 1, member_ids: [{ name: 'A', capacity: 0 }, { name: 'B', capacity: 20 }, { name: 'C', capacity: '0' }] }, { id: 2, company_id: 1 }] } };
   const done = up(old);
-  assert.deepEqual(done.records['crm.team'][0].member_ids.map((m) => m.capacity), [null, 20]);
+  assert.deepEqual(done.records['crm.team'][0].member_ids.map((m) => m.capacity), [null, 20, null]);
+  assert.ok(!('company_id' in done.records['crm.team'][1])); // stamped before teams had a company
   assert.equal(up(done), done);
   assert.equal(up({ records: {} }).records['crm.team'], undefined);
 });

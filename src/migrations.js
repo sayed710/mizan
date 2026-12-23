@@ -3163,10 +3163,12 @@ MIGRATIONS.push({ version: 117, name: 'product-route-ids', up: migrateProductRou
 // Reordering rule route_id becomes a stock.route: Buy and Manufacture to the company's routes, resupply to its route.
 MIGRATIONS.push({ version: 118, name: 'orderpoint-route-ids', up: migrateOrderpointRoutes });
 // A sales team member's capacity of 0 used to mean no limit and now means out of rotation; no limit is an empty capacity.
+// Teams had no company until now: a value an old version stamped on one would hide it from the other companies.
 MIGRATIONS.push({ version: 119, name: 'team-member-unlimited-capacity', up: (db) => {
   const teams = db.records?.['crm.team'];
-  if (!teams?.some((t) => (t.member_ids ?? []).some((m) => m.capacity === 0))) return db;
-  return { ...db, records: { ...db.records, 'crm.team': teams.map((t) => ({ ...t, member_ids: (t.member_ids ?? []).map((m) => (m.capacity === 0 ? { ...m, capacity: null } : m)) })) } };
+  const zero = (m) => m.capacity === 0 || m.capacity === '0';
+  if (!teams?.some((t) => t.company_id != null || (t.member_ids ?? []).some(zero))) return db;
+  return { ...db, records: { ...db.records, 'crm.team': teams.map(({ company_id: _stamped, ...t }) => ({ ...t, member_ids: (t.member_ids ?? []).map((m) => (zero(m) ? { ...m, capacity: null } : m)) })) } };
 } });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 

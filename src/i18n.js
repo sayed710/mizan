@@ -1941,6 +1941,7 @@ const ar = {
   'To Receive': 'للاستلام', Remote: 'عن بُعد', 'Open Tasks': 'مهام مفتوحة', Late: 'متأخرة', 'My Tickets': 'تذاكري', Open: 'مفتوحة', Urgent: 'عاجلة',
   // fields
   Name: 'الاسم', Company: 'شركة', Email: 'البريد الإلكتروني', Phone: 'الهاتف', City: 'المدينة', Country: 'الدولة', 'Tax ID': 'الرقم الضريبي',
+  'This sales team belongs to another company': 'فريق المبيعات هذا يتبع شركة أخرى',
   Tags: 'الوسوم', Opportunity: 'الفرصة', Contact: 'جهة الاتصال', 'Expected Revenue': 'الإيراد المتوقع', 'Probability (%)': 'الاحتمالية (%)',
   Stage: 'المرحلة', Salesperson: 'مندوب المبيعات', 'Expected Closing': 'الإغلاق المتوقع', 'Created on': 'تاريخ الإنشاء', Priority: 'الأولوية',
   Notes: 'ملاحظات', 'Product Name': 'اسم المنتج', 'Internal Reference': 'المرجع الداخلي', 'Product Type': 'نوع المنتج', Category: 'الفئة',

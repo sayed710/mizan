@@ -98,9 +98,14 @@ export function assignLeads(db, team, at = today(), { force = false } = {}) {
   const since = addDays(at, -CAPACITY_DAYS);
   const members = (team.member_ids ?? []).filter((m) => m.name && (unlimited(m) || Number(m.capacity) > 0));
   if (!members.length) return db;
+  // The score is worked out now, so new leads rank by it too; without enough history the probability decides.
+  const score = scorer(db);
+  const rank = (l) => (score ? score(l) : Number(l.probability) || 0);
   const leads = search(db, 'crm.lead')
     .filter((l) => !l.assign_date && !l.user && !isWonLead(db, l) && (!l.team_id || l.team_id === team.id) && (!team.company_id || (l.company_id ?? 1) === team.company_id) && matchesTeam(team, l))
-    .sort((a, b) => (Number(b.probability) || 0) - (Number(a.probability) || 0));
+    .map((lead) => ({ lead, chance: rank(lead) }))
+    .sort((a, b) => b.chance - a.chance)
+    .map(({ lead }) => lead);
   // Every lead given in the window counts, also those lost or archived since.
   const load = new Map(members.map((m) => {
     const got = (db.records['crm.lead'] ?? []).filter((l) => l.team_id === team.id && l.user === m.name && (l.assign_date ?? '') > since);
@@ -133,6 +138,13 @@ function teamCompanyError(db, before, r) {
   if (!r.company_id || ['company_id', 'leader', 'member_ids'].every(same)) return null;
   const outsider = [r.leader, ...(r.member_ids ?? []).map((m) => m.name)].find((name) => name && worksElsewhere(db, name, r.company_id));
   return outsider ? `${outsider} does not belong to the company of this sales team` : null;
+}
+
+/** A lead follows a team of its own company or a shared one. Checked when either changes. */
+export function leadTeamError(db, before, lead) {
+  if (!lead.team_id || (before && before.team_id === lead.team_id && before.company_id === lead.company_id)) return null;
+  const company = (db.records['crm.team'] ?? []).find((t) => t.id === lead.team_id)?.company_id;
+  return company && company !== (lead.company_id ?? 1) ? 'This sales team belongs to another company' : null;
 }
 
 export const crmTeamModels = {
