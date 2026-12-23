@@ -4,6 +4,7 @@
 // that waited for it. Extends billcontrol.js's purchase.order, countrygroup.js's res.partner, warehouse.js's stock.picking
 // and purchaseplus.js's product.supplierinfo (the last ones before it).
 import { getActiveCompany, read, search, write } from '../orm.js';
+import { productSupplyKind } from './product-routes.js';
 import { addDays, today } from './common.js';
 import { billControlModels } from './billcontrol.js';
 import { countryGroupModels } from './countrygroup.js';
@@ -11,6 +12,7 @@ import { purchasePlusModels } from './purchaseplus.js';
 import { warehouseModels } from './warehouse.js';
 import { isShort, reservePicking } from './picking.js';
 import { vendorLine } from './routes.js';
+import { reversesFlow } from './return-chain.js';
 import { stockUomId } from './uom.js';
 
 const num = (v) => Number(v) || 0;
@@ -66,8 +68,8 @@ export const isLate = (order, db) => order.state === 'purchase' && Boolean(order
   && lines(order).some((l) => num(l.qty_delivered) < num(l.qty))
   && (!orderPickings(db, order).length || orderPickings(db, order).some((p) => !['done', 'cancel'].includes(p.state)));
 
-/** The completion date of the last validated receipt (returns to the vendor do not count). */
-export const effectiveDate = (order, db) => orderPickings(db, order).filter((p) => p.state === 'done' && !p.return_of && p.date_done)
+/** The completion date of the last validated receipt, a return of a vendor return included (goods sent back to the vendor do not count). */
+export const effectiveDate = (order, db) => orderPickings(db, order).filter((p) => p.state === 'done' && !reversesFlow(db, p) && p.date_done)
   .map((p) => p.date_done).sort().at(-1) ?? null;
 
 const earliest = (order) => lines(order).map((l) => l.date_planned).filter(Boolean).sort()[0] ?? null;
@@ -192,7 +194,7 @@ export function propagateCancel(db, order) {
   const lineOf = (m) => linked.find((l) => l.so_line === m.so_line && l.product_id === m.product_id);
   let next = db;
   for (const p of search(next, 'stock.picking').filter((x) => x.sale_id === order.sale_id && !x.return_of && OPEN.includes(x.state))) {
-    const waits = (m) => lineOf(m) && (m.procurement_route ?? read(next, 'product', m.product_id)?.route) === 'mto_buy';
+    const waits = (m) => lineOf(m) && (m.procurement_route ?? productSupplyKind(next, read(next, 'product', m.product_id) ?? {})) === 'mto_buy';
     if (!(p.move_ids ?? []).some(waits)) continue;
     const kept = p.move_ids.filter((m) => !(waits(m) && lineOf(m).propagate_cancel === true))
       .map((m) => (waits(m) ? { ...m, procurement_route: 'stock' } : m));

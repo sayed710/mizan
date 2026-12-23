@@ -61,23 +61,31 @@ test('receipts, multi-step flows, backorders and returns take their warehouse op
   let db = configured({ reception_steps: 'three_steps', delivery_steps: 'pick_pack_ship' });
   const w = wh(db);
   db = createOrderTransfers(db, { type: 'incoming', warehouse_id: w.id, origin: 'Typed receipt', lines: line(10) });
-  const [input, qc, stock] = transfers(db, 'Typed receipt');
-  assert.deepEqual([input.picking_type_id, qc.picking_type_id, stock.picking_type_id], [w.in_type_id, w.qc_type_id, w.store_type_id]);
-  assert.deepEqual([input.picking_type, qc.picking_type, stock.picking_type], ['incoming', 'internal', 'internal']);
-  // Partial receipt: the backorder and its own later steps keep the same operation types.
+  const [input] = transfers(db, 'Typed receipt');
+  assert.deepEqual([input.picking_type_id, input.picking_type, transfers(db, 'Typed receipt').length], [w.in_type_id, 'incoming', 1]);
+  // Partial receipt: the backorder keeps the receipt's type; the done part is pushed to quality control.
   db = write(db, 'stock.picking', input.id, { move_ids: [{ product_id: 7, qty: 10, quantity: 4 }] });
   globalThis.confirm = () => true;
   try { db = validate(db, input.id); } finally { delete globalThis.confirm; }
   const backorder = search(db, 'stock.picking').find((p) => p.backorder_id === input.id);
   assert.equal(backorder.picking_type_id, w.in_type_id);
-  const backorderSteps = search(db, 'stock.picking').filter((p) => p.move_orig_picking_id === backorder.id);
-  assert.deepEqual(backorderSteps.map((p) => p.picking_type_id), [w.qc_type_id]);
-  db = validate(validate(db, qc.id), stock.id);
-  // Delivery in three steps: pick, pack, ship.
+  const qc = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === input.id);
+  assert.deepEqual([qc.picking_type_id, qc.picking_type], [w.qc_type_id, 'internal']);
+  assert.deepEqual(search(db, 'stock.picking').filter((p) => p.move_orig_picking_id === backorder.id), [], 'the backorder pushes its own steps once done');
+  db = validate(db, qc.id);
+  const stock = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === qc.id);
+  assert.deepEqual([stock.picking_type_id, stock.picking_type], [w.store_type_id, 'internal']);
+  db = validate(db, stock.id);
+  // Delivery in three steps: pick, pack, ship, each pushed from the step before.
   db = createOrderTransfers(db, { type: 'outgoing', warehouse_id: w.id, origin: 'Typed delivery', lines: line(2) });
-  const [pick, pack, out] = transfers(db, 'Typed delivery');
+  const [pick] = transfers(db, 'Typed delivery');
+  db = validate(db, pick.id);
+  const pack = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === pick.id);
+  db = validate(db, pack.id);
+  const out = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === pack.id);
   assert.deepEqual([pick.picking_type_id, pack.picking_type_id, out.picking_type_id], [w.pick_type_id, w.pack_type_id, w.out_type_id]);
-  db = validate(validate(validate(db, pick.id), pack.id), out.id);
+  assert.deepEqual([pick.picking_type, pack.picking_type, out.picking_type], ['internal', 'internal', 'outgoing']);
+  db = validate(db, out.id);
   // A return takes the original type's return operation type: a delivery comes back as a receipt.
   const returned = returnPicking(db, read(db, 'stock.picking', out.id));
   assert.equal(read(returned.db, 'stock.picking', returned.id).picking_type_id, w.in_type_id);

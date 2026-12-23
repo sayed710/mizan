@@ -83,7 +83,7 @@ const LINE_FIELDS = {
     employee_feedback: { type: hidden('selection', 'Answer Type', { options: [['text', 'Text'], ['rating', 'Rating']] }) },
     manager_feedback: { type: hidden('selection', 'Answer Type', { options: [['text', 'Text'], ['rating', 'Rating']] }) },
   },
-  'purchase.order': { order_line: { purchase_method: hidden('selection', 'Bill Control', { options: PURCHASE_METHOD }), orderpoint_id: m2o('stock.warehouse.orderpoint', 'Reordering Rule') } },
+  'purchase.order': { order_line: { purchase_method: hidden('selection', 'Bill Control', { options: PURCHASE_METHOD }), orderpoint_id: m2o('stock.warehouse.orderpoint', 'Reordering Rule'), move_dest_picking_id: m2o('stock.picking', 'Downstream Transfer') } },
   'repair.order': { operations: { tax: hidden('float', 'Tax %') } },
   'sale.order': { order_line: { name: hidden('char', 'Description', { readonly: false }), expense_id: m2o('hr.expense', 'Expense') } },
   // date: a purchase move's planned date (its line's expected arrival), which schedules its backorder (purchase-receipts.js).

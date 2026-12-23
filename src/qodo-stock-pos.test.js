@@ -73,12 +73,14 @@ test('starting manufacturing keeps its available component reservation', () => {
   assert.equal(freeQty(started, m.productId), 2);
 });
 
-test('waiting manufacturing cannot consume components reserved by another order', () => {
+test('waiting manufacturing consumes components reserved by another order, which then waits for them', () => {
   const m = manufacturing();
   const second = create(m.db, 'mrp.production', { product_id: m.finishedId, bom_id: m.bomId, product_qty: 5 });
   const waiting = confirmMo(second.db, read(second.db, 'mrp.production', second.id));
   assert.equal(read(waiting, 'mrp.production', second.id).components_availability, 'waiting');
-  assert.throws(() => produce(waiting, read(waiting, 'mrp.production', second.id)), /Not enough.*stock/);
+  const made = produce(waiting, read(waiting, 'mrp.production', second.id)).db;
+  assert.equal(read(made, 'mrp.production', m.moId).components_availability, 'waiting');
+  assert.equal(read(made, 'product', m.productId).qty_available, 5);
 });
 
 test('counting shared stock in another company does not duplicate opening layers', () => {

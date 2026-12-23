@@ -28,13 +28,14 @@ import { withOrderSections } from './purchase-layout.js';
 import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js';
 import { countryIdFor, countryReferenceError } from './country.js';
 import { create, getActiveAudit, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
+import { reversesFlow, toCustomer } from './return-chain.js';
 import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
-import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, installmentDueSummary, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, noEntryPaymentAllowed, noEntryPaymentsOf, pendingNoEntryPayments, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
+import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, retiredLineAccountError, installmentDueSummary, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, noEntryPaymentAllowed, noEntryPaymentsOf, pendingNoEntryPayments, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
 import { currentActor, employeeFor } from './authority.js';
 import { accountCurrencyChangeError, accountDeleteGuard, accountingDateForPost, bankStatementAllocationForRow, bankStatementRewriteAllowed, bookedByBank, creditNotePairError, creditWarning, duplicateBillWarning, fxProvenanceError, hardBlockingLockDate, isCashRoundingLine, isDocumentNumberLine, isExchangeEntry, lockedSettlementInvariant, moveDate, moveDeleteGuard, moveGuard, moveInvariant, parseSequenceNumberFormat, recordLockDate, resequenceAllowed, rowPartialIds, taxUnitMemberTypeValidation } from './finance.js';
 import { createDocumentPartialLinks, unreconcileLedgerItems } from './glReconcile.js';
-import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, paymentDocuments, paymentDocumentsNetAmount, postPayment, reconcileReversalLines, registerPayments, reverseEntry, SETTLES, unreconcileInvoicePayment } from './pay.js';
+import { applyPaymentCredit, groupPaymentRequirement, paymentDocumentGroups, paymentDocuments, paymentDocumentsNetAmount, postPayment, reconcileReversalLines, reconciliationReversalToken, registerPayments, reverseEntry, SETTLES, unreconcileInvoicePayment } from './pay.js';
 import { conversionRate, rateAt, toCompany } from './currency.js';
 import { bookedShareForPayment, eligibleCounterpart } from './bank.js';
 import { cashRoundingApplies, cashRoundingError, configuredAccount, invoiceCashRoundingEnabled } from './configured-account.js';
@@ -372,20 +373,19 @@ function archivedLineAccountGuard(db, before, after, ctx = {}) {
     ? historicalOriginAccounts(db, ctx.archivedOriginIds, { includeCashBasisTargets: Boolean(ctx.includeCashBasisTargets) })
     : null;
   const isAllowedArchived = (accId) => Boolean(allowedArchived?.has(accId));
+  const newlySelectedError = (accId) => (isAllowedArchived(accId) ? null : retiredLineAccountError(read(db, 'account.account', accId)));
   const invCounts = accountLineCounts(before?.invoice_line_ids);
   for (const [accId, count] of accountLineCounts(after.invoice_line_ids)) {
-    if (count > (invCounts.get(accId) ?? 0) && read(db, 'account.account', accId)?.active === false && !isAllowedArchived(accId)) {
-      return 'Archived accounts cannot be selected on journal items or invoice lines';
-    }
+    const err = count > (invCounts.get(accId) ?? 0) ? newlySelectedError(accId) : null;
+    if (err) return err;
   }
   // Posting a draft invoice materializes its journal items from invoice_line_ids.
   const postingDraftInvoice = isInvoice(after) && before?.state === 'draft' && after.state === 'posted';
   const beforeLineCounts = accountLineCounts(before?.line_ids);
   for (const [accId, count] of accountLineCounts(after.line_ids)) {
     const allowed = postingDraftInvoice ? Math.max(beforeLineCounts.get(accId) ?? 0, invCounts.get(accId) ?? 0) : (beforeLineCounts.get(accId) ?? 0);
-    if (count > allowed && read(db, 'account.account', accId)?.active === false && !isAllowedArchived(accId)) {
-      return 'Archived accounts cannot be selected on journal items or invoice lines';
-    }
+    const err = count > allowed ? newlySelectedError(accId) : null;
+    if (err) return err;
   }
   return null;
 }
@@ -638,7 +638,7 @@ const isForeignCurrencyInvoice = (r, db) => {
 function saleOrderDeliveryDate(db, saleId) {
   if (!db || !saleId) return null;
   const dates = (db.records?.['stock.picking'] ?? [])
-    .filter((p) => p.sale_id === saleId && p.state === 'done' && !p.return_of && ['outgoing', 'dropship'].includes(p.picking_type))
+    .filter((p) => p.sale_id === saleId && p.state === 'done' && (toCustomer(db, p) || (p.picking_type === 'dropship' && !reversesFlow(db, p))))
     .map((p) => (typeof p.date_done === 'string' && /^\d{4}-\d{2}-\d{2}/.test(p.date_done) ? p.date_done.slice(0, 10) : null))
     .filter(validDate);
   return dates.length ? dates.sort().at(-1) : null;
@@ -1427,7 +1427,9 @@ export function reverseDepreciation(db, move, options = {}) {
 }
 
 /** Reverse one posted journal entry: the action behind the form button and the list action. */
-function reverseOneEntry(db, r, values = {}) {
+function reverseOneEntry(db, r, wizardValues = {}) {
+  // The unreconciliation flag belongs to reconciliation flows only, never to the Reverse Entry wizard.
+  const { reconciliation_reversal: _internal, ...values } = wizardValues ?? {};
   // A reversed entry is reconciled with its reversal, so report the reversal before the settlement.
   if (r && search(db, 'account.move').some((m) => m.state !== 'cancel' && m.reversed_entry_id === r.id)) throw new Error('This entry has already been reversed');
   if (settlingEntries(db).has(r.id)) throw new Error('A settlement entry cannot be reversed directly');
@@ -2061,7 +2063,8 @@ export function settleWriteoff(db, invoiceId, amount, companyAmount, date, { acc
   const account = read(db, 'account.account', writeoffAccount);
   if (!eligibleCounterpart(account, invoice.company_id ?? 1)) {
     if (!account || !accountInCompany(account, invoice.company_id ?? 1)) throw new Error('Write-off account belongs to another company or does not exist');
-    if (account.active === false) throw new Error('Archived accounts cannot be selected on journal items or invoice lines');
+    const retired = retiredLineAccountError(account);
+    if (retired) throw new Error(retired);
     throw new Error('Select a valid counterpart account for this company');
   }
   if (!String(label ?? '').trim()) throw new Error('Set a write-off label');
@@ -2903,7 +2906,7 @@ const invoiceLineField = {
       relation: 'account.account',
       label: 'Account',
       optional: 'hide',
-      domain: (candidate, line, db) => candidate.active !== false && accountInCompany(candidate, line?.company_id ?? (db ? currentCompany(db) : 1)),
+      domain: (candidate, line, db) => candidate.active !== false && !candidate.deprecated && accountInCompany(candidate, line?.company_id ?? (db ? currentCompany(db) : 1)),
     },
     analytic_account_id: { ...invoiceLineAnalytic, hidden: true },
     analytic_distribution: { ...invoiceLineAnalyticDist, label: 'Analytic', hidden: false, optional: 'hide' },
@@ -2925,7 +2928,7 @@ const invoiceLineField = {
     collapse_composition: { type: 'boolean', label: 'Hide Composition', hidden: true },
     collapse_prices: { type: 'boolean', label: 'Hide Prices', hidden: true },
     sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
-    procurement_route: { type: 'selection', label: 'Route', readonly: true, hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
+    procurement_route: { type: 'selection', label: 'Route', readonly: true, hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['mto_resupply', 'Resupply on Order'], ['dropship', 'Dropship']] },
     combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
     combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true },
     purchase_line_id: { type: 'many2one', relation: 'purchase.order.line', label: 'Purchase Order Line', optional: 'hide', domain: (line, row, db) => { const po = !line.display_type && db && read(db, 'purchase.order', line.purchase_id); return Boolean(po && (po.company_id ?? 1) === (row?.company_id ?? 1) && (!row?.parent_partner_id || sameCommercialPartner(db, po.partner_id, row.parent_partner_id))); } },
@@ -3459,7 +3462,7 @@ const lineItem = {
       type: 'many2one',
       relation: 'account.account',
       label: 'Account',
-      domain: (candidate, line, db) => candidate.active !== false && accountInCompany(candidate, line?.company_id ?? (db ? currentCompany(db) : 1)),
+      domain: (candidate, line, db) => candidate.active !== false && !candidate.deprecated && accountInCompany(candidate, line?.company_id ?? (db ? currentCompany(db) : 1)),
     },
     partner_id: { type: 'many2one', relation: 'res.partner', label: 'Partner' },
     cogs_origin_id: { type: 'many2one', relation: 'account.move.line', label: 'COGS Origin', readonly: true, hidden: true, identityReference: true },
@@ -5474,7 +5477,8 @@ export const accountingModels = {
         },
         newLine: () => ({ date_from: today(), rate: 0 }),
         sort: (a, b) => String(b.date_from ?? '').localeCompare(String(a.date_from ?? '')) || (b.id ?? 0) - (a.id ?? 0),
-        compute: (account, db) => (account?.id == null ? [] : accountFiscalRatesFor(db, account.id)),
+        // Only the line's own fields: the account and company come from the account being saved.
+        compute: (account, db) => (account?.id == null ? [] : accountFiscalRatesFor(db, account.id).map(({ id, date_from, rate }) => ({ id, date_from, rate }))),
       },
       group_id: { type: 'many2one', relation: 'account.group', label: 'Account Group', readonly: true },
       tag_ids: { type: 'many2many', relation: 'account.account.tag', label: 'Tags', domain: (r) => r.applicability === 'accounts' },
@@ -5498,6 +5502,8 @@ export const accountingModels = {
       },
       reconcile: { type: 'boolean', label: 'Allow Reconciliation', tracking: true },
       active: { type: 'boolean', label: 'Active', tracking: true },
+      // Odoo 18's flag, kept for accounts that carry it: pickers, postings and account settings refuse it like an archived account.
+      deprecated: { type: 'boolean', label: 'Deprecated', hidden: true, tracking: true },
       is_deferred: {
         type: 'boolean',
         label: 'Deferred',
@@ -6734,6 +6740,10 @@ export const accountingModels = {
       const signerChanged = signerFields.some((field) => JSON.stringify(after[field] ?? null) !== JSON.stringify(before?.[field] ?? null));
       if (before?.state === 'posted' && signerChanged && !(after.state === 'draft' && signerFields.every((field) => after[field] == null))) return 'Signing User cannot be changed after posting';
       if (after.state === 'draft' && before?.state !== 'posted' && signerChanged) return 'Signing User is managed automatically';
+      // Only a scheduled unreconciliation reversal made by reverseEntry carries this flag; it skips matching on posting,
+      // so no caller may set it on a new entry or set/clear it later (API, form or synced diff).
+      if (before ? Boolean(before.reconciliation_reversal) !== Boolean(after.reconciliation_reversal)
+        : (after.reconciliation_reversal && ctx?.reconciliationReversalToken !== reconciliationReversalToken)) return 'Unreconciliation reversal is set automatically';
       if (customerMove && after.state === 'posted' && before?.state !== 'posted') {
         const expected = postingSigner(ctx?.originalDb ?? db, after, ctx ?? currentActor());
         const person = expected ? read(ctx?.originalDb ?? db, 'hr.employee', expected) : null;
@@ -7442,6 +7452,8 @@ export const accountingModels = {
       cash_basis_base_grid: { type: 'boolean', label: 'Cash Basis Base Grid', readonly: true, hidden: true },
       is_storno: { type: 'boolean', label: 'Storno accounting', readonly: true },
       reversed_entry_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true },
+      // A scheduled reversal made by unreconciling (exchange difference, cash basis): posting it must not reconcile it with its source.
+      reconciliation_reversal: { type: 'boolean', label: 'Unreconciliation Reversal', readonly: true, hidden: true, copy: false },
       automatic_entry_source_move_ids: { type: 'many2many', relation: 'account.move', label: 'Origin Entries', readonly: true, hidden: true },
       adjusting_entry_origin_label: { type: 'char', label: 'Adjusting Entry Origin Label', readonly: true, hidden: true, compute: adjustingEntryOriginLabel },
       deferred_adjustment_of_id: { type: 'many2one', relation: 'account.move', label: 'Reversal of', readonly: true, hidden: true },

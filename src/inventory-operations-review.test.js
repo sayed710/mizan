@@ -184,11 +184,13 @@ test('Finding 7: manual and by_date stop auto-reservation at confirmation and st
   db = write(db, 'stock.picking.type', w.pick_type_id, { reservation_method: 'manual' });
   db = write(db, 'stock.picking.type', w.out_type_id, { reservation_method: 'manual' });
   db = createOrderTransfers(db, { type: 'outgoing', origin: 'MANUAL-1', lines: [{ product_id: prod.id, qty: 3 }] });
-  const [mPick, mShip] = search(db, 'stock.picking').filter((p) => p.origin === 'MANUAL-1').sort((a, b) => a.id - b.id);
+  const [mPick] = search(db, 'stock.picking').filter((p) => p.origin === 'MANUAL-1').sort((a, b) => a.id - b.id);
   assert.equal(mPick.state, 'waiting');
   db = run(db, 'stock.picking', mPick.id, 'Check Availability').db;
   assert.equal(read(db, 'stock.picking', mPick.id).state, 'ready');
   db = run(db, 'stock.picking', mPick.id, 'Validate').db;
+  // The ship step pushed from the done pick does not reserve: its operation type reserves by hand.
+  const mShip = search(db, 'stock.picking').find((p) => p.origin === 'MANUAL-1' && p.move_orig_picking_id === mPick.id);
   assert.equal(read(db, 'stock.picking', mShip.id).state, 'waiting');
   db = run(db, 'stock.picking', mShip.id, 'Check Availability').db;
   assert.equal(read(db, 'stock.picking', mShip.id).state, 'ready');
@@ -260,9 +262,14 @@ test('Finding 9: manual and routed transfers use operation type sequence_code wi
   db = write(db, 'stock.warehouse', w.id, { reception_steps: 'three_steps', delivery_steps: 'pick_pack_ship' });
   const existingOut = search(db, 'stock.picking').filter((p) => p.name?.startsWith('WH/OUT/')).length;
   db = createOrderTransfers(db, { type: 'outgoing', origin: 'SEQ-1', lines: [{ product_id: 7, qty: 1 }] });
-  const [pick1, pack1, out1] = search(db, 'stock.picking').filter((p) => p.origin === 'SEQ-1').sort((a, b) => a.id - b.id);
+  const [pick1] = search(db, 'stock.picking').filter((p) => p.origin === 'SEQ-1').sort((a, b) => a.id - b.id);
   assert.equal(pick1.name, 'WH/PICK/00001');
+  // The pushed pack and ship steps take their operation types' sequences too.
+  db = run(db, 'stock.picking', pick1.id, 'Validate').db;
+  const pack1 = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === pick1.id);
   assert.equal(pack1.name, 'WH/PACK/00001');
+  db = run(db, 'stock.picking', pack1.id, 'Validate').db;
+  const out1 = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === pack1.id);
   const nextOut = `WH/OUT/${String(existingOut + 1).padStart(5, '0')}`;
   assert.equal(out1.name, nextOut);
 

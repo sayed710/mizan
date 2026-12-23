@@ -4,6 +4,7 @@
 // code picks from its own words or labels (a field label, `gain`/`loss`, a smaller message) and translates it.
 
 const patterns = {
+  'Delay on {1}': 'المهلة في {1}',
   'The account code can only contain alphanumeric characters, dots, and dashes. (account code: {1})': 'يمكن أن يحتوي رمز الحساب على أحرف وأرقام ونقاط وشرطات فقط. (رمز الحساب: {1})',
   'Check number {1} is already used on this journal': 'رقم الشيك {1} مستخدم بالفعل في دفتر اليومية',
   'Unknown model {1} in the backup': 'نموذج غير معروف {1} في النسخة الاحتياطية',
@@ -38,6 +39,8 @@ const patterns = {
   'Please answer: {1}': 'يرجى الإجابة عن: {1}',
   '{1} record(s) match': 'عدد السجلات المطابقة: {1}',
   'Confirmation email sent to {1}': 'أُرسل بريد التأكيد إلى {1}',
+  'Confirmation SMS sent to {1}': 'أُرسلت رسالة التأكيد النصية إلى {1}',
+  'Delivery confirmation {1}': 'تأكيد التسليم {1}',
   'Journal {1} belongs to another company': 'دفتر اليومية {1} يتبع شركة أخرى',
   // Purchase accrual entries (Odoo 20 account.accrued.orders.wizard)
   '{1} entry as of {2}': 'قيد {1*} في {2}',
@@ -95,7 +98,6 @@ const patterns = {
   'Configure a current-year earnings equity account for company {1}': 'حدّد حساب أرباح السنة الحالية ضمن حقوق الملكية للشركة {1}',
   'No contact named "{1}"': 'لا توجد جهة اتصال باسم "{1}"',
   'Returning {1} {2} is more than {3} has left to return ({4})': 'إرجاع {1} {2} أكثر من المتبقي للإرجاع في {3} ({4})',
-  'Delivering {1} {2} is more than {3} still has to deliver ({4})': 'تسليم {1} {2} أكثر من المتبقي للتسليم في {3} ({4})',
   'Quantity corrected from {1} to {2}': 'تم تصحيح الكمية من {1} إلى {2}',
   '"{1}" has no questions yet': 'لا توجد أسئلة في "{1}" بعد',
   '"{1}"\n{2}\n\nAnswer with comma-separated numbers': '"{1}"\n{2}\n\nأجب بأرقام مفصولة بفواصل',
@@ -163,6 +165,10 @@ const patterns = {
   'Refuse reason:\n{1}': 'سبب الرفض:\n{1}',
   'Close reason:\n{1}': 'سبب الإغلاق:\n{1}',
   'Only {1} {2} in stock': 'المتوفر في المخزون {1} فقط من {2}',
+  'When products are needed in {1}, {2} are created from {3} to fulfill the need.': 'عند الحاجة إلى منتجات في {1}، تُنشأ {2*} من {3} لتلبية الحاجة.',
+  'When products arrive in {1}, {2} are created to send them to {3}.': 'عند وصول المنتجات إلى {1}، تُنشأ {2*} لإرسالها إلى {3}.',
+  'When products are needed in {1}, a request for quotation is created to fulfill the need.': 'عند الحاجة إلى منتجات في {1}، يُنشأ طلب عرض سعر لتلبية الحاجة.',
+  'When products are needed in {1}, a manufacturing order is created to fulfill the need.': 'عند الحاجة إلى منتجات في {1}، يُنشأ أمر تصنيع لتلبية الحاجة.',
   '{1}: create a bill of materials to manufacture': '{1}: أنشئ قائمة مواد للتصنيع',
   'The payment date cannot be before the invoice date of {1}': 'لا يمكن أن يسبق تاريخ الدفع تاريخ الفاتورة {1}',
   '{1} is not posted': '{1} غير مرحّل',
@@ -180,6 +186,7 @@ const patterns = {
   'Not enough free stock for {1}: the rest is reserved for other operations': 'المخزون الحر من {1} غير كافٍ: الباقي محجوز لعمليات أخرى',
   'Stock valuation of transfer {1} does not match the server computation': 'تقييم المخزون للتحويل {1} لا يطابق حساب الخادم',
   'The stock revaluation of {1} does not match the server computation': 'إعادة تقييم مخزون {1} لا تطابق حساب الخادم',
+  'Transfer {1} is synced without the next step its push rules create': 'تمت مزامنة التحويل {1} بدون الخطوة التالية التي تنشئها قواعد الدفع الخاصة به',
   'Stock of {1} in another company must be revalued too; ask a user of all its companies to change its cost': 'يجب إعادة تقييم مخزون {1} في شركة أخرى أيضاً؛ اطلب من مستخدم له صلاحية على كل الشركات تغيير التكلفة',
   'Tax {1} has no refund distribution lines; configure the tax refund distribution before refunding this order': 'الضريبة {1} ليس لها بنود توزيع للاسترداد؛ حدّد توزيع استرداد الضريبة قبل استرداد هذا الطلب',
   'Configure the {1} account on cash journal {2}': 'حدّد حساب {1*} فرق النقدية على دفتر اليومية النقدي {2}',
@@ -279,6 +286,8 @@ const patterns = {
   "Account codes must be unique. You can't create accounts with these duplicate codes: {1}": 'يجب أن تكون رموز الحسابات فريدة. لا يمكنك إنشاء حسابات بهذه الرموز المكررة: {1}',
   '{1} has child accounts and cannot be deleted': 'الحساب {1} لديه حسابات فرعية ولا يمكن حذفه',
   'Missing follow-up mail template: {1}': 'قالب بريد المتابعة غير موجود: {1}',
+  'There is no vendor to buy {1} from: add one on the product\'s Purchase tab': 'لا يوجد مورد لشراء {1}: أضف موردًا في تبويب الشراء للمنتج',
+  'Delivered quantities of {1} do not match its validated transfers': 'الكميات المسلّمة في {1} لا تطابق تحويلاتها المعتمدة',
   'Set the UN/ECE code of the unit of measure on line "{1}"': 'حدد رمز UN/ECE لوحدة القياس في البند "{1}"',
   'Set the VAT exemption reason code of the tax on line "{1}"': 'حدد رمز سبب الإعفاء من الضريبة للضريبة في البند "{1}"',
   'Unsupported or missing UAE tax on line "{1}"': 'ضريبة الإمارات غير مدعومة أو مفقودة في البند "{1}"',
@@ -358,6 +367,12 @@ const patterns = {
   'The barcode {1} is too long for this label size. Choose a larger label or QR code.': 'الباركود {1} طويل جداً بالنسبة لمقاس الملصق هذا. اختر مقاس ملصق أكبر أو رمز QR.',
   'The barcode {1} has characters a barcode cannot hold. Choose QR code.': 'الباركود {1} يحتوي على أحرف لا يدعمها الباركود. اختر رمز QR.',
   'The QR code of {1} is too large for this label size.': 'رمز QR الخاص بـ {1} كبير جداً بالنسبة لمقاس الملصق هذا.',
+  '{1} ({2}) has no email address.': 'لا يوجد عنوان بريد إلكتروني لجهة الاتصال {1} ({2}).',
+  '{1} ({2}) has an invalid email address.': 'عنوان البريد الإلكتروني لجهة الاتصال {1} ({2}) غير صالح.',
+  'Product recall email sent to {1} for lot/serial number {2}': 'أُرسل بريد استدعاء المنتج إلى {1} لرقم الدفعة/التسلسل {2}',
+  'Product recall email sent to {1}': 'أُرسل بريد استدعاء المنتج إلى {1}',
+  'Product recall email not sent to {1}: {2}': 'لم يُرسل بريد استدعاء المنتج إلى {1}: {2}',
+  'Recall email sent for {1} of {2} deliveries. Not sent: {3}': 'أُرسل بريد الاستدعاء لـ {1} من {2} تسليمات. لم يُرسل إلى: {3}',
 };
 
 // Short English words and phrases that the code puts inside the messages above.

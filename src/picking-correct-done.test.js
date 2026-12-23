@@ -331,14 +331,14 @@ test('Part 3b: Quants (place/lot/package), PO/SO lines, returns, and refusals', 
   assert.equal(read(db, 'purchase.order', po.id).order_line[0].qty_delivered, 7);
   assert.equal(read(db, 'purchase.order', po.id).receipt_done, false);
 
-  // 3. SO delivery corrected up/down updates qty_delivered; over-delivery refused
+  // 3. SO delivery corrected up/down updates qty_delivered; more than ordered counts too
   const so = create(db, 'sale.order', { partner_id: cust.id, order_line: [{ product_id: stdProd.id, qty: 6, price_unit: 25 }] });
   db = run(so.db, 'sale.order', so.id, 'Confirm');
   const soPickId = search(db, 'stock.picking').find((p) => p.sale_id === so.id).id;
   db = write(db, 'stock.picking', soPickId, { move_ids: read(db, 'stock.picking', soPickId).move_ids.map((m) => ({ ...m, quantity: 4 })) });
   db = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', soPickId), undefined, { backorder: false }).db;
   assert.equal(read(db, 'sale.order', so.id).order_line[0].qty_delivered, 4);
-  assert.throws(() => correctDoneQuantities(db, read(db, 'stock.picking', soPickId), [7]), /still has to deliver/);
+  assert.equal(read(correctDoneQuantities(db, read(db, 'stock.picking', soPickId), [7]), 'sale.order', so.id).order_line[0].qty_delivered, 7);
   db = correctDoneQuantities(db, read(db, 'stock.picking', soPickId), [6]);
   assert.equal(read(db, 'sale.order', so.id).order_line[0].qty_delivered, 6);
   db = correctDoneQuantities(db, read(db, 'stock.picking', soPickId), [5]);
@@ -386,8 +386,9 @@ test('Part 3b: Quants (place/lot/package), PO/SO lines, returns, and refusals', 
   const rPo = create(rDb, 'purchase.order', { partner_id: vendor.id, warehouse_id: wh.id, order_line: [{ product_id: rProd.id, qty: 10, price_unit: 10 }] });
   rDb = run(rPo.db, 'purchase.order', rPo.id, 'Confirm Order');
   const step1 = search(rDb, 'stock.picking').find((p) => p.purchase_id === rPo.id && !p.move_orig_picking_id);
-  const step2 = search(rDb, 'stock.picking').find((p) => p.move_orig_picking_id === step1.id);
   rDb = validateWarehousePicking(rDb, step1);
+  // The storage step is pushed from the done receipt.
+  const step2 = search(rDb, 'stock.picking').find((p) => p.move_orig_picking_id === step1.id);
   assert.equal(read(rDb, 'stock.picking', step2.id).state, 'ready');
   // Correct step1 10 -> 12 while step2 is ready -> step2 demand becomes 12
   rDb = correctDoneQuantities(rDb, read(rDb, 'stock.picking', step1.id), [12]);

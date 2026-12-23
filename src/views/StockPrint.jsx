@@ -5,11 +5,13 @@ import { t } from '../i18n.js';
 import { display, formatDate } from '../ui.jsx';
 import { BarcodeSvg } from './BarcodeSvg.jsx';
 import { code128 } from '../code128.js';
+import { PICKING_DISPLAY_STATES, pickingDisplayState } from '../models/picking.js';
 import { addressLines, documentCompany } from '../models/company.js';
 import { batchOperations, deliverySlip, packageContents, pickingOperations, returnSlip, stockDocument } from '../models/stock-print.js';
 
 const RETURN_COMMAND = 'OBTRETU'; // scanning it opens the return of the transfer scanned before it
-const STATES = { draft: 'Draft', waiting: 'Waiting', ready: 'Ready', done: 'Done', cancel: 'Cancelled' };
+const STATES = Object.fromEntries(PICKING_DISPLAY_STATES);
+const stateLabel = (db, p) => t(STATES[pickingDisplayState(db, p)] ?? p.state);
 
 function Barcode({ value, height = 44, text = false }) {
   if (!code128(value)) return text ? <span>{value}</span> : null;
@@ -68,7 +70,7 @@ function DeliverySlip({ db, picking, company }) {
   const byPackage = slip.packages.some(Boolean);
   const row = (r, i) => (
     <tr key={`${r.product_id}-${i}`}>
-      <td>{r.innerPackage && <span className="muted"><bdi>{r.innerPackage}</bdi> · </span>}{r.product}</td>
+      <td>{r.innerPackage && <span className="muted"><bdi>{r.innerPackage}</bdi> · </span>}{r.product}{r.note && <div className="paper-note">{r.note}</div>}</td>
       {slip.showLot ? <td><bdi>{r.lot}</bdi></td> : <td className="num"><Qty db={db} value={r.ordered} uom={r.uom} /></td>}
       <td className="num"><Qty db={db} value={r.delivered} uom={r.uom} /></td>
     </tr>
@@ -121,7 +123,7 @@ function Operations({ db, picking, company }) {
   return (
     <Paper company={company} contact={ops.contact}>
       <Heading barcode title={ops.title} name={picking.name} info={[
-        ['Order', picking.origin], ['Warehouse', ops.warehouse], ['Status', t(STATES[picking.state] ?? picking.state)],
+        ['Order', picking.origin], ['Warehouse', ops.warehouse], ['Status', stateLabel(db, picking)],
         done ? ['Done Date', picking.date_done && formatDate(picking.date_done)] : ['Scheduled Date', picking.scheduled_date && formatDate(picking.scheduled_date)],
       ]} />
       {ops.products.length ? (
@@ -135,7 +137,7 @@ function Operations({ db, picking, company }) {
           <tbody>
             {ops.products.map((p) => (
               <Fragment key={p.product_id}>
-                <tr><td><b>{p.product}</b></td>{cells(p, p.details.length > 0)}{ops.showBarcode && <td>{p.barcode && <Barcode value={p.barcode} height={32} text />}</td>}</tr>
+                <tr><td><b>{p.product}</b>{p.note && <div className="paper-note">{p.note}</div>}</td>{cells(p, p.details.length > 0)}{ops.showBarcode && <td>{p.barcode && <Barcode value={p.barcode} height={32} text />}</td>}</tr>
                 {p.details.map((l, i) => (
                   <tr key={i} className="paper-detail"><td><bdi>{l.lot}</bdi></td>{cells(l, false)}{ops.showBarcode && <td>{l.lot && <Barcode value={l.lot} height={32} />}</td>}</tr>
                 ))}
@@ -188,7 +190,7 @@ function BatchTransfer({ db, batch, company }) {
         <Heading barcode title="Summary:" name={batch.name} info={info} />
         <table className="paper-lines">
           <thead><tr><th>{t('Transfer')}</th><th>{t('Barcode')}</th><th>{t('Status')}</th><th>{t('Scheduled Date')}</th></tr></thead>
-          <tbody>{data.pickings.map((p) => <tr key={p.id}><td><bdi>{p.name}</bdi></td><td><Barcode value={p.name} /></td><td>{t(STATES[p.state] ?? p.state)}</td><td>{p.scheduled_date ? formatDate(p.scheduled_date) : ''}</td></tr>)}</tbody>
+          <tbody>{data.pickings.map((p) => <tr key={p.id}><td><bdi>{p.name}</bdi></td><td><Barcode value={p.name} /></td><td>{stateLabel(db, p)}</td><td>{p.scheduled_date ? formatDate(p.scheduled_date) : ''}</td></tr>)}</tbody>
         </table>
       </Paper>
       <Paper company={company}>
@@ -206,7 +208,7 @@ function BatchTransfer({ db, batch, company }) {
                 <tr className="paper-group"><td colSpan={columns}><div>{t('From')}: <b><bdi>{g.from}</bdi></b></div><div>{t('To')}: <b><bdi>{g.to}</bdi></b></div></td></tr>
                 {g.lines.map((l, i) => (
                   <tr key={i}>
-                    <td>{l.product}</td><td className="num"><Qty db={db} value={l.qty} uom={l.uom} /></td><td><bdi>{l.transfer}</bdi></td>
+                    <td>{l.product}{l.note && <div className="paper-note">{l.note}</div>}</td><td className="num"><Qty db={db} value={l.qty} uom={l.uom} /></td><td><bdi>{l.transfer}</bdi></td>
                     {data.showLot && <td>{l.lot && <Barcode value={l.lot} height={32} text />}</td>}
                     {data.showBarcode && <td>{l.barcode && <Barcode value={l.barcode} height={32} text />}</td>}
                     {data.showPackage && <td><bdi>{[l.fromPackage, l.toPackage].filter(Boolean).join(' → ')}</bdi></td>}

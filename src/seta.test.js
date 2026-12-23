@@ -15,7 +15,7 @@ import { payMove, postMove } from './models/accounting.js';
 import { reconcileWith } from './models/bank.js';
 import { generateReturns } from './models/taxreturn.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany } from './models/qr.js';
-import { taxSnapshot } from './models/taxes.js';
+import { defaultTaxRepartitionLines, taxSnapshot } from './models/taxes.js';
 import { migrate, SCHEMA_VERSION } from './migrations.js';
 
 test('Finding 1: new document creation inherits current company from db', () => {
@@ -53,7 +53,7 @@ test('Finding 2: unreleased cash-basis taxes resolve company transition accounts
     type_tax_use: 'sale',
     company_id: compId,
     tax_exigibility: 'on_payment',
-    account_id: taxAccount.id,
+    ...defaultTaxRepartitionLines(taxAccount.id),
     cash_basis_transition_account_id: transitionAccount.id,
   });
   db = d1;
@@ -329,8 +329,8 @@ test('Finding 3: migration 25 copies global locks to all companies and clears se
     },
   };
   const migrated = migrate(oldDb);
-  assert.equal(SCHEMA_VERSION, 115);
-  assert.equal(migrated.schema_version, 115);
+  assert.equal(SCHEMA_VERSION, 118);
+  assert.equal(migrated.schema_version, 118);
   assert.equal('lock_date' in migrated.settings, false);
   assert.equal('sale_lock_date' in migrated.settings, false);
   assert.equal('purchase_lock_date' in migrated.settings, false);

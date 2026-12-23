@@ -5,6 +5,8 @@ import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { addDays, today } from './models/common.js';
+import { companyRouteId } from './models/orderpoint-route.js';
+import { createChain } from './models/warehouse.js';
 
 const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
 const ADMIN = { isAdmin: true, login: 'admin', author: 'Admin' };
@@ -16,6 +18,29 @@ const sync = (base, next, user = CLERK) => applyDiff(base, diffDb(base, next), u
 const pickings = (db, id) => search(db, 'stock.picking').filter((p) => p.purchase_id === id);
 const field = (db, id, name) => models['purchase.order'].fields[name].compute(read(db, 'purchase.order', id), db);
 const filter = (id) => models['purchase.order'].filters.flat().find((f) => f.id === id);
+/**
+ * A warehouse whose receipts are planned as Mizan planned them before push steps waited for the step before: every step
+ * made up front, waiting (the planner's fixed path, with the reception route's push rules archived). Transfers made that
+ * way keep working as they were made: these tests follow their later steps.
+ */
+const upFront = (db, warehouseId) => {
+  const wh = read(db, 'stock.warehouse', warehouseId);
+  return search(db, 'stock.rule').filter((r) => r.route_id === wh.reception_route_id && r.action === 'push').reduce((acc, r) => write(acc, 'stock.rule', r.id, { active: false }), db);
+};
+/**
+ * Confirm an order as Mizan confirmed it before push steps waited for the step before: its receipt and, waiting for
+ * it, the step that stores the goods (as the planner made it, carrying the receipt's moves and date).
+ */
+const confirmUpFront = (db, po) => {
+  let next = run(db, 'purchase.order', po, 'Confirm Order');
+  for (const receipt of pickings(next, po).filter((p) => p.picking_type === 'incoming')) {
+    const wh = read(next, 'stock.warehouse', receipt.warehouse_id);
+    next = createChain(next, [{ warehouse_id: wh.id, location_id: receipt.location_dest_id, location_dest_id: wh.lot_stock_id, picking_type: 'internal',
+      picking_type_id: wh.store_type_id, move_ids: receipt.move_ids.map(({ quantity: _q, ...m }) => m) }],
+    { partner_id: receipt.partner_id, origin: receipt.origin, purchase_id: po, scheduled_date: receipt.scheduled_date, company_id: receipt.company_id ?? 1 }, receipt.id);
+  }
+  return next;
+};
 
 function setup(order = {}) {
   const start = seed();
@@ -424,7 +449,10 @@ test('a vendor line in another unit category, expired or not, never blocks a buy
   };
   let { rfq } = confirm(db);
   assert.equal(rfq.state, 'draft', 'the sale confirms and procures');
-  assert.equal(rfq.order_line[0].date_planned, undefined, 'no vendor line applies: the line keeps no planned date');
+  // Odoo purchase_stock: a procured line is expected the day the sale needs it, with or without a vendor line; with
+  // none, no vendor lead days bring the order date earlier.
+  assert.equal(rfq.order_line[0].date_planned, today(), 'no vendor line applies: the line is planned for the sale\'s day');
+  assert.equal(rfq.date_order, today());
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: 4, price: 30, min_qty: 1, delay: 4 }).db;
   const next = confirm(db);
   rfq = next.rfq;
@@ -441,7 +469,7 @@ test('replenishment adding a product to its open quote plans the new line on its
   const fast = create(slow.db, 'product', { name: 'Fast part', type: 'goods', cost: 20, vendor_id: 2 });
   db = create(fast.db, 'product.supplierinfo', { partner_id: 2, product_id: slow.id, price: 9, delay: 10 }).db;
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: fast.id, price: 19, delay: 2 }).db;
-  const rule = (base, product) => create(base, 'stock.warehouse.orderpoint', { product_id: product, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy' });
+  const rule = (base, product) => create(base, 'stock.warehouse.orderpoint', { product_id: product, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: companyRouteId(base, 'buy') });
   const op1 = rule(db, slow.id);
   const op2 = rule(op1.db, fast.id);
   db = orderOrderpoints(op2.db, [op1.id]);
@@ -537,7 +565,7 @@ test("a two-step receipt's backorder and its new internal step are scheduled on 
   let { start, db, po, early, late } = twoLineOrder();
   db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
   let base = db = sync(start, db, ADMIN);
-  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = confirmUpFront(db, po);
   base = db = sync(base, db);
   const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
   const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
@@ -605,7 +633,7 @@ test('replenishment prices and plans a quote from the same company vendor line',
   const part = create(made.db, 'product', { name: 'Part', type: 'goods', cost: 20, vendor_id: 2 });
   let db = create(part.db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 5, min_qty: 100, delay: 1, company_id: second }).db;
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 9, delay: 10, company_id: 1 }).db;
-  const rule = create(db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy', company_id: 1 });
+  const rule = create(db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1 });
   assert.equal(computeQtyToOrder(rule.db, read(rule.db, 'stock.warehouse.orderpoint', rule.id)), 10, "the other company's minimum quantity does not apply");
   const base = rule.db;
   db = orderOrderpoints(base, [rule.id]);
@@ -618,7 +646,9 @@ test('replenishment prices and plans a quote from the same company vendor line',
 
 const buyOnOrder = (saleLines = [{ product_id: 4, qty: 5, price_unit: 35, tax: 0 }], steps = 'one_step') => {
   let db = write(seed(), 'product', 4, { route: 'mto_buy', vendor_id: 2 });
-  db = write(db, 'stock.warehouse', search(db, 'stock.warehouse').find((w) => w.code === 'WH').id, { reception_steps: steps });
+  const whId = search(db, 'stock.warehouse').find((w) => w.code === 'WH').id;
+  db = write(db, 'stock.warehouse', whId, { reception_steps: steps });
+  if (steps !== 'one_step') db = upFront(db, whId);
   const sale = create(db, 'sale.order', { partner_id: 1, order_line: saleLines });
   db = models['sale.order'].form.buttons.find((b) => b.label === 'Confirm').run(sale.db, read(sale.db, 'sale.order', sale.id)).db;
   const rfq = search(db, 'purchase.order').find((p) => p.sale_id === sale.id);
@@ -750,7 +780,7 @@ test("a reschedule of a waiting internal step survives a partial receipt, on bot
   let { start, db, po } = twoLineOrder();
   db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
   let base = db = sync(start, db, ADMIN);
-  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = confirmUpFront(db, po);
   const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
   const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
   const moved = addDays(today(), 30);
@@ -796,7 +826,7 @@ test('a reordering rule without a company extends only a company-1 replenishment
   const part = create(made.db, 'product', { name: 'Part', type: 'goods', cost: 20, vendor_id: 2 });
   let db = create(part.db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 9, delay: 10, company_id: 1 }).db;
   const other = create(db, 'purchase.order', { partner_id: 2, company_id: second, origin: 'Replenishment', order_line: [{ product_id: part.id, qty: 1, price_unit: 12, tax: 0 }] });
-  const rule = create(other.db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy', company_id: null });
+  const rule = create(other.db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: companyRouteId(other.db, 'buy', null), company_id: null });
   assert.equal(read(rule.db, 'stock.warehouse.orderpoint', rule.id).company_id, null);
   const base = rule.db;
   db = orderOrderpoints(base, [rule.id]);
@@ -820,7 +850,7 @@ test('a company-1 rule extending a legacy replenishment quote without a company 
   let db = create(bolt.db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 9, delay: 10, company_id: 1 }).db;
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: part.id, price: 5, delay: 1, company_id: second }).db;
   for (const existing of [false, true]) {
-    const rule = create(db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: 'buy', company_id: 1 });
+    const rule = create(db, 'stock.warehouse.orderpoint', { product_id: part.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, trigger: 'manual', route_id: companyRouteId(db, 'buy'), company_id: 1 });
     const lines = [{ product_id: bolt.id, qty: 1, price_unit: 3, tax: 0 }, ...(existing ? [{ product_id: part.id, orderpoint_id: rule.id, qty: 1, price_unit: 7, tax: 0 }] : [])];
     const legacy = create(rule.db, 'purchase.order', { partner_id: 2, origin: 'Replenishment', order_line: lines });
     const base = write(legacy.db, 'purchase.order', legacy.id, { company_id: null });
@@ -851,7 +881,7 @@ test("a routed backorder step is scheduled on an undated move's own step date wh
   db = write(db, 'purchase.order', po, { order_line: [...first, { product_id: goods, qty: 3, price_unit: 41, tax: 0, date_planned: late }] });
   db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
   let base = db = sync(start, db, ADMIN);
-  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = confirmUpFront(db, po);
   const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
   const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
   const soon = addDays(today(), 5);
@@ -875,7 +905,7 @@ test('splitting one order line into lots: each released and backorder move keeps
   db = write(db, 'product', goods, { tracking: 'lot' });
   db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
   let base = db = sync(start, db, ADMIN);
-  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = confirmUpFront(db, po);
   const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
   const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
   const [move] = input.move_ids;
@@ -901,7 +931,7 @@ const lotSplit = (stockLots, reschedule) => {
   db = write(db, 'product', goods, { tracking: 'lot' });
   db = write(db, 'stock.warehouse', read(db, 'purchase.order', po).warehouse_id, { reception_steps: 'two_steps' });
   const base = db = sync(start, db, ADMIN);
-  db = run(db, 'purchase.order', po, 'Confirm Order');
+  db = confirmUpFront(db, po);
   const input = pickings(db, po).find((p) => p.picking_type === 'incoming');
   const stock = pickings(db, po).find((p) => p.picking_type === 'internal');
   const [move] = input.move_ids;
