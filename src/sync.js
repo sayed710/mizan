@@ -1217,7 +1217,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   // Route supply lines an older client sends as rule_ids (stock-rules.js legacyLines, as the ORM hooks do).
   d = legacyRouteChanges(d);
   // Product and category routes an older client sends as route / route_id (product-routes.js, as the ORM hooks do).
-  ({ db, d } = legacyProductRouteChanges(db, d));
+  ({ db, d } = legacyProductRouteChanges(db, d, companies));
   // Reordering rule routes an older client sends as the old selection (orderpoint-route.js, as migration 118 does).
   ({ db, d } = legacyOrderpointChanges(db, d));
   const companyError = (model, ...recs) => (recs.some((r) => r && !visibleTo(companies, model, r, db)) ? `No access to this company's ${model} records` : null);
