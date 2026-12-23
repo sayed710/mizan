@@ -12,11 +12,18 @@ const access = (apps) => ({ allowed: writableModelsForApps(apps), direct: menuMo
 const apply = (db, out) => applyDiff(db, diffDb(db, out.db), { author: 'clerk', isAdmin: false, allowed: out.allowed });
 const quote = (db) => create(db, 'sale.order', { partner_id: 3, require_payment: true, prepayment_percent: 100, order_line: [{ product_id: 1, qty: 1, price_unit: 100, tax: 0 }] });
 
-test('a Sales-only user registers a prepayment through the server operation, not by writing journal entries', () => {
+test('a user with Sales and Accounting registers a prepayment through the server operation; Sales alone may not', () => {
   const made = quote(seed());
   const sales = writableModelsForApps(['sales']);
   assert.throws(() => applyDiff(made.db, diffDb(made.db, payQuote(made.db, made.id, 100)), { isAdmin: false, allowed: sales }), /No access to account\./);
-  const saved = apply(made.db, runOperation(made.db, 'sale.prepay', { id: made.id, text: '100' }, access(['sales'])));
+  // A receipt is booked into a bank journal, so registering one by hand needs the Accounting app.
+  assert.throws(() => runOperation(made.db, 'sale.prepay', { id: made.id, text: '100' }, access(['sales'])), (e) => e.status === 403);
+  assert.throws(() => runOperation(made.db, 'sale.prepay', { id: made.id, text: '101' }, access(['sales', 'accounting'])), /above the order total/);
+  const noPayment = write(made.db, 'sale.order', made.id, { require_payment: false });
+  assert.throws(() => runOperation(noPayment, 'sale.prepay', { id: made.id, text: '100' }, access(['sales', 'accounting'])), /not available/);
+  const button = models['sale.order'].form.buttons.find((b) => b.label === 'Register Prepayment');
+  assert.equal(button.app, 'accounting', 'hidden from a user without Accounting');
+  const saved = apply(made.db, runOperation(made.db, 'sale.prepay', { id: made.id, text: '100' }, access(['sales', 'accounting'])));
   const payment = search(saved, 'account.payment').find((p) => p.sale_id === made.id);
   assert.equal(payment?.amount, 100);
   assert.equal(read(saved, 'account.move', payment.move_id).state, 'posted');
@@ -24,7 +31,7 @@ test('a Sales-only user registers a prepayment through the server operation, not
 
 test('sale.prepay accepts an amount typed in Arabic-Indic digits', () => {
   const made = quote(seed());
-  const saved = apply(made.db, runOperation(made.db, 'sale.prepay', { id: made.id, text: '١٠٠' }, access(['sales'])));
+  const saved = apply(made.db, runOperation(made.db, 'sale.prepay', { id: made.id, text: '١٠٠' }, access(['sales', 'accounting'])));
   assert.equal(search(saved, 'account.payment').find((p) => p.sale_id === made.id)?.amount, 100);
 });
 

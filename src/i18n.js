@@ -1160,6 +1160,7 @@ const ar = {
   'Set the customer before registering payment': 'حدّد العميل قبل تسجيل الدفعة',
   'Select a bank or cash journal': 'اختر دفتر يومية بنكياً أو نقدياً',
   'Enter the prepayment amount': 'أدخل مبلغ الدفعة المقدمة',
+  'The prepayment cannot be above the order total': 'لا يمكن أن تتجاوز الدفعة المقدمة إجمالي الأمر',
   'The fixed counterpart lines exceed the amount to reconcile': 'البنود المقابلة الثابتة تتجاوز المبلغ المطلوب مطابقته',
   'The counterpart lines exceed the amount to reconcile': 'البنود المقابلة تتجاوز المبلغ المطلوب مطابقته',
   'The counterpart lines do not cover any amount': 'البنود المقابلة لا تغطي أي مبلغ',
