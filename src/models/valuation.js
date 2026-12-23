@@ -1409,6 +1409,7 @@ export const valuationModels = {
       description: { type: 'char', label: 'Description' }, picking_id: relation('stock.picking', 'Transfer'),
       location_id: { ...relation('stock.location', 'Location'), readonly: true, hidden: true },
       so_line: { type: 'integer', label: 'Order Line', readonly: true, hidden: true },
+      picking_line: { type: 'integer', label: 'Transfer Line', readonly: true, hidden: true },
       reference: { type: 'char', label: 'Reference' }, move_id: { ...relation('account.move', 'Journal Entry'), readonly: true },
       method_change: { type: 'boolean', label: 'Costing Method Change', readonly: true, hidden: true },
       value_adjustment: { type: 'boolean', label: 'Receipt Value Adjustment', readonly: true, hidden: true },
