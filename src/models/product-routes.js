@@ -146,16 +146,23 @@ const usage = (db, id) => read(db, 'stock.location', id)?.usage;
 /**
  * What a rule found for a sale line's need supplies (Odoo stock.rule run): a buy rule to the customer dropships, a
  * buy or manufacture rule buys or manufactures, and a make-to-order pull serves the line from what the rule at its
- * source gives (Take From Stock, if unavailable, Trigger Another Rule: from stock while `available(src)` covers the
- * line). Returns { action: stock | mto_buy | mto_make | mto_resupply | dropship, rule (the buy, manufacture or
- * transit rule, if any), route (the resupply route of mto_resupply) }.
+ * source gives. Take From Stock, if unavailable, Trigger Another Rule serves the line from stock while `available(src)`
+ * covers it, and else asks for what is missing only (Odoo stock.move _prepare_procurement_qty). Returns { action:
+ * stock | mto_buy | mto_make | mto_resupply | dropship, rule (the buy, manufacture or transit rule, if any), route
+ * (the resupply route of mto_resupply), and for that supply method source_id, from_stock and missing: the rule's
+ * source and how much of values.qty (in the product's unit) it covers and lacks }.
  */
 export function ruleSupply(db, productId, rule, values = {}, available = () => 0) {
   if (!rule) return { action: 'stock', rule: null };
   if (rule.action === 'buy') return { action: usage(db, rule.location_dest_id) === 'customer' ? 'dropship' : 'mto_buy', rule };
   if (rule.action === 'manufacture') return { action: 'mto_make', rule };
   if (!['pull', 'pull_push'].includes(rule.action) || rule.procure_method === 'make_to_stock') return { action: 'stock', rule: null };
-  if (rule.procure_method === 'mts_else_mto' && available(rule.location_src_id) >= Number(values.qty ?? 0)) return { action: 'stock', rule: null };
+  if (rule.procure_method === 'mts_else_mto') {
+    const qty = Number(values.qty ?? 0);
+    const from_stock = Math.min(qty, Math.max(0, available(rule.location_src_id)));
+    const split = { source_id: rule.location_src_id, from_stock, missing: qty - from_stock };
+    return split.missing > 1e-8 ? { ...ruleSupply(db, productId, { ...rule, procure_method: 'make_to_order' }, values), ...split } : { action: 'stock', rule: null, ...split };
+  }
   const source = getRule(db, productId, rule.location_src_id, { ...values, warehouse_id: rule.warehouse_id ?? values.warehouse_id ?? null });
   if (source && ['buy', 'manufacture'].includes(source.action)) return { action: source.action === 'buy' ? 'mto_buy' : 'mto_make', rule: source };
   // A make-to-order pull through transit on a resupply route into the warehouse (Odoo create_resupply_routes): the

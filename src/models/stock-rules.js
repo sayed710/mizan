@@ -535,6 +535,7 @@ export const stockRuleModels = {
         warehouse_selectable: { type: 'boolean', label: 'Applicable on Warehouse', help: 'When a warehouse is selected for this route, this route should be seen as the default route when products pass through this warehouse.' },
         warehouse_ids: { type: 'many2many', relation: 'stock.warehouse', label: 'Warehouses', widget: 'many2many_tags', domain: (w, r) => r?.company_id == null || (w.company_id ?? 1) === r.company_id, hideWhen: (r) => !r?.warehouse_selectable },
         sale_selectable: { type: 'boolean', label: 'Selectable on Sales Order Line' },
+        package_type_selectable: { type: 'boolean', label: 'Applicable on Package Type', help: 'When checked, the route will be selectable on package types' },
         global_route: { type: 'selection', label: 'Global Route', hidden: true, readonly: true, options: [['mto', 'Replenish on Order (MTO)'], ['buy', 'Buy'], ['manufacture', 'Manufacture'], ['dropship', 'Dropship']] },
       },
       defaults: (id, db) => ({ ...base.defaults?.(id, db), sequence: 0, product_selectable: true, product_categ_selectable: false, warehouse_selectable: false, sale_selectable: false, warehouse_ids: [] }),
@@ -609,7 +610,7 @@ export const stockRuleModels = {
       list: ['sequence', 'name', 'company_id', 'active'],
       form: {
         title: 'name',
-        groups: [['sequence', 'supplied_wh_id', 'supplier_wh_id', 'company_id', 'active'], ['product_categ_selectable', 'product_selectable', 'sale_selectable', 'warehouse_selectable', 'warehouse_ids']],
+        groups: [['sequence', 'supplied_wh_id', 'supplier_wh_id', 'company_id', 'active'], ['product_categ_selectable', 'product_selectable', 'package_type_selectable', 'sale_selectable', 'warehouse_selectable', 'warehouse_ids']],
         tabs: [{ label: 'Rules', fields: ['rule_ids'] }, { label: 'Supply Rules', fields: ['supply_rule_ids'] }],
         smart: [{ label: 'Rules', model: 'stock.rule', field: 'route_id', target: 'inventory/rules' }],
       },

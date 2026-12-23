@@ -3,7 +3,8 @@
 import { read, search } from '../orm.js';
 import { addDays, today } from './common.js';
 import { buyOrderpointOrder } from './orderpoint-buy.js';
-import { effectiveSupplierForRule } from './orderpoint-forecast.js';
+import { effectiveSupplierForRule, resolvedRulePlan } from './orderpoint-forecast.js';
+import { manufactureBom } from './rule-lead-days.js';
 import { pullOrderpoint, resupplyOrderpoint } from './orderpoint-resupply.js';
 import { isResupplyRouteFor, orderpointSupply, productBoms, productHasSeller } from './orderpoint-route.js';
 import { categoryRouteIds, productRouteIds, routeRules } from './stock-rule-search.js';
@@ -87,15 +88,25 @@ const routeKind = (db, op, prod) => orderpointSupply(db, op, prod).kind;
 const forecastOf = (db, prod, whId) => productQuantities(db, prod.id, { companyId: companyOf(db), warehouseId: whId }).forecasted;
 
 /**
- * Scheduled date: for a purchase, today plus the vendor line's lead time and the company's days to purchase (Odoo's
- * purchase_stock product.replenish _get_date_planned; the line is found as the order finds it, below its minimum too),
- * else today.
+ * Scheduled date (Odoo product.replenish _get_date_planned with its purchase_stock and mrp overrides): today plus the
+ * delays of the chosen route's rules, plus, for a purchase, the vendor line's lead time and the company's days to
+ * purchase (the line is found as the order finds it, below its minimum too), or, for manufacturing, the bill of
+ * materials' manufacturing lead time and days to prepare.
  */
 function plannedDate(db, prod, op, qty) {
-  if (routeKind(db, op, prod) !== 'buy') return today();
+  // Odoo stock product.replenish _get_date_planned sums the delay of every rule of the chosen route (route_id.rule_ids:
+  // push rules and other warehouses' rules too), not only those of the chain the procurement runs; kept as Odoo has it.
+  const routeDelay = op.route_id ? routeRules(db, op.route_id).reduce((sum, r) => sum + (Number(r.delay) || 0), 0) : 0;
+  const date = addDays(today(), routeDelay);
+  const kind = routeKind(db, op, prod);
+  if (kind === 'manufacture') {
+    const bom = manufactureBom(db, prod, op.company_id);
+    return bom ? addDays(date, (Number(bom.produce_delay) || 0) + (Number(bom.days_to_prepare_mo) || 0)) : date;
+  }
+  if (kind !== 'buy') return date;
   const { seller } = effectiveSupplierForRule(db, op, prod, qty);
-  if (!seller) return today();
-  return addDays(today(), (Number(seller.delay) || 0) + (Number(read(db, 'res.company', op.company_id)?.days_to_purchase) || 0));
+  if (!seller) return date;
+  return addDays(date, (Number(seller.delay) || 0) + (Number(read(db, 'res.company', op.company_id)?.days_to_purchase) || 0));
 }
 
 /** Values that follow the warehouse and the route: forecast, default quantity, vendor and date. */
@@ -156,7 +167,14 @@ export function runReplenish(db, prod, vals) {
   const qty = Number(vals.quantity);
   const op = ruleFor(db, prod, vals);
   const supply = orderpointSupply(db, op, prod);
-  const throughPulls = supplyThroughPulls(db, { ...op, line_date: vals.date_planned || null }, prod, supply, qty, vals.date_planned || today(), { date: vals.date_planned || null, buyAt: today() });
+  // The buy or manufacture step is due the pull rules' delays before the need (Odoo _run_pull moves' dates); the RFQ is
+  // ordered the vendor's lead time before its line's date (Odoo _prepare_purchase_order).
+  const pullDelay = resolvedRulePlan(db, op).lead?.pull ?? 0;
+  const supplyDate = vals.date_planned ? addDays(vals.date_planned, -pullDelay) : null;
+  const vendorDelay = supply.kind === 'buy' ? Number(effectiveSupplierForRule(db, op, prod, qty).seller?.delay) || 0 : 0;
+  const orderDate = supplyDate ? addDays(supplyDate, -vendorDelay) : null;
+  const buyRule = { ...op, line_date: supplyDate, ...(orderDate && orderDate > today() ? { order_date: orderDate } : {}) };
+  const throughPulls = supplyThroughPulls(db, buyRule, prod, supply, qty, vals.date_planned || today(), { date: supplyDate, buyAt: today() });
   if (throughPulls) {
     if (!throughPulls.id) throw new Error(`There is no vendor to buy ${prod.name} from: add one on the product's Purchase tab`);
     return { db: throughPulls.db, go: supply.kind === 'manufacture' ? `#/manufacturing/orders/${throughPulls.id}` : `#/purchase/rfq/${throughPulls.id}` };
@@ -167,12 +185,10 @@ export function runReplenish(db, prod, vals) {
     return { db: next, go: `#/inventory/transfers/${newIds(db, next, 'stock.picking')[0]}` };
   }
   if (supply.kind === 'manufacture') {
-    const made = manufactureOrderpoint(db, op, prod, qty, { date: vals.date_planned || null });
+    const made = manufactureOrderpoint(db, op, prod, qty, { date: supplyDate });
     return { db: made.db, go: `#/manufacturing/orders/${made.id}` };
   }
-  // line_date dates a new RFQ line only; a repeat run merges into the existing draft line and
-  // keeps its date, as Odoo 20's `_run_buy` / `_update_purchase_order_line` do (see orderpoint-buy.js).
-  const { db: next, orderId } = buyOrderpointOrder(db, { ...op, line_date: vals.date_planned || null }, prod, qty);
+  const { db: next, orderId } = buyOrderpointOrder(db, buyRule, prod, qty);
   if (!orderId) throw new Error(`There is no vendor to buy ${prod.name} from: add one on the product's Purchase tab`);
   return { db: next, go: `#/purchase/rfq/${orderId}` };
 }

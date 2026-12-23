@@ -368,13 +368,16 @@ test('B1 + B2 + B3: delivery dated after horizon with horizon 0; res.company def
   db = write(db, 'stock.warehouse.orderpoint', op.id, { product_min_qty: 18 });
   assert.equal(computeQtyToOrder(db, read(db, 'stock.warehouse.orderpoint', op.id)), 3);
 
-  // Manufacture rule lead_days is 0 (mrp.bom has no lead time field)
+  // A Manufacture rule for a product without a bill of materials waits a year (Odoo mrp _get_lead_days: No BoM Found)
   const prodMfg = create(db, 'product', { name: 'Mfg Lead Prod', type: 'goods', cost: 20 });
   const opMfg = create(prodMfg.db, 'stock.warehouse.orderpoint', {
     product_id: prodMfg.id, warehouse_id: wh.id, location_id: stockLocId,
     product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: companyRouteId(prodMfg.db, 'manufacture'), company_id: 1,
   });
-  assert.equal(read(opMfg.db, 'stock.warehouse.orderpoint', opMfg.id).lead_days, 0);
+  assert.equal(read(opMfg.db, 'stock.warehouse.orderpoint', opMfg.id).lead_days, 365);
+  // With one, its manufacturing lead time (a reordering rule does not add its days to prepare: days_to_order is 0)
+  const withBom = create(opMfg.db, 'mrp.bom', { name: 'Mfg Lead BoM', product_id: prodMfg.id, product_qty: 1, produce_delay: 4, days_to_prepare_mo: 2 }).db;
+  assert.equal(read(withBom, 'stock.warehouse.orderpoint', opMfg.id).lead_days, 4);
 });
 
 test('B4: deadline_date with lead_days, late moves, on hand < min, and horizon cutoff', () => {

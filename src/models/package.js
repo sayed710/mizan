@@ -113,6 +113,11 @@ export const packageModels = {
       },
       barcode: { type: 'char', label: 'Barcode' },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company' },
+      // Odoo 20 stock.package.type route_ids: searched for the goods of a package of this type (stock.rule _get_rule).
+      route_ids: {
+        type: 'many2many', relation: 'stock.route', label: 'Routes', widget: 'many2many_tags',
+        domain: (route) => route.package_type_selectable === true,
+      },
     },
     defaults: () => ({
       name: '',
@@ -131,7 +136,7 @@ export const packageModels = {
       title: 'name',
       groups: [
         ['name', 'sequence', 'sequence_code', 'package_use', 'barcode', 'company_id'],
-        ['height', 'width', 'packaging_length', 'base_weight', 'max_weight'],
+        ['height', 'width', 'packaging_length', 'base_weight', 'max_weight', 'route_ids'],
       ],
     },
   },

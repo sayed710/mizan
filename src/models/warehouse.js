@@ -12,6 +12,7 @@ import { resupplyChain, resupplyWarehouseError, syncWarehouseResupplyRoutes } fr
 import { applyPackageReservation, clearTransferPlannedLinks } from './package-ops.js';
 import { splitNextSteps, splitStepMoves } from './picking-corrections.js';
 import { receiptChain, ruleChain } from './rule-steps.js';
+import { packageRouteIds } from './stock-rule-search.js';
 import { productSupplyKind } from './product-routes.js';
 import { addDays, today } from './common.js';
 
@@ -114,13 +115,12 @@ const CODE_KIND = { incoming: 'incoming', outgoing: 'outgoing' };
 
 /**
  * The step specs (without moves) the rules give one line: a delivery is a need in the customer location (the line's
- * own route and its package's route searched first, as Odoo's sale line procurement does), a receipt the order's
+ * own route and its package's routes searched first, as Odoo's sale line procurement does), a receipt the order's
  * receipt pushed on to stock. Dates move by the rules' lead times. Null when no rule serves the line.
  */
 function ruleSpecs(db, wh, type, line, { scheduled_date } = {}, { route_id = null, package_id = null } = {}) {
   const company = wh.company_id ?? 1;
-  const pkgRoute = package_id ? read(db, 'stock.quant.package', package_id)?.route_id : null;
-  const routes = { route_ids: route_id ? [route_id] : [], package_route_ids: pkgRoute ? [pkgRoute] : [] };
+  const routes = { route_ids: route_id ? [route_id] : [], package_route_ids: package_id ? packageRouteIds(db, package_id) : [] };
   let chain;
   if (type === 'outgoing') {
     chain = ruleChain(db, line.product_id, warehouseStepPath(db, wh, 'outgoing').at(-1), {

@@ -20,10 +20,13 @@ function LeadTimeline({ db, info, draft, onChangeMinMax }) {
   const opFields = models['stock.warehouse.orderpoint'].fields;
   return (
     <div>
-      {info.isManufacture && <Line label="Manufacturing Lead Time">+ {info.leadDays} {t('days')}</Line>}
-      {!info.isManufacture && !info.isResupply && <Line label="Days to Purchase">+ {info.daysToPurchase} {t('days')}</Line>}
+      {(info.ruleDelays ?? []).map((r, i) => <Line key={`delay-${i}`} label={`Delay on ${r.name}`}>+ {r.delay} {t('days')}</Line>)}
+      {info.notFound > 0 && info.notFoundLabel && <Line label={info.notFoundLabel}>+ {info.notFound} {t('days')}</Line>}
+      {info.isManufacture && <Line label="Manufacturing Lead Time">+ {info.manufactureLeadTime ?? info.leadDays} {t('days')}</Line>}
+      {/* Odoo: with no vendor found, the buy rule's lead days stop at the 365 days (no days to purchase, no vendor lead time). */}
+      {!info.isManufacture && !info.isResupply && info.notFoundLabel !== 'No Vendor Found' && <Line label="Days to Purchase">+ {info.daysToPurchase} {t('days')}</Line>}
       {!info.isResupply && <Line label="Order Deadline">{formatDate(info.orderDeadline)}</Line>}
-      {!info.isManufacture && !info.isResupply && <Line label="Vendor Lead Time">+ {info.vendorLeadTime} {t('days')}</Line>}
+      {!info.isManufacture && !info.isResupply && info.notFoundLabel !== 'No Vendor Found' && <Line label="Vendor Lead Time">+ {info.vendorLeadTime} {t('days')}</Line>}
       <Line label="Receipt Date">{formatDate(info.receiptDate)}</Line>
       <Line label="Time Horizon">+ {info.horizonDays} {t('days')}</Line>
       <Line label="Forecast at horizon date"><span dir="ltr">{display(db, opFields.qty_forecast, info.forecastAtHorizon, info.rule)}</span></Line>
