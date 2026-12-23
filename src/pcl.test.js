@@ -290,7 +290,7 @@ test('pcl: migration 35 migrates legacy global settings to res.company with unpl
 
   const migrated = migrate(legacyDb);
   assert.equal(migrated.schema_version, SCHEMA_VERSION);
-  assert.equal(migrated.schema_version, 115);
+  assert.equal(migrated.schema_version, 118);
 
   // Company 1 has migrated values
   const comp1 = read(migrated, 'res.company', 1);
@@ -328,7 +328,7 @@ test('pcl: migration 35 migrates legacy global settings to res.company with unpl
 
   // Migration is idempotent
   const twice = migrate(migrated);
-  assert.equal(twice.schema_version, 115);
+  assert.equal(twice.schema_version, 118);
   assert.equal(read(twice, 'res.company', 1).lock_date, '2025-06-30');
   assert.equal(read(twice, 'res.company', 1).tax_lock_date, '2025-02-28');
 });
@@ -341,7 +341,7 @@ test('pcl: tax unit return submit updates tax_lock_date across all member compan
   const c2Type = create(db, 'account.return.type', {
     name: 'VAT Member',
     company_id: c2.id,
-    periodicity: 'monthly',
+    deadline_periodicity: 'monthly',
     tax_payable_account_id: read(db, 'res.company', c2.id).account_default_payable_id,
     tax_receivable_account_id: read(db, 'res.company', c2.id).account_default_receivable_id,
     payment_partner_id: type.payment_partner_id,

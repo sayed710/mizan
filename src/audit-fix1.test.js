@@ -33,8 +33,6 @@ function addCompanyInvoiceJournals(db, companyId, codePrefix = `C${companyId}`) 
     default_purchase_journal_id: purchRes.id,
     default_general_journal_id: genRes.id,
     intercompany_journal_id: purchRes.id,
-    account_sale_account_id: income.id,
-    account_expense_account_id: expense.id,
   });
 }
 
@@ -58,7 +56,7 @@ test('PKG-01: Company 2 payment requires its own default payment journal and nev
     db = write(db, 'account.journal', j.id, { default_for_payments: false });
   }
   db = addCompanyInvoiceJournals(db, branch.id, 'C2');
-  const partner = create(db, 'res.partner', { name: 'Co2 Customer', customer: true });
+  const partner = create(db, 'res.partner', { name: 'Co2 Customer', customer_rank: 1 });
   db = partner.db;
   const product = search(db, 'product')[0];
   const inv = create(db, 'account.move', {
@@ -144,7 +142,7 @@ test('PKG-01: migration 49 infers journal company_id only when provable and logs
 
   const migrated = migrate(synthetic);
   assert.equal(migrated.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 115);
+  assert.equal(SCHEMA_VERSION, 118);
 
   assert.equal(read(migrated, 'account.journal', 901).company_id, co2.id);
   assert.equal(read(migrated, 'account.journal', 902).company_id, co2.id);
@@ -173,7 +171,7 @@ test('PKG-03 item 1: postAnalytic is idempotent on in_refund and keeps 120/80 ac
   const planId = db.records['account.analytic.plan'][0].id;
   const a1 = create(db, 'account.analytic.account', { name: 'Plan Alpha', plan_id: planId });
   const a2 = create(a1.db, 'account.analytic.account', { name: 'Plan Beta', plan_id: planId });
-  const vendor = create(a2.db, 'res.partner', { name: 'Analytic Vendor', supplier: true });
+  const vendor = create(a2.db, 'res.partner', { name: 'Analytic Vendor', supplier_rank: 1 });
   db = vendor.db;
   const product = search(db, 'product')[0];
 
@@ -209,9 +207,9 @@ test('PKG-03 item 1: postAnalytic is idempotent on in_refund and keeps 120/80 ac
 
 test('PKG-03 item 3: intercompanyBill keeps untaxed Co1 invoice lines untaxed and postable when Co2 has no purchase tax', () => {
   let db = seed();
-  const co2Partner = create(db, 'res.partner', { name: 'Untaxed Buyer Co', customer: true, supplier: true, company_id: null });
+  const co2Partner = create(db, 'res.partner', { name: 'Untaxed Buyer Co', customer_rank: 1, supplier_rank: 1, company_id: null });
   db = co2Partner.db;
-  const co1Partner = create(db, 'res.partner', { name: 'Main Co Vendor', supplier: true, company_id: null });
+  const co1Partner = create(db, 'res.partner', { name: 'Main Co Vendor', supplier_rank: 1, company_id: null });
   db = co1Partner.db;
   db = write(db, 'res.company', 1, { partner_id: co1Partner.id });
   const buyer = createCompany(db, { name: 'Untaxed Buyer Co', partner_id: co2Partner.id, intercompany_rule: 'invoice_bill' });
@@ -220,7 +218,7 @@ test('PKG-03 item 3: intercompanyBill keeps untaxed Co1 invoice lines untaxed an
   const buyerExpense = search(db, 'account.account').find((a) => a.company_id === buyer.id && a.account_type === 'expense');
   const productRes = create(db, 'product', {
     name: 'Untaxed IC Item',
-    sale_price: 100,
+    list_price: 100,
     cost: 60,
     supplier_tax_id: null,
     purchase_tax: 14,

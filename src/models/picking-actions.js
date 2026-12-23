@@ -5,6 +5,9 @@ import { orderPickings, propagateCancel, purchaseReceiptModels } from './purchas
 import { autoQuantity, joinHeld, partlyHeld, releasePlaces } from './picking.js';
 import { openPickingScrap } from './scrap.js';
 import { clearTransferPlannedLinks } from './package-ops.js';
+import { reversesFlow } from './return-chain.js';
+import { effectivePickingType } from './stock-location.js';
+import { autoPrintTarget } from './stock-print.js';
 
 const OPEN = ['draft', 'waiting', 'ready'];
 // Only deliveries and internal transfers hold stock while ready (picking.js quantReservationMap); a receipt reserves nothing.
@@ -69,7 +72,7 @@ function settleBatches(before, db) {
 }
 
 /** A ready transfer holds its goods; one still waiting for the rest ("When all products are ready") holds what it found. */
-const holdsStock = (r) => RESERVING.includes(r.picking_type) && (r.state === 'ready' || (r.state === 'waiting' && (r.move_ids ?? []).some(partlyHeld)));
+export const holdsStock = (r) => RESERVING.includes(r.picking_type) && (r.state === 'ready' || (r.state === 'waiting' && (r.move_ids ?? []).some(partlyHeld)));
 
 /** A line without what its reservation put on it: the quantity, the lot and the packages, unless its done quantity was entered. */
 export function releasedLine(line) {
@@ -100,21 +103,66 @@ export function unreservePicking(db, picking) {
 }
 
 const printLink = (ids, report) => `#/print/stock.picking/${ids.join(',')}?report=${report}`;
-/** Odoo's Print menu of a transfer; a return slip is for goods that can still come back. */
+/** Odoo's Print menu of a transfer; a return slip is for goods that can still come back, a return of a return included. */
 const PRINTS = [
   { label: 'Print Operations', report: 'operations', when: (r) => r.state !== 'cancel' },
   { label: 'Print Delivery Slip', report: 'slip', when: (r) => r.state !== 'cancel' },
-  { label: 'Print Return Slip', report: 'return', when: (r) => r.state === 'done' && !r.return_of && r.picking_type !== 'internal' },
+  { label: 'Print Return Slip', report: 'return', when: (r, db) => r.state === 'done' && !reversesFlow(db, r) && r.picking_type !== 'internal' },
 ];
 const printButtons = PRINTS.map(({ label, report, when }) => ({ label, when, run: (db, r) => ({ db, go: printLink([r.id], report) }) }));
 const printListActions = PRINTS.slice(0, 2).map(({ label, report }) => ({ label, requiresSelection: true, run: (db, ids) => ({ db, go: printLink(ids, report) }) }));
 
+/** Lines whose demand is zero or less (Odoo: moves with product_uom_qty <= 0). */
+const zeroDemandLines = (r) => (r?.move_ids ?? []).filter((l) => !((Number(l.qty) || 0) > 0));
+
+/**
+ * Odoo's Zero Demand Warning (stock.zero.demand.confirmation), shown by action_confirm when some lines have no demand:
+ * Remove lines drops them before the transfer is planned, Keep lines plans it with them. A return drops its zero lines
+ * by itself (picking-corrections.js), so it is not asked.
+ */
+export function zeroDemandWizard(db, r) {
+  if (r?.return_of || r?.state !== 'draft' || !zeroDemandLines(r).length) return null;
+  return {
+    title: 'Zero Demand Warning',
+    confirmLabel: 'Confirm',
+    fields: [
+      { name: 'zero_demand_warning', type: 'alerts', label: 'Warning', default: [
+        { code: 'zero', level: 'warning', message: 'Some moves have zero demand quantity.' },
+        { code: 'proceed', level: 'info', message: 'Are you sure you want to proceed this transfer with moves that have no demand?' },
+      ] },
+      { name: 'zero_demand_lines', type: 'selection', label: 'Lines with no demand', required: true, default: 'remove', options: [['remove', 'Remove lines'], ['keep', 'Keep lines']] },
+    ],
+  };
+}
+
+/** Mark as Todo with the zero-demand answer: Remove lines takes those lines off first (process_without_zero_moves). */
+const confirmWithZeroDemand = (run) => (db, r, values, ...rest) => {
+  if (values?.zero_demand_lines !== 'remove' || !zeroDemandLines(r).length) return run(db, r, values, ...rest);
+  const kept = write(db, 'stock.picking', r.id, { move_ids: (r.move_ids ?? []).filter((l) => (Number(l.qty) || 0) > 0) });
+  return run(kept, read(kept, 'stock.picking', r.id), values, ...rest);
+};
+
+/**
+ * Validate, then print what the operation type auto-prints (Odoo button_validate → _get_autoprint_report_actions):
+ * the result opens the print page (or the label page) once the transfer is done.
+ */
+const validateWithAutoPrint = (run) => (db, r, ...rest) => {
+  const type = effectivePickingType(db, r);
+  const res = run(db, r, ...rest);
+  const done = res?.db && !res.go ? read(res.db, 'stock.picking', r.id) : null;
+  if (done?.state !== 'done' || r.state === 'done') return res;
+  const go = autoPrintTarget(res.db, done, type);
+  return go ? { ...res, go } : res;
+};
+
 export const pickingActionModels = {
   get 'stock.picking'() {
     const picking = purchaseReceiptModels['stock.picking'];
-    const buttons = picking.form.buttons.map((b) => (b.label !== 'Cancel' ? b : {
-      label: 'Cancel', when: (r) => OPEN.includes(r.state), run: (db, r) => ({ db: cancelPicking(db, r) }),
-    }));
+    const buttons = picking.form.buttons.map((b) => {
+      if (b.label === 'Mark as Todo') return { ...b, wizard: zeroDemandWizard, run: confirmWithZeroDemand(b.run) };
+      if (b.label === 'Validate') return { ...b, run: validateWithAutoPrint(b.run) };
+      return b.label !== 'Cancel' ? b : { label: 'Cancel', when: (r) => OPEN.includes(r.state), run: (db, r) => ({ db: cancelPicking(db, r) }) };
+    });
     const at = buttons.findIndex((b) => b.label === 'Cancel');
     const unreserve = { label: 'Unreserve', when: holdsStock, run: (db, r) => ({ db: unreservePicking(db, r) }) };
     const scrap = { label: 'Scrap', when: (r) => ['ready', 'done'].includes(r.state), run: (db, r) => openPickingScrap(db, r) };

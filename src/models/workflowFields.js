@@ -36,7 +36,10 @@ const FIELDS = {
   'approval.request': { leave_id: m2o('hr.leave', 'Time Off'), purchase_id: m2o('purchase.order', 'Purchase Order') },
   'calendar.event': { interviewer: hidden('char', 'Interviewer') }, // recruitplus.js double-booking check
   'hr.employee': { timesheet_cost: hidden('monetary', 'Timesheet Cost per Hour', { readonly: false }), hourly_cost: hidden('monetary', 'Hourly Cost', { readonly: false }) },
-  'mrp.production': { operation_cost_move_id: m2o('account.move', 'Operation Cost Entry') }, // workorder.js: posted once
+  'mrp.production': {
+    operation_cost_move_id: m2o('account.move', 'Operation Cost Entry'), // workorder.js: posted once
+    move_dest_picking_id: m2o('stock.picking', 'Downstream Transfer'), // orderpoint.js: the transfer that waits for it
+  },
   'pos.order': {
     stock_costs: hidden('json', 'Stock Costs'),
     request_key: hidden('char', 'Reference'),
@@ -83,9 +86,10 @@ const LINE_FIELDS = {
     employee_feedback: { type: hidden('selection', 'Answer Type', { options: [['text', 'Text'], ['rating', 'Rating']] }) },
     manager_feedback: { type: hidden('selection', 'Answer Type', { options: [['text', 'Text'], ['rating', 'Rating']] }) },
   },
-  'purchase.order': { order_line: { purchase_method: hidden('selection', 'Bill Control', { options: PURCHASE_METHOD }), orderpoint_id: m2o('stock.warehouse.orderpoint', 'Reordering Rule') } },
+  'purchase.order': { order_line: { purchase_method: hidden('selection', 'Bill Control', { options: PURCHASE_METHOD }), orderpoint_id: m2o('stock.warehouse.orderpoint', 'Reordering Rule'), move_dest_picking_id: m2o('stock.picking', 'Downstream Transfer') } },
   'repair.order': { operations: { tax: hidden('float', 'Tax %') } },
-  'sale.order': { order_line: { name: hidden('char', 'Description', { readonly: false }), expense_id: m2o('hr.expense', 'Expense') } },
+  // is_downpayment: Odoo's down payment order line; invoiced quantities and the sales review reports skip it (sales.js, SalesReview.jsx).
+  'sale.order': { order_line: { name: hidden('char', 'Description', { readonly: false }), expense_id: m2o('hr.expense', 'Expense'), is_downpayment: hidden('boolean', 'Down Payment') } },
   // date: a purchase move's planned date (its line's expected arrival), which schedules its backorder (purchase-receipts.js).
   'stock.picking': { move_ids: { lot_id: m2o('stock.lot', 'Lot/Serial Number'), date: hidden('date', 'Scheduled Date') } },
 };

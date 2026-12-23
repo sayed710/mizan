@@ -37,7 +37,7 @@ function fixture() {
 test('migration 105 sets the flag by category company and preserves existing values', () => {
   const db = { schema_version: 104, records: { 'res.company': [{ id: 1, account_stock_output_id: 11 }, { id: 2, account_stock_output_id: 12 }, { id: 3, anglo_saxon_accounting: false }], 'product.category': [{ company_id: 1, property_stock_account_output_categ_id: 9 }, { company_id: 3, property_stock_account_output_categ_id: 10 }], 'account.account': [9, 10, 11, 12].map((id) => ({ id, reconcile: false })) } };
   const result = migrate(db);
-  assert.equal(result.schema_version, 115);
+  assert.equal(result.schema_version, 118);
   assert.deepEqual(result.records['res.company'].map((company) => company.anglo_saxon_accounting), [true, false, false]);
   assert.deepEqual(result.records['account.account'].map((account) => account.reconcile), [true, false, true, false]);
   assert.equal(models['res.company'].fields.anglo_saxon_accounting.label, 'Use Anglo-Saxon accounting');
@@ -780,7 +780,7 @@ test('scheduler posting two partial invoices for one line validates in posting o
   const picking = read(f.db, 'stock.picking', f.pick);
   let db = write(f.db, 'stock.picking', f.pick, { move_ids: picking.move_ids.map((line) => ({ ...line, quantity: 2 })) });
   db = run(db, 'stock.picking', f.pick, 'Validate');
-  db = write(db, 'product', f.product, { cost: 25, standard_price: 25 });
+  db = write(db, 'product', f.product, { cost: 25 });
   db = run(db, 'sale.order', f.sale, 'Create Invoice');
   const first = search(db, 'account.move').find((move) => move.sale_id === f.sale);
   const lines = first.invoice_line_ids.map((line) => ({ ...line, qty: 2 }));
@@ -823,7 +823,7 @@ test('an older shared delivery and a newer line delivery are each costed once ac
 test('catch-up posting costs a spawned recurrence before a later due invoice, also through sync', () => {
   const f = postingFixture();
   let db = run(f.db, 'stock.picking', f.pick, 'Validate');
-  db = write(db, 'product', f.product, { cost: 25, standard_price: 25 });
+  db = write(db, 'product', f.product, { cost: 25 });
   db = run(db, 'sale.order', f.sale, 'Create Invoice');
   const first = search(db, 'account.move').find((move) => move.sale_id === f.sale);
   const lines = first.invoice_line_ids.map((line) => ({ ...line, qty: 2 }));

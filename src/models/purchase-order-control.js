@@ -5,6 +5,7 @@
 // Odoo's res.company fields behind res.config.settings; they are declared in company.js.
 import { read, search, write } from '../orm.js';
 import { today } from './common.js';
+import { reversesFlow } from './return-chain.js';
 import { rateAt } from './currency.js';
 import { currentActor, employeeFor } from './actor.js';
 import { orderPickings, purchaseReceiptModels } from './purchase-receipts.js';
@@ -56,7 +57,7 @@ function holdsReceivedGoods(db, r, pickings) {
   const net = new Map();
   // Internal steps of a two or three step receipt only move the same goods on.
   for (const p of pickings.filter((x) => x.state === 'done' && x.picking_type !== 'internal')) {
-    for (const m of p.move_ids ?? []) net.set(m.product_id, (net.get(m.product_id) ?? 0) + (p.return_of ? -1 : 1) * (Number(m.quantity ?? m.qty) || 0));
+    for (const m of p.move_ids ?? []) net.set(m.product_id, (net.get(m.product_id) ?? 0) + (reversesFlow(db, p) ? -1 : 1) * (Number(m.quantity ?? m.qty) || 0));
   }
   return [...net.values()].some((qty) => qty > 1e-6);
 }

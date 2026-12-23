@@ -19,7 +19,9 @@ function collect(node, predicate, out = []) {
 
 const props = (node) => node?.[Object.keys(node).find((k) => k.startsWith('__reactProps$'))];
 
-async function renderSettings(setupDb) {
+// beforeRender runs once the store and seed are built, just before Settings renders (e.g. to hide res.company fields
+// from the view only: seeding writes them).
+async function renderSettings(setupDb, beforeRender) {
   const { makeEl } = setupDom();
   const prevConfirm = globalThis.confirm;
   globalThis.confirm = () => true;
@@ -29,6 +31,7 @@ async function renderSettings(setupDb) {
   const { Settings } = await import('./views/Settings.jsx');
   await initStore();
   const initialDb = setupDb ? setupDb(seed()) : seed();
+  beforeRender?.();
   const host = makeEl('div');
   host.ownerDocument = globalThis.document;
   const root = createRoot(host);
@@ -236,12 +239,13 @@ test('Settings omits skipped Odoo features and omits any setting whose res.compa
   const savedThreeWay = companyFields.three_way_matching;
   const savedAutopost = companyFields.autopost_bills;
   const savedDigitize = companyFields.extract_in_invoice_digitalization_mode;
-  delete companyFields.chart_template;
-  delete companyFields.vat;
-  delete companyFields.three_way_matching;
-  delete companyFields.autopost_bills;
-  delete companyFields.extract_in_invoice_digitalization_mode;
-  const ctx = await renderSettings();
+  const ctx = await renderSettings(undefined, () => {
+    delete companyFields.chart_template;
+    delete companyFields.vat;
+    delete companyFields.three_way_matching;
+    delete companyFields.autopost_bills;
+    delete companyFields.extract_in_invoice_digitalization_mode;
+  });
   try {
     const labels = collect(ctx.host, (n) => ['LABEL', 'H2', 'H3'].includes(n.tagName)).map((n) => n.textContent);
     for (const omitted of [
@@ -388,9 +392,10 @@ test('Vendor Bills block remains visible when only auto-post is available', asyn
   const fields = models['res.company'].fields;
   const savedThreeWay = fields.three_way_matching;
   const savedDigitize = fields.extract_in_invoice_digitalization_mode;
-  delete fields.three_way_matching;
-  delete fields.extract_in_invoice_digitalization_mode;
-  const ctx = await renderSettings();
+  const ctx = await renderSettings(undefined, () => {
+    delete fields.three_way_matching;
+    delete fields.extract_in_invoice_digitalization_mode;
+  });
   try {
     assert.ok(find(ctx.host, (n) => props(n)?.['data-block'] === 'vendor_bills'));
     assert.ok(ctx.control('autopost_bills'));
@@ -783,7 +788,7 @@ test('Non-admin sync cannot change new accounting control fields and migration 9
   };
   const upgraded = migrate(pre92);
   assert.equal(upgraded.schema_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 115);
+  assert.equal(SCHEMA_VERSION, 118);
   const co1 = read(upgraded, 'res.company', 1);
   assert.equal(co1.chart_template, 'eg');
   assert.equal(co1.invoice_send_by_email, true);

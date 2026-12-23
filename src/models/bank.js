@@ -23,7 +23,7 @@ const suppliedBankMoveError = 'A bank entry cannot be supplied when creating a t
 
 const inboundTypes = ['out_invoice', 'in_refund'];
 const outboundTypes = ['in_invoice', 'out_refund'];
-export const eligibleCounterpart = (account, company) => Boolean(account && account.active !== false && accountInCompany(account, company) && !['asset_cash', 'asset_receivable', 'liability_payable'].includes(account.account_type));
+export const eligibleCounterpart = (account, company) => Boolean(account && account.active !== false && !account.deprecated && accountInCompany(account, company) && !['asset_cash', 'asset_receivable', 'liability_payable'].includes(account.account_type));
 
 /** Why this line cannot settle this invoice/bill. */
 export function matchError(db, line, move) {
@@ -2151,6 +2151,8 @@ export const bankModels = {
       } },
       unique_import_id: { type: 'char', label: 'Import ID', readonly: true },
       counterpart_account_id: { type: 'many2one', relation: 'account.account', label: 'Book to Account', domain: (account, record) => eligibleCounterpart(account, record?.company_id ?? 1) },
+      // A chart code from before counterparts were accounts, kept by migration 30 when it matches no single account of the company.
+      counterpart: { type: 'char', label: 'Unresolved Counterpart Code', readonly: true, hidden: true },
       is_cash_difference: { type: 'boolean', label: 'Cash Difference', readonly: true, hidden: true },
       name: { type: 'char', label: 'Name', compute: (r) => r.payment_ref },
     },

@@ -172,7 +172,7 @@ test('1a: createInvoiceCheckout resolves payment journal with same helper and re
   assert.ok(resolved?.id);
 
   // Company 2 with no default payment journal and provider with journal_id=null cannot settle.
-  const co2 = createCompany(db, { name: 'Company 2', currency: 'USD', coa: 'us' });
+  const co2 = createCompany(db, { name: 'Company 2' });
   let co2Db = co2.db;
   for (const j of search(co2Db, 'account.journal').filter((r) => r.company_id === co2.id && r.default_for_payments)) {
     co2Db = write(co2Db, 'account.journal', j.id, { default_for_payments: false });
@@ -222,7 +222,7 @@ test('1a: createInvoiceCheckout resolves payment journal with same helper and re
 
 test('1b: portal hides providers that cannot settle and rejects direct POST for an unsettleable provider without creating a transaction', async (tCtx) => {
   let db = seed();
-  const co2 = createCompany(db, { name: 'Company 2', currency: 'USD', coa: 'us' });
+  const co2 = createCompany(db, { name: 'Company 2' });
   let co2Db = co2.db;
   for (const j of search(co2Db, 'account.journal').filter((r) => r.company_id === co2.id && r.default_for_payments)) {
     co2Db = write(co2Db, 'account.journal', j.id, { default_for_payments: false });

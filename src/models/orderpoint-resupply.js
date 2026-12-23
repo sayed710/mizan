@@ -1,68 +1,41 @@
 // Reordering rule inter-warehouse resupply resolution, ordering, and info-window options.
-import { read, search, write } from '../orm.js';
-import { today } from './common.js';
+import { read, write } from '../orm.js';
+import { categoryRouteIds, productRouteIds } from './product-routes.js';
+import { addDays, today } from './common.js';
 import { childLocationIds, pastRemoval } from './location-strategy.js';
-import { computeQtyToOrder, defaultRuleRoute } from './orderpoint-forecast.js';
+import { computeQtyToOrder } from './orderpoint-forecast.js';
+import { isResupplyRouteFor, orderpointSupply } from './orderpoint-route.js';
 import { quantReservationMap } from './picking.js';
 import { resupplyChain } from './resupply.js';
+import { createChain } from './warehouse.js';
 import { defaultStockLocationId } from './stock-location.js';
 import { uomForLegacy } from './uom.js';
 
-const isResupplyRouteFor = (db, route, warehouseId) => Boolean(
-  route
-  && route.active !== false
-  && warehouseId
-  && route.supplied_wh_id === warehouseId
-  && route.supplier_wh_id
-  && read(db, 'stock.warehouse', route.supplier_wh_id)?.active !== false,
-);
+export { isResupplyRouteFor };
 
-const categoryRouteIds = (db, categoryId) => {
-  const ids = [];
-  const seen = new Set();
-  for (let c = categoryId ? read(db, 'product.category', categoryId) : null; c && !seen.has(c.id); c = c.parent_id ? read(db, 'product.category', c.parent_id) : null) {
-    seen.add(c.id);
-    if (c.route_id) ids.push(c.route_id);
-  }
-  return ids;
-};
-
-/** Resolve the active resupply route an orderpoint uses, keeping an empty `route_id` empty on the rule. */
+/** The resupply route a reordering rule's ordering goes through (orderpoint-route.js orderpointSupply), else null. */
 export function effectiveResupplyRoute(db, op, prod) {
-  if (!op?.warehouse_id || op.route_id === 'buy' || op.route_id === 'manufacture') return null;
-  if (op.route_id === 'resupply' && op.resupply_route_id) {
-    const chosen = read(db, 'stock.route', op.resupply_route_id);
-    return isResupplyRouteFor(db, chosen, op.warehouse_id) ? chosen : null;
-  }
-  if (op.route_id && op.route_id !== 'resupply') return null;
-  if (prod?.route_id) {
-    const pr = read(db, 'stock.route', prod.route_id);
-    if (isResupplyRouteFor(db, pr, op.warehouse_id)) return pr;
-  }
-  const firstCatRouteId = categoryRouteIds(db, prod?.categ_id)[0];
-  if (!firstCatRouteId) return null;
-  const cr = read(db, 'stock.route', firstCatRouteId);
-  return isResupplyRouteFor(db, cr, op.warehouse_id) ? cr : null;
+  if (!op?.warehouse_id) return null;
+  const supply = orderpointSupply(db, op, prod);
+  return supply.kind === 'resupply' ? supply.route : null;
 }
 
-/** Default rule route: empty when product/category has a resupply route for `r.warehouse_id`, else manufacture/buy. */
-export function defaultOrderpointRoute(db, r, prod) {
-  if (!prod) return r?.route_id ?? 'buy';
-  if (effectiveResupplyRoute(db, { ...r, route_id: null }, prod)) return null;
-  const bom = search(db, 'mrp.bom').find((b) => b.product_id === prod.id);
-  return defaultRuleRoute(prod, Boolean(bom));
-}
-
-/** Validate `op.resupply_route_id` against warehouse ownership and active status on change. */
-export function orderpointResupplyError(db, before, r) {
-  if (!r.resupply_route_id) return null;
-  const route = read(db, 'stock.route', r.resupply_route_id);
-  if (!route) return 'Select an existing resupply route for this warehouse';
-  if (!route.supplied_wh_id || !route.supplier_wh_id || route.supplied_wh_id !== r.warehouse_id) {
-    return 'Resupply route must belong to this warehouse';
+/**
+ * Check a reordering rule's route when it is set or the rule moves: it exists, and is active, of the rule's company
+ * and, for a resupply route, one into the rule's warehouse.
+ */
+export function orderpointRouteError(db, before, r) {
+  if (!r.route_id) return null;
+  const route = read(db, 'stock.route', r.route_id);
+  if (!route) return 'Select an existing route';
+  const changed = !before || before.route_id !== r.route_id || before.warehouse_id !== r.warehouse_id || (before.company_id ?? 1) !== (r.company_id ?? 1);
+  if (!changed) return null;
+  if (route.supplied_wh_id || route.supplier_wh_id) {
+    if (route.supplied_wh_id !== r.warehouse_id) return 'Resupply route must belong to this warehouse';
+    if (!isResupplyRouteFor(db, route, r.warehouse_id)) return 'Select an active resupply route for this warehouse';
   }
-  const changed = !before || before.resupply_route_id !== r.resupply_route_id || before.warehouse_id !== r.warehouse_id;
-  if (changed && route.active === false) return 'Select an active resupply route for this warehouse';
+  if (route.active === false) return 'Select an active route';
+  if (route.company_id != null && route.company_id !== (r.company_id ?? 1)) return 'Select a route of the same company';
   return null;
 }
 
@@ -77,6 +50,28 @@ export function resupplyOrderpoint(db, op, route, qty, at) {
     date: at,
     orderpoint_id: op.id,
   });
+}
+
+const CODE_KIND = { incoming: 'incoming', outgoing: 'outgoing' };
+
+/**
+ * The transfers a pull rule creates for a reordering rule (Odoo stock.rule _run_pull for the rule's location): each
+ * step of the chain the rules give, from the rule's source to its location, dated by the rules' lead times. With
+ * `supplied` (the chain starts from a buy or manufacture rule) the first step waits for what that order brings, as
+ * Odoo's make-to-order move waits for its origin move, instead of taking stock already there.
+ */
+export function pullOrderpoint(db, op, chain, qty, at, { supplied = false } = {}) {
+  if (!chain?.steps.length) throw new Error('No rule has been found to replenish this product');
+  const shifted = chain.steps.some((s) => s.offset);
+  const specs = chain.steps.map((s, i) => ({
+    ...(supplied && i === 0 ? { reserve: false } : {}),
+    warehouse_id: s.warehouse_id ?? op.warehouse_id, location_id: s.location_id, location_dest_id: s.location_dest_id,
+    picking_type: CODE_KIND[read(db, 'stock.picking.type', s.picking_type_id)?.code] ?? 'internal',
+    ...(s.picking_type_id ? { picking_type_id: s.picking_type_id } : {}),
+    ...(shifted ? { scheduled_date: addDays(at, s.offset) } : {}),
+    move_ids: [{ product_id: op.product_id, qty }],
+  }));
+  return createChain(db, specs, { company_id: op.company_id ?? 1, origin: op.name, scheduled_date: at, ...(op.id ? { orderpoint_id: op.id } : {}) });
 }
 
 /** Unreserved stock of `prod` in `supplier`'s Stock location and its internal shelves. */
@@ -106,7 +101,7 @@ export function resupplyOptions(db, orderpoint, { at = today() } = {}) {
   const op = typeof orderpoint === 'number' ? read(db, 'stock.warehouse.orderpoint', orderpoint) : orderpoint;
   const prod = op?.product_id ? read(db, 'product', op.product_id) : null;
   if (!op || !prod || !op.warehouse_id) return [];
-  const routeIds = [...new Set([op.route_id === 'resupply' ? op.resupply_route_id : null, prod.route_id, ...categoryRouteIds(db, prod.categ_id)].filter(Boolean))];
+  const routeIds = [...new Set([op.route_id, ...productRouteIds(prod), ...categoryRouteIds(db, prod.categ_id)].filter(Boolean))];
   const toOrder = op.qty_to_order_manual != null && op.qty_to_order_manual !== ''
     ? Number(op.qty_to_order_manual)
     : computeQtyToOrder(db, op, at);
@@ -139,7 +134,7 @@ export function chooseResupply(db, orderpointId, routeId, { available = false } 
   if (!isResupplyRouteFor(db, route, op.warehouse_id)) {
     throw new Error('Select an active resupply route for this warehouse');
   }
-  const patch = { route_id: 'resupply', resupply_route_id: route.id };
+  const patch = { route_id: route.id };
   if (available) {
     const supplier = read(db, 'stock.warehouse', route.supplier_wh_id);
     const prod = read(db, 'product', op.product_id);

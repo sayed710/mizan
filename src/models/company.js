@@ -4,7 +4,7 @@ import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, 
 import { create, read, updateSettings, write } from '../orm.js';
 import { fiscalPositionFor, lineTaxOf, productTax, taxAmount, taxGroups, taxSnapshot } from './taxes.js';
 import { DEFERRED_COMPUTATION_OPTIONS, DEFERRED_EXPENSE_GENERATION_OPTIONS, DEFERRED_PERIODICITY_OPTIONS, DEFERRED_REVENUE_GENERATION_OPTIONS, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod, postCompanyDeferrals } from './deferred.js';
-import { SHIPPING_POLICIES, companyRoundingMethod, today, validDate } from './common.js';
+import { SHIPPING_POLICIES, STOCK_CONFIRMATION_TYPES, companyRoundingMethod, today, validDate } from './common.js';
 import { companyCurrencyRecord, documentCurrency } from '../money.js';
 import { ensureReturnTypes } from './taxreturn.js';
 import { ensureStatementReports } from './statementReports.js';
@@ -22,6 +22,7 @@ import { hasCashBasisTaxes } from './cash-basis-setting.js';
 import { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS } from './invoiceReports.js';
 import { INVOICE_QR_OPTIONS } from './qr.js';
 import { scrapLocationId } from './stock-location.js';
+import { countryReferenceError } from './country.js';
 
 // Integration: initialize with ensureMainCompany(seed()) so existing partner/currency IDs stay stable.
 // After Confirm returns its new database, call interCompanyRules(next, saleId).
@@ -346,7 +347,7 @@ const CONTROL_FIELDS = [
   'down_payment_account_id', 'gain_account_id', 'loss_account_id',
   'rental_deposit_account_id', 'rental_withheld_deposit_account_id',
   ...Object.keys(STOCK_CHART_ROLES),
-  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'lc_journal_id', 'horizon_days', 'days_to_purchase', 'annual_inventory_month', 'annual_inventory_day', 'stock_move_email_validation', 'picking_policy', 'anglo_saxon_accounting',
+  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'lc_journal_id', 'horizon_days', 'days_to_purchase', 'annual_inventory_month', 'annual_inventory_day', 'stock_move_email_validation', 'stock_text_confirmation', 'stock_confirmation_type', 'stock_sms_confirmation_template_id', 'picking_policy', 'anglo_saxon_accounting',
   'default_payroll_structure_id',
   'account_storno', 'account_check_printing_layout',
   'account_use_credit_limit', 'account_default_credit_limit',
@@ -437,6 +438,39 @@ function canFillSuspenseAccount(db, before, r) {
   return (db.records['account.journal'] ?? [])
     .filter((journal) => journalBooksCompanySuspense(r.id, journal))
     .every((journal) => usableSuspenseAccount(db, r.id, r.account_journal_suspense_account_id, journal));
+}
+
+/**
+ * A company address must point at an existing country and state, and the state must belong to the country (the
+ * res.country / res.country.state foreign keys Odoo stores through the company partner, and the state field's
+ * country domain).
+ */
+function companyAddressError(db, r) {
+  const countryError = countryReferenceError(db, r);
+  if (countryError) return countryError;
+  if (r.state_id == null) return null;
+  const state = Number.isInteger(r.state_id) ? record(db, 'res.country.state', r.state_id) : null;
+  if (!state) return 'Selected state does not exist';
+  if (r.country_id != null && state.country_id !== r.country_id) return 'Select a state belonging to the selected country';
+  return null;
+}
+
+/**
+ * Keep the company address consistent when one side changes, like Odoo: picking a state sets its country
+ * (res.company._onchange_state), and changing the country clears a state of another country (the company address
+ * lives on its partner, whose _onchange_country_id does this).
+ */
+function companyAddressOnchange(r, key, db) {
+  if (!db) return {};
+  if (key === 'state_id') {
+    const state = r.state_id ? record(db, 'res.country.state', r.state_id) : null;
+    return state?.country_id && state.country_id !== r.country_id ? { country_id: state.country_id } : {};
+  }
+  if (key === 'country_id' && r.state_id) {
+    const state = record(db, 'res.country.state', r.state_id);
+    return !r.country_id || !state || state.country_id !== r.country_id ? { state_id: null } : {};
+  }
+  return {};
 }
 
 function companyGuard(db, before, r, ctx) {
@@ -600,7 +634,11 @@ function companyGuard(db, before, r, ctx) {
     const incotermChanged = !before || (before.incoterm_id ?? null) !== (r.incoterm_id ?? null);
     if (incotermChanged && incoterm.active === false) return 'Select an active incoterm';
   }
-  const countryChanged = before && (r.country ?? '') !== (before.country ?? '');
+  const countryIdChanged = !before || (r.country_id ?? null) !== (before.country_id ?? null);
+  const stateIdChanged = !before || (r.state_id ?? null) !== (before.state_id ?? null);
+  const addressError = (countryIdChanged || stateIdChanged) && companyAddressError(db, r);
+  if (addressError) return addressError;
+  const countryChanged = before && ((r.country ?? '') !== (before.country ?? '') || countryIdChanged);
   const currencyChanged = before && (r.currency_id ?? null) !== (before.currency_id ?? null);
   if (countryChanged || currencyChanged) {
     const staged = {
@@ -1114,6 +1152,9 @@ export const companyModels = {
       annual_inventory_month: { type: 'selection', label: 'Annual Inventory Month', options: ANNUAL_MONTH_OPTIONS },
       annual_inventory_day: { type: 'integer', label: 'Annual Inventory Day' },
       stock_move_email_validation: { type: 'boolean', label: 'Confirmation Email', default: false },
+      stock_text_confirmation: { type: 'boolean', label: 'Text Confirmation', default: false },
+      stock_confirmation_type: { type: 'selection', label: 'Confirmation Type', options: STOCK_CONFIRMATION_TYPES, default: 'sms' },
+      stock_sms_confirmation_template_id: { type: 'many2one', relation: 'sms.template', label: 'SMS Template', help: 'SMS sent to the customer once the order is delivered.', domain: (tpl) => tpl.model === 'stock.picking' },
       picking_policy: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, default: 'direct' },
       scrap_location_id: { type: 'many2one', relation: 'stock.location', label: 'Scrap Location', readonly: true, lazy: true, compute: (c, db) => scrapLocationId(db, c.id) },
       intercompany_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Inter-company Purchase Journal' },
@@ -1235,6 +1276,10 @@ export const companyModels = {
       eta_building_number: { type: 'char', label: 'Building Number' },
       eta_person_threshold: { type: 'float', label: 'ETA Person Buyer Threshold', default: 50000, help: 'Invoices to individuals at or above this EGP total need the buyer national ID and address' },
       city: { type: 'char', label: 'City' }, country: { type: 'char', label: 'Country' },
+      // The company address's country and state (Odoo's res.company.country_id/state_id); tax, report and e-invoicing
+      // logic reads them, falling back to the free-text country.
+      country_id: { type: 'many2one', relation: 'res.country', label: 'Country' },
+      state_id: { type: 'many2one', relation: 'res.country.state', label: 'State', domain: (s, r) => !r?.country_id || s.country_id === r.country_id },
       report_footer: { type: 'text', label: 'Report Footer' },
       logo: { type: 'text', label: 'Logo' }, active: { type: 'boolean', label: 'Active' },
       intercompany_rule: { type: 'selection', label: 'Inter-Company Rule', options: [['none', 'None'], ['sale_purchase', 'Create Purchase from Sale'], ['invoice_bill', 'Synchronize invoices/bills']] },
@@ -1316,7 +1361,7 @@ export const companyModels = {
     invariant: (db, rec, before) => chartTemplateInvariantError(db, rec, before),
     onCreate: onCompanyCreate,
     onWrite: onCompanyWrite,
-    onchange: (r, key, db) => key === 'parent_id' && r.parent_id ? { currency_id: record(db, 'res.company', r.parent_id)?.currency_id } : {},
+    onchange: (r, key, db) => key === 'parent_id' && r.parent_id ? { currency_id: record(db, 'res.company', r.parent_id)?.currency_id } : companyAddressOnchange(r, key, db),
     list: ['name', 'parent_id', 'currency_id', 'email', 'active'],
     kanban: { title: 'name', lines: ['parent_id', 'currency_id', 'email'] },
     form: {

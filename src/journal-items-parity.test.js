@@ -368,7 +368,7 @@ test('Journal Items list columns match Odoo 20 order, optional state, multi-comp
   // Multi-company + multi-currency DB exposes all 25 columns in exact Odoo 20 order when enabled.
   let multiDb = seed();
   multiDb = write(multiDb, 'res.company', 1, { group_analytic_accounting: true });
-  const branchRes = createCompany(multiDb, { name: 'Branch Co', code: 'BRC' });
+  const branchRes = createCompany(multiDb, { name: 'Branch Co' });
   multiDb = setCompanies(branchRes.db, { current: 1, allowed: [1, branchRes.id] });
   const multiCtx = await mountJournalItems(multiDb);
   try {
@@ -644,7 +644,7 @@ function installDownloadSpy() {
 test('Journal Items analytic column availability follows scoped companies in table, menu, and exports', async () => {
   let db = seed();
   db = write(db, 'res.company', 1, { group_analytic_accounting: false });
-  const branch = createCompany(db, { name: 'Branch Analytic Co', code: 'BRA' });
+  const branch = createCompany(db, { name: 'Branch Analytic Co' });
   db = write(branch.db, 'res.company', branch.id, { group_analytic_accounting: true });
 
   const plan = create(db, 'account.analytic.plan', { name: 'Branch Plan' }); db = plan.db;

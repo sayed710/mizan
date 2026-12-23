@@ -43,6 +43,7 @@ import { createSheet, reinvoiceExpenses } from './models/expenseplus.js';
 import { createInvoice } from './models/fsm.js';
 import { models } from './models/index.js';
 import { search } from './orm.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 
 const multiTaxFixture = () => {
   let db = ensureMainWarehouse(seed());
@@ -95,7 +96,7 @@ test('purchase line selector excludes combo while allowing goods and services', 
 test('replenishment and purchase agreements preserve all purchase taxes', () => {
   let { db, id, ids } = multiTaxFixture();
   const wh = search(db, 'stock.warehouse').find((w) => w.code === 'WH');
-  const op = create(db, 'stock.warehouse.orderpoint', { product_id: id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 5, trigger: 'manual', route_id: 'buy' });
+  const op = create(db, 'stock.warehouse.orderpoint', { product_id: id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 5, trigger: 'manual', route_id: companyRouteId(db, 'buy') });
   db = orderOrderpoints(op.db, [op.id]);
   assertTaxes(search(db, 'purchase.order').find((o) => o.origin === 'Replenishment' && o.order_line.some((l) => l.product_id === id)).order_line.find((l) => l.product_id === id), ids.purchase);
   const req = create(db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, line_ids: [{ product_id: id, product_qty: 2, price_unit: 100 }] });

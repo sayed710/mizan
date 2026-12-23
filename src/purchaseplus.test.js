@@ -6,6 +6,7 @@ import { seed } from './seed.js';
 import { salesModels } from './models/sales.js';
 import { models } from './models/index.js';
 import { purchasePlusModels, vendorPrice, applyVendorPrices, confirmRequisition, newQuotationFromRequisition, remainingQty, compareAlternatives, chooseAlternative, closeRequisition, blanketExpiryCheck } from './models/purchaseplus.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 
 const req = (db, vals = {}) => create(db, 'purchase.requisition', { date_start: '2026-01-01', date_end: '2026-12-31', vendor_id: 2, line_ids: [{ product_id: 1, product_qty: 10, price_unit: 25 }], ...vals });
 const confirm = (db, id) => purchasePlusModels['purchase.order'].form.buttons.find((b) => b.label === 'Confirm Order').run(db, read(db, 'purchase.order', id)).db;
@@ -166,7 +167,7 @@ test('replenishment orders from the best vendor pricelist line', async () => {
   const onHand = q ? q.quantity : Number(product.qty_available) || 0;
   db = create(db, 'stock.warehouse.orderpoint', {
     product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id,
-    product_min_qty: onHand + 5, product_max_qty: onHand + 5, trigger: 'auto', route_id: 'buy',
+    product_min_qty: onHand + 5, product_max_qty: onHand + 5, trigger: 'auto', route_id: companyRouteId(db, 'buy'),
   }).db;
   db = create(db, 'product.supplierinfo', { partner_id: vendor.id, product_id: product.id, min_qty: 0, price: 7.5 }).db;
   const before = search(db, 'purchase.order').length;
@@ -186,7 +187,7 @@ test('replenishment rounds up to a vendor minimum and skips products without a v
   if (q) db = write(db, 'stock.quant', q.id, { quantity: 0.5 });
   db = create(db, 'stock.warehouse.orderpoint', {
     product_id: product.id, warehouse_id: wh.id, location_id: wh.lot_stock_id,
-    product_min_qty: 1, product_max_qty: 1, trigger: 'auto', route_id: 'buy',
+    product_min_qty: 1, product_max_qty: 1, trigger: 'auto', route_id: companyRouteId(db, 'buy'),
   }).db;
   db = create(db, 'product.supplierinfo', { partner_id: vendor.id, product_id: product.id, min_qty: 10, price: 4 }).db;
   const before = search(db, 'purchase.order').length;

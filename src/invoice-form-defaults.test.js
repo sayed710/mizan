@@ -584,7 +584,7 @@ test('5. Readonly due date row: in readonly mode renders both populated fields w
   let db = seed();
   const termRes = create(db, 'account.payment.term', {
     name: '30 Days Net',
-    line_ids: [{ value: 'balance', value_amount: 0, days: 30, end_of_month: false }],
+    line_ids: [{ value: 100, value_type: 'balance', nb_days: 30, delay_type: 'days_after' }],
   });
   db = termRes.db;
   const term = read(db, 'account.payment.term', termRes.id);
@@ -875,16 +875,14 @@ function addCompanyInvoiceJournals(db, companyId, codePrefix = `C${companyId}`) 
     default_purchase_journal_id: purchRes.id,
     default_general_journal_id: genRes.id,
     intercompany_journal_id: purchRes.id,
-    account_sale_account_id: income.id,
-    account_expense_account_id: expense.id,
   });
 }
 
 test('9. Inter-company bill due date: draft without onchange and stale due date both match posted invoice', () => {
   let db = seed();
-  const co2Partner = create(db, 'res.partner', { name: 'IC Buyer Partner', customer: true, supplier: true, company_id: null });
+  const co2Partner = create(db, 'res.partner', { name: 'IC Buyer Partner', customer_rank: 1, supplier_rank: 1, company_id: null });
   db = co2Partner.db;
-  const co1Partner = create(db, 'res.partner', { name: 'Main Co Vendor Partner', supplier: true, company_id: null });
+  const co1Partner = create(db, 'res.partner', { name: 'Main Co Vendor Partner', supplier_rank: 1, company_id: null });
   db = co1Partner.db;
   db = write(db, 'res.company', 1, { partner_id: co1Partner.id });
   const buyer = createCompany(db, { name: 'IC Buyer Co', partner_id: co2Partner.id, intercompany_rule: 'invoice_bill' });
@@ -900,7 +898,7 @@ test('9. Inter-company bill due date: draft without onchange and stale due date 
 
   const productRes = create(db, 'product', {
     name: 'IC Item',
-    sale_price: 100,
+    list_price: 100,
     cost: 60,
     supplier_tax_id: null,
     purchase_tax: null,
@@ -1204,7 +1202,7 @@ test('14. Sale-order invoices and manual invoice lines under a fiscal position p
     partner_id: partner.id,
     fiscal_position_id: position.id,
     order_line: [
-      { product_id: product.id, qty: 2, price_unit: 150, account_id: source.id },
+      { product_id: product.id, qty: 2, price_unit: 150 },
     ],
   });
   db = orderRes.db;

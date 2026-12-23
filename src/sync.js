@@ -4,7 +4,7 @@ import { validSignatureImage } from './models/signatureImage.js';
 import { assetHasSourceMove } from './models/assetLedger.js';
 import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
 import { returnSourceLayers } from './models/valuation.js';
-import { verifySyncedValuation } from './syncStockValuation.js';
+import { forgedDeliveryError, verifySyncedValuation } from './syncStockValuation.js';
 // @ts-check
 import { distributionKeyAccounts, projectPlanId, projectPlanSettingError } from './analytic_distribution.js';
 // Record-level diff between two db snapshots, applied server-side so concurrent edits
@@ -33,6 +33,9 @@ import { syncLinkedPartnerBanks } from './models/resbank.js';
 import { propagatePurchaseCurrency } from './models/purchaseVendor.js';
 import { propagatePurchaseDeadlines, propagateSaleDeadlines } from './models/picking-corrections.js';
 import { syncWarehouseResupplyRoutes } from './models/resupply.js';
+import { ensureWarehouseRoutes, legacyRouteChanges } from './models/stock-rules.js';
+import { legacyProductRouteChanges } from './models/product-routes.js';
+import { legacyOrderpointChanges } from './models/orderpoint-route.js';
 import { transitStockError } from './syncTransit.js';
 import { isVerifiedGeneratedDeferralMove } from './models/deferred.js';
 import {
@@ -1211,6 +1214,12 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   if (!d || typeof d !== 'object') throw new Error('Invalid change set');
   // Renumbering events are produced here by the server only; a client-sent list is discarded (Qodo 5).
   d = rebaseConcurrentInvoiceSequence(db, { ...d, sequenceRenamed: [] });
+  // Route supply lines an older client sends as rule_ids (stock-rules.js legacyLines, as the ORM hooks do).
+  d = legacyRouteChanges(d);
+  // Product and category routes an older client sends as route / route_id (product-routes.js, as the ORM hooks do).
+  ({ db, d } = legacyProductRouteChanges(db, d, companies));
+  // Reordering rule routes an older client sends as the old selection (orderpoint-route.js, as migration 118 does).
+  ({ db, d } = legacyOrderpointChanges(db, d));
   const companyError = (model, ...recs) => (recs.some((r) => r && !visibleTo(companies, model, r, db)) ? `No access to this company's ${model} records` : null);
   const storedRecord = (model, id) => (db.records[model] ?? []).find((r) => r.id === id);
   const check = (model) => {
@@ -1404,6 +1413,11 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   const staged = { ...db, records, seq: stagedSeq };
   const valuation = verifySyncedValuation(db, staged, changed, { companies, postsEntries: !allowed || allowed.has('account.move') });
   if (valuation.error) throw new Error(valuation.error);
+  // Only an admin may set delivered quantities by hand; for anyone else they follow the transfers the server replayed.
+  if (!isAdmin) {
+    const forged = forgedDeliveryError(db, staged, changed, valuation.replay);
+    if (forged) throw new Error(forged);
+  }
   // Stock users post no entries of their own: only those of the valuation the server has just computed itself.
   if (allowed && !allowed.has('account.move') && changed.some(([model, rec]) => model === 'account.move' && !valuation.verified.has(rec.id))) throw new Error('No access to account.move');
   const revaluationMoves = generatedRevaluationMoves(staged, db, changed);
@@ -1773,7 +1787,18 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     if (!currentWh) continue;
     const nextDb = syncWarehouseResupplyRoutes({ ...db, records, seq: stagedSeq }, currentWh, stored(model, rec.id), sentRoutes);
     if (nextDb.records !== records) {
-      growth += json(nextDb.records['stock.route']) - json(records['stock.route']);
+      growth += ['stock.route', 'stock.rule', 'stock.location'].reduce((sum, m) => sum + json(nextDb.records[m]) - json(records[m]), 0);
+      records = nextDb.records;
+      stagedSeq = nextDb.seq;
+      seen.records = records;
+    }
+  }
+  // A warehouse's generated routes and rules follow its steps on the server too, for a client that did not send them.
+  for (const [model, rec] of changed) {
+    if (model !== 'stock.warehouse') continue;
+    const nextDb = ensureWarehouseRoutes({ ...db, records, seq: stagedSeq }, rec.id, stored(model, rec.id));
+    if (nextDb.records !== records) {
+      growth += ['stock.route', 'stock.rule', 'stock.warehouse', 'stock.location'].reduce((sum, m) => sum + json(nextDb.records[m]) - json(records[m]), 0);
       records = nextDb.records;
       stagedSeq = nextDb.seq;
       seen.records = records;

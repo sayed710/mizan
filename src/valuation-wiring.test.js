@@ -6,6 +6,7 @@ import { seed } from './seed.js';
 import { salesModels, moveStock } from './models/sales.js';
 import { postMove } from './models/accounting.js';
 import { accountId, invoiceLines, isBalanced, journalItems } from './models/ledger.js';
+import { billLineOf } from './models/purchase-links.js';
 import { receive, deliver, valuationReport } from './models/valuation.js';
 import { payOrder, refundOrder, sessionTotals, startSession } from './models/pos.js';
 import { payWithMethods } from './models/posplus.js';
@@ -74,7 +75,7 @@ test('duplicate PO product lines keep their individual purchase costs through pa
   db = run(db, 'stock.picking', rest.id, 'Validate');
   assert.deepEqual(layers(db, f.id).at(-1).unit_cost, 17);
   assert.equal(qty(db, f.id), 5);
-  const bill = create(db, 'account.move', { move_type: 'in_invoice', partner_id: 2, invoice_line_ids: read(db, 'purchase.order', po.id).order_line.map(({ purchase_method, qty_delivered, ...l }) => l) });
+  const bill = create(db, 'account.move', { move_type: 'in_invoice', partner_id: 2, invoice_line_ids: read(db, 'purchase.order', po.id).order_line.map(billLineOf) });
   assert.equal(delta(f.db, postMove(bill.db, bill.id), '110200'), 0);
 });
 
@@ -272,7 +273,8 @@ test('bill-before-receipt and invoice-before-delivery show interim account nets 
   assert.equal(delta(f.db, db, '110200'), 0);
   assert.equal(delta(f.db, db, '110100'), 60);
 
-  const sale = create(db, 'sale.order', { partner_id: 1, invoice_policy: 'order', order_line: [{ product_id: f.id, qty: 2, price_unit: 25 }] });
+  db = write(db, 'product', f.id, { invoice_policy: 'order' });
+  const sale = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: f.id, qty: 2, price_unit: 25 }] });
   db = run(sale.db, 'sale.order', sale.id, 'Confirm');
   const delivery = search(db, 'stock.picking').find((p) => p.sale_id === sale.id);
   const draftInv = run(db, 'sale.order', sale.id, 'Create Invoice');

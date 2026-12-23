@@ -3,6 +3,7 @@ import { read, write } from '../orm.js';
 import { addDays, shiftMonth, today } from './common.js';
 import { supplierUomId } from './routes.js';
 import { lineToStockQty } from './uom.js';
+import { fromCustomer, reversesFlow, toCustomer } from './return-chain.js';
 import {
   componentMoves,
   computeLeadDays,
@@ -11,7 +12,6 @@ import {
   planDay,
   roundUpToMultiple,
 } from './orderpoint-forecast.js';
-import { effectiveResupplyRoute } from './orderpoint-resupply.js';
 
 export const MIN_MAX_BASED_ON_OPTIONS = [
   ['one_week', 'Last 7 days'],
@@ -69,8 +69,9 @@ export function computeDailyDemand(db, op, at = today()) {
   let net = 0;
   for (const p of db.records['stock.picking'] ?? []) {
     if ((p.company_id ?? 1) !== companyId || !['done', 'ready', 'waiting'].includes(p.state)) continue;
-    const isDelivery = ['outgoing', 'dropship'].includes(p.picking_type) && !p.return_of;
-    const isCustomerReturn = ['incoming', 'dropship'].includes(p.picking_type) && Boolean(p.return_of);
+    // A return of a customer return is demand again; a return of a vendor return is a receipt, not a customer return.
+    const isDelivery = toCustomer(db, p) || (p.picking_type === 'dropship' && !reversesFlow(db, p));
+    const isCustomerReturn = fromCustomer(db, p) || (p.picking_type === 'dropship' && reversesFlow(db, p));
     if (!isDelivery && !isCustomerReturn) continue;
 
     for (const m of p.move_ids ?? []) {
@@ -102,8 +103,7 @@ export function computeMinMaxFromDemand(db, ids, at = today()) {
     const prod = read(next, 'product', op.product_id);
     const daily = computeDailyDemand(next, op, at);
     const leadDays = computeLeadDays(next, op, at);
-    const route = prod ? orderpointRoute(op, prod) : op.route_id;
-    const noVendor = route === 'manufacture' || op.route_id === 'resupply' || Boolean(effectiveResupplyRoute(next, op, prod));
+    const noVendor = !prod || orderpointRoute(next, op, prod) !== 'buy';
     const chosen = noVendor ? null : effectiveSupplierForRule(next, op, prod, Math.max(daily * leadDays, 0), at).seller;
     const multipleUnit = op.replenishment_uom_id ?? (!noVendor && chosen ? supplierUomId(next, prod, chosen) : null);
     const minRaw = Math.max(0, daily * leadDays);

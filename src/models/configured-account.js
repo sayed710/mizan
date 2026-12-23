@@ -4,7 +4,7 @@ import { read } from '../orm.js';
 /** Whether the global invoice cash rounding feature is enabled. Absent/legacy keys default to true so existing UI is preserved. */
 export const invoiceCashRoundingEnabled = (db) => db?.settings?.invoice_cash_rounding_enabled !== false;
 
-/** Resolve an explicit account setting without interpreting its chart code. Deprecated accounts are rejected only with `rejectDeprecated` (a newly selected account); existing references stay usable. */
+/** Resolve an explicit account setting without interpreting its chart code. Deprecated accounts are rejected here only with `rejectDeprecated` (a newly selected account), so existing references still resolve and their records stay editable; any journal item booked on one is refused by the move guard, as in Odoo 18. */
 export function configuredAccount(db, id, company, role, owner, { allowArchived = false, rejectDeprecated = false } = {}) {
   const account = Number.isInteger(id) && read(db, 'account.account', id);
   if (!account || (!allowArchived && account.active === false) || (rejectDeprecated && account.deprecated)) throw new Error(`Configure the ${role} account on ${owner}`);

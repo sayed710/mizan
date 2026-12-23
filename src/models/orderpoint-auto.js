@@ -3,13 +3,13 @@ import { create, read, unlink } from '../orm.js';
 import { today } from './common.js';
 import {
   computeQtyToOrder,
-  defaultRuleRoute,
   effectiveSupplierForRule,
   getForecast,
   getForecastIndex,
   orderpointRoute,
   resolvedRulePlan,
 } from './orderpoint-forecast.js';
+import { productBoms } from './orderpoint-route.js';
 import { effectiveResupplyRoute } from './orderpoint-resupply.js';
 
 export const hasManualQty = (op) => op?.qty_to_order_manual != null
@@ -75,10 +75,10 @@ export function orderWithNotice(db, fn) {
   return { db: next, notice: replenishmentOrderNotice(db, next) };
 }
 
-function autoRuleCandidate(p, locId, wh, companyId, route) {
+function autoRuleCandidate(p, locId, wh, companyId) {
   return {
     id: null, product_id: p.id, location_id: locId, warehouse_id: wh.id, company_id: companyId,
-    trigger: 'manual', product_min_qty: 0, product_max_qty: 0, route_id: route,
+    trigger: 'manual', product_min_qty: 0, product_max_qty: 0, route_id: null,
     replenishment_uom_id: null, supplier_id: null,
   };
 }
@@ -89,14 +89,6 @@ function findMissingAutoRules(db, companyId, at) {
   const existingKeys = new Set(
     (db.records['stock.warehouse.orderpoint'] ?? []).map((r) => ruleKey(r.product_id, r.location_id, r.company_id)),
   );
-  // mrp.bom declares no `type` (Mizan has no kit BoMs). Older local or imported records may still carry a stored
-  // type of 'phantom'/'kit'; such a BoM is not a manufacturing BoM, so its product keeps the 'buy' default.
-  const isKitBom = (b) => b.type === 'phantom' || b.type === 'kit';
-  const bomProducts = new Set(
-    (db.records['mrp.bom'] ?? [])
-      .filter((b) => b.active !== false && !isKitBom(b) && (!b.company_id || b.company_id === companyId))
-      .map((b) => b.product_id),
-  );
   const storableProducts = (db.records.product ?? []).filter(
     (p) => p.active !== false && p.type === 'goods' && p.is_storable !== false && (!p.company_id || p.company_id === companyId),
   );
@@ -105,16 +97,14 @@ function findMissingAutoRules(db, companyId, at) {
   for (const [locId, wh] of locWh) {
     for (const p of storableProducts) {
       if (existingKeys.has(ruleKey(p.id, locId, companyId))) continue;
-      const route = effectiveResupplyRoute(db, { warehouse_id: wh.id, route_id: null }, p)
-        ? null
-        : defaultRuleRoute(p, bomProducts.has(p.id));
-      const cand = autoRuleCandidate(p, locId, wh, companyId, route);
+      // Odoo _get_orderpoint_values: no route, the rules found for the location decide.
+      const cand = autoRuleCandidate(p, locId, wh, companyId);
       if (!(getForecast(db, cand) < 0)) continue;
       const plan = resolvedRulePlan(db, cand, at);
       if (!(plan.forecastAtHorizon < 0 && plan.forecastAtHorizon + plan.inProgress < 0)) continue;
       toCreate.push({
         name: 'Replenishment Report', product_id: p.id, location_id: locId, warehouse_id: wh.id,
-        company_id: companyId, trigger: 'manual', route_id: route, product_min_qty: 0, product_max_qty: 0, auto_created: true,
+        company_id: companyId, trigger: 'manual', route_id: null, product_min_qty: 0, product_max_qty: 0, auto_created: true,
       });
     }
   }
@@ -127,16 +117,13 @@ export function orderpointWarnings(r, db, at = today()) {
   if (!prod) return [];
   const warnings = [];
   const companyId = r.company_id ?? 1;
-  const route = orderpointRoute(r, prod);
+  const route = orderpointRoute(db, r, prod);
   const toOrder = effectiveToOrder(db, r, at);
-  const resupplyRoute = effectiveResupplyRoute(db, r, prod);
-  const hasWay = resupplyRoute
-    ? true
-    : r.route_id === 'resupply'
-      ? false
-      : route === 'manufacture'
-        ? Boolean(r.bom_id) || (db.records['mrp.bom'] ?? []).some((b) => b.active !== false && b.product_id === r.product_id && (!b.company_id || b.company_id === companyId))
-        : Boolean(effectiveSupplierForRule(db, r, prod, Math.max(toOrder, 1), at).partnerId);
+  const hasWay = route === 'resupply' || route === 'pull'
+    ? Boolean(route === 'pull' || effectiveResupplyRoute(db, r, prod))
+    : route === 'manufacture'
+      ? Boolean(r.bom_id) || productBoms(db, prod, companyId).length > 0
+      : Boolean(effectiveSupplierForRule(db, r, prod, Math.max(toOrder, 1), at).partnerId);
   if (!hasWay) {
     warnings.push({ key: 'missing_way', message: 'Your product is missing a way to be replenished (Route, Vendor, Bill of Materials).' });
   }

@@ -276,7 +276,7 @@ test('Invoiced Not Delivered and Invoices To Be Issued reports exclude cancelled
     state: 'sale',
     order_line: [
       { product_id: prod.id, name: 'Widget Pro', qty: 10, qty_delivered: 3, qty_invoiced: 7, price_unit: 50, tax: 0 },
-      { name: 'Down Payment', qty: 1, qty_delivered: 0, qty_invoiced: 1, price_unit: 50, down_payment_key: 'dp-123' },
+      { name: 'Down Payment', qty: 1, qty_delivered: 0, qty_invoiced: 1, price_unit: 50, is_downpayment: true },
     ],
   });
   db = o2.db;

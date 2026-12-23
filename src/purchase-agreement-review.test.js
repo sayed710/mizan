@@ -11,6 +11,7 @@ import { orderOrderpoints } from './models/orderpoint.js';
 import {
   agreementSupplierInfos, cancelRequisition, closeRequisition, confirmRequisition, newQuotationFromRequisition, remainingQty,
 } from './models/purchaseplus.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
@@ -34,14 +35,14 @@ test('replenishment buys on the blanket order whose vendor price wins: linked RF
   // A generic vendor row for another vendor at a worse price, and an open replenishment RFQ for vendor 2 without an agreement.
   db = create(db, 'product.supplierinfo', { partner_id: 3, product_id: p.id, price: 40 }).db;
   db = create(db, 'product.supplierinfo', { partner_id: 2, product_id: other.id, price: 7 }).db;
-  const plainOp = create(db, 'stock.warehouse.orderpoint', { product_id: other.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: 'buy' });
+  const plainOp = create(db, 'stock.warehouse.orderpoint', { product_id: other.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 1, product_max_qty: 2, trigger: 'manual', route_id: companyRouteId(db, 'buy') });
   db = orderOrderpoints(plainOp.db, [plainOp.id]);
   const plainRfq = search(db, PO).find((o) => o.origin === 'Replenishment' && o.partner_id === 2);
   assert.equal(plainRfq.requisition_id ?? null, null);
 
   const req = blanket(db, { currency_id: eur.id, line_ids: [{ product_id: p.id, product_qty: 10, price_unit: 10 }] });
   db = confirmRequisition(req.db, req.id);
-  const op = create(db, 'stock.warehouse.orderpoint', { product_id: p.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 2, product_max_qty: 6, trigger: 'manual', route_id: 'buy' });
+  const op = create(db, 'stock.warehouse.orderpoint', { product_id: p.id, warehouse_id: wh.id, location_id: wh.lot_stock_id, product_min_qty: 2, product_max_qty: 6, trigger: 'manual', route_id: companyRouteId(db, 'buy') });
   db = orderOrderpoints(op.db, [op.id]);
   const linked = search(db, PO).find((o) => o.requisition_id === req.id);
   assert.ok(linked, 'the RFQ is made against the agreement');

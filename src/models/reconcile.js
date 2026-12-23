@@ -308,7 +308,7 @@ export function counterpartTaxLines(db, {
   if (!taxRecs.length) {
     return [
       side(absValue, !isCredit, {
-        account: account_id,
+        account_id,
         partner_id,
         name: name || '',
         ...(analytic_distribution != null ? { analytic_distribution } : {}),
@@ -343,7 +343,7 @@ export function counterpartTaxLines(db, {
     for (const { row, amount: splitAmount, base } of taxRepartitionSplits(t, {}, 'invoice', calcCurrency).splits) {
       const taxDebit = splitAmount < 0 ? isCredit : !isCredit;
       taxLines.push(side(Math.abs(splitAmount), taxDebit, {
-        account: row.account_id ?? account_id,
+        account_id: row.account_id ?? account_id,
         partner_id,
         name: taxRec.name,
         tax_id: taxRec.id,
@@ -359,7 +359,7 @@ export function counterpartTaxLines(db, {
 
   const net = computed.untaxed;
   const netLine = side(net, !isCredit, {
-    account: account_id,
+    account_id,
     partner_id,
     name: name || '',
     ...(analytic_distribution != null ? { analytic_distribution } : {}),
@@ -950,6 +950,10 @@ export const reconcileModels = {
           },
           amount_string: { type: 'char', label: 'Amount' },
           amount: { type: 'float', label: 'Numeric Amount', hidden: true },
+          // Set when a pre-Odoo 20 fixed amount for both directions is migrated: it stays a share on the counterpart side.
+          // A chart code from before counterparts were accounts, kept by migration 31 when it matches no single account.
+          account_code: { type: 'char', label: 'Unresolved Account Code', readonly: true, hidden: true },
+          legacy_counterpart_share: { type: 'boolean', label: 'Counterpart Side Share', readonly: true, hidden: true },
           tax_ids: { type: 'many2many', relation: 'account.tax', label: 'Taxes', optional: 'hide', domain: (t, r) => t.active !== false && (!r?.company_id || !t.company_id || t.company_id === r.company_id) },
           analytic_distribution: { type: 'distribution', label: 'Analytic Distribution' },
           label: { type: 'char', label: 'Label' },
