@@ -125,6 +125,14 @@ function formatDistributionEntries(db, entries) {
   }).join(', ');
 }
 
+/** Resolve an implicit related record shown when a many2one field is stored empty (e.g. company currency or product stock unit). */
+function emptyFallbackRecord(db, field, rec) {
+  if (!rec || !field) return null;
+  if (field.emptyRecord) return field.emptyRecord(rec, db);
+  if (field.emptyAsCompanyCurrency) return findCompanyCurrencyRecord(db, rec.company_id ?? currentCompany(db));
+  return null;
+}
+
 /** Display text of a field value; `rec` (or its parent document) gives monetary amounts their own currency. */
 export function display(db, field, value, rec = null) {
   const ownDef = field?.propertyField && field?.propertyKey && field?.model && rec && db
@@ -139,13 +147,13 @@ export function display(db, field, value, rec = null) {
   if (value == null || value === '') {
     // A line with only a legacy analytic account shows it as the 100% allocation the ledger books.
     if (activeField?.type === 'distribution' && rec) return formatDistribution(db, storedLineDistribution(rec), activeField);
-    if (activeField?.type === 'many2one' && activeField?.emptyAsCompanyCurrency && rec) {
-      const compId = rec?.company_id ?? currentCompany(db);
-      const compCurr = findCompanyCurrencyRecord(db, compId);
-      return compCurr?.display_name ?? compCurr?.name ?? '';
+    if (activeField?.type === 'many2one') {
+      const fallback = emptyFallbackRecord(db, activeField, rec);
+      if (fallback) return fallback.display_name ?? fallback.name ?? '';
     }
     return '';
   }
+  if (activeField?.shownValue) value = activeField.shownValue(value, rec, db);
   if (typeof activeField?.format === 'function') return activeField.format(value, rec, db);
   switch (activeField.type) {
     case 'monetary': {
@@ -486,7 +494,7 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
   const cols = allCols.filter(([k, f]) => !f.optional || isVisible(k, f.optional !== 'hide'));
   const totalCols = field.totalColumns?.(record, db) ?? [];
   // The row a cell (and a footer total) evaluates against: the line plus the parent values its fields read.
-  const lineCellRec = (l) => ({ ...l, parent_journal_id: record?.journal_id, parent_partner_id: record?.partner_id, parent_location_id: record?.location_id, parent_location_dest_id: record?.location_dest_id, parent_picking_id: record?.picking_id, parent_picking_ids: record?.picking_ids, ...(record?.partner_type ? { partner_type: record.partner_type } : {}), move_type: l.move_type ?? record?.move_type, company_id: l.company_id ?? record?.company_id, currency_id: l.currency_id ?? record?.currency_id });
+  const lineCellRec = (l) => ({ ...l, ...(record?.state != null ? { parent_state: record.state } : {}), parent_journal_id: record?.journal_id, parent_partner_id: record?.partner_id, parent_location_id: record?.location_id, parent_location_dest_id: record?.location_dest_id, parent_picking_id: record?.picking_id, parent_picking_ids: record?.picking_ids, ...(record?.partner_type ? { partner_type: record.partner_type } : {}), move_type: l.move_type ?? record?.move_type, company_id: l.company_id ?? record?.company_id, currency_id: l.currency_id ?? record?.currency_id });
   const priced = 'price_unit' in field.fields && field.subtotal !== false;
   const displayOpts = field.fields?.display_type?.options || [];
   const hasSection = displayOpts.some(([v]) => v === 'line_section');
@@ -580,6 +588,7 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
                   // A field may explain a value it has no record for (e.g. a tax rate with no tax record).
                   const rateText = (Array.isArray(cellVal) ? !cellVal.length : !cellVal) ? f.rateOnlyText?.(l) : null;
                   const cellPlaceholder = k === 'product_id' ? t('Select a product…') : (f.placeholder ? t(f.placeholder) : undefined);
+                  const cellSuffix = typeof f.suffix === 'function' ? f.suffix(cellRec, db) : (f.suffix ? t(f.suffix) : '');
                   return (
                     <td key={k} className={isNumeric(f) ? 'num' : ''}>
                       {f.hideWhen?.(cellRec, db)
@@ -587,8 +596,8 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
                         // A column can be shown without an input inside an editable table (for example a generated entry);
                         // it stays an ordinary field for the server, unlike `readonly`.
                         : readonly || f.displayOnly === true
-                          ? (field.openRelated && field.relation && l.id != null && k === cols[0]?.[0] ? <a href={`#/open/${field.relation}/${l.id}`}>{rateText ?? display(db, f, cellVal, cellRec)}</a> : f.tone ? <ToneValue tone={f.tone(cellVal, cellRec, db)} href={f.href?.(cellVal, cellRec, db)} title={f.hrefTitle} text={display(db, f, cellVal, cellRec)} /> : (rateText ?? display(db, f, cellVal, cellRec)))
-                          : <><FieldInput db={db} field={f} value={cellVal} record={cellRec} onChange={(v) => set(i, k, v)} label={`${t(f.label)} ${rowIdx + 1}`} placeholder={cellPlaceholder} />{rateText && <span className="readonly rate-only">{rateText}</span>}</>}
+                          ? (field.openRelated && field.relation && l.id != null && k === cols[0]?.[0] ? <a href={`#/open/${field.relation}/${l.id}`}>{rateText ?? display(db, f, cellVal, cellRec)}</a> : f.tone ? <ToneValue tone={f.tone(cellVal, cellRec, db)} href={f.href?.(cellVal, cellRec, db)} title={f.hrefTitle} text={display(db, f, cellVal, cellRec)} /> : <>{rateText ?? display(db, f, cellVal, cellRec)}{cellSuffix && <span className="field-join"> {cellSuffix}</span>}</>)
+                          : <><FieldInput db={db} field={f} value={cellVal} record={cellRec} onChange={(v) => set(i, k, v)} label={`${t(f.label)} ${rowIdx + 1}`} placeholder={cellPlaceholder} />{cellSuffix && <span className="readonly field-join"> {cellSuffix}</span>}{rateText && <span className="readonly rate-only">{rateText}</span>}</>}
                     </td>
                   );
                 })}
@@ -1368,9 +1377,24 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
       return <HtmlEditor id={id} label={htmlLabel} required={isRequired} value={value} placeholder={placeholder} onChange={onChange} />;
     }
     case 'text': return <textarea {...a11y} value={value ?? ''} placeholder={placeholder ?? t('Add a description…')} onChange={(e) => onChange(e.target.value)} />;
-    case 'integer': return <NumberInput {...a11y} placeholder={placeholder} value={value} onChange={onChange} integer />;
+    case 'integer':
     case 'monetary':
-    case 'float': return <NumberInput {...a11y} placeholder={placeholder} value={value} onChange={onChange} scale={field.widget === 'percentage' ? PERCENT_SCALE : 1} />;
+    case 'float': {
+      const shownVal = field.shownValue ? field.shownValue(value, record, db) : value;
+      const onTyped = (next) => onChange(
+        field.typedValue && next != null && Number.isFinite(next) ? field.typedValue(next, record, db) : next,
+      );
+      return (
+        <NumberInput
+          {...a11y}
+          placeholder={placeholder}
+          value={shownVal}
+          onChange={onTyped}
+          integer={field.type === 'integer'}
+          scale={field.widget === 'percentage' ? PERCENT_SCALE : 1}
+        />
+      );
+    }
     case 'date': return text('date');
     case 'datetime': return text('datetime-local', { value: value ? localInput(value) : '', onChange: (e) => onChange(pickedInstant(e.target.value, value)) });
     case 'boolean':
@@ -1397,22 +1421,23 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
         </select>
       );
     case 'many2one': {
-      const optCompanyCurrency = !!field?.emptyAsCompanyCurrency;
-      const compCurr = optCompanyCurrency ? findCompanyCurrencyRecord(db, record?.company_id ?? currentCompany(db)) : null;
-      const selectValue = optCompanyCurrency && (value == null || value === '') ? (compCurr?.id ?? '') : (value ?? '');
+      const candidates = (field.candidates?.(record, db) ?? relationCandidates(db, field.relation, value))
+        .filter((r) => !field.domain || r.id === Number(value) || field.domain(r, record, db));
+      const rawFallback = emptyFallbackRecord(db, field, record);
+      const fallback = rawFallback && candidates.some((r) => r.id === rawFallback.id) ? rawFallback : null;
+      const selectValue = fallback && (value == null || value === '') ? fallback.id : (value ?? '');
       return (
         <select
           {...a11y}
           value={selectValue}
           onChange={(e) => {
             const raw = Number(e.target.value) || null;
-            const next = optCompanyCurrency && compCurr && raw === compCurr.id ? null : raw;
-            onChange(next);
+            onChange(fallback && raw === fallback.id ? null : raw);
           }}
         >
-          {!optCompanyCurrency && <option value="">{placeholder ?? ''}</option>}
+          {!fallback && <option value="">{placeholder ?? ''}</option>}
           {/* A field may offer its own choices (field.candidates, null for the usual ones), such as a correction's archived accounts. */}
-          {(field.candidates?.(record, db) ?? relationCandidates(db, field.relation, value)).filter((r) => !field.domain || r.id === Number(value) || field.domain(r, record, db)).map((r) => <option key={r.id} value={r.id}>{r.display_name ?? r.name}</option>)}
+          {candidates.map((r) => <option key={r.id} value={r.id}>{r.display_name ?? r.name}</option>)}
         </select>
       );
     }

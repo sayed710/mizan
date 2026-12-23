@@ -25,6 +25,7 @@ import { canValidatePicking, createChecks } from './qualityplus.js';
 import { applicablePrograms, applyCode, computeRewardLines, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
 import { dueDate } from './terms.js';
 import { convert, convertPrice, uomForLegacy } from './uom.js';
+import { keepShownQuantities, lineUnitError, lineUnitFits, lineUnitId, shownQty, stockUnit, storedQty } from './line-unit.js';
 import { rateAt } from './currency.js';
 import { fiscalPositionFor, isSectionOrNote, productTax, replaceTaxSnapshot, taxSnapshot } from './taxes.js';
 import { commitmentWarning, leadDaysError, orderExpectedDate, productSaleDelay, saleProcurementDates, transferDate } from './sale-lead-time.js';
@@ -731,8 +732,17 @@ export const salesModels = {
         },
         fields: {
           product_id: { type: 'many2one', relation: 'product', label: 'Product' },
-          qty: { type: 'float', label: 'Demand' },
-          quantity: { type: 'float', label: 'Quantity' },
+          qty: { type: 'float', label: 'Demand', digits: [2, 5], shownValue: (v, line, db) => shownQty(db, line, v), typedValue: (v, line, db) => storedQty(db, line, v) },
+          quantity: { type: 'float', label: 'Quantity', digits: [2, 5], shownValue: (v, line, db) => shownQty(db, line, v), typedValue: (v, line, db) => storedQty(db, line, v) },
+          unit_id: {
+            type: 'many2one',
+            relation: 'uom.uom',
+            label: 'Unit',
+            domain: (u, line, db) => u.active !== false && lineUnitFits(db, line?.product_id, u.id),
+            shownValue: (_unit, line, db) => lineUnitId(db, line),
+            emptyRecord: (line, db) => stockUnit(db, line?.product_id),
+            readonly: (line) => Boolean(line?.parent_state && line.parent_state !== 'draft'),
+          },
           auto_qty: { type: 'float', label: 'Reserved Quantity', hidden: true, readonly: true },
           location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_id, domain: (loc, line, db) => loc.active !== false && loc.usage === 'internal' && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_id)) },
           location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_dest_id, domain: (loc, line, db) => loc.active !== false && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_dest_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_dest_id)) },
@@ -746,7 +756,8 @@ export const salesModels = {
           so_line: { type: 'integer', label: 'Order Line', hidden: true },
           po_line: { type: 'integer', label: 'Order Line', hidden: true },
         },
-        newLine: () => ({ product_id: null, qty: 1, quantity: null, lot_name: '', location_dest_id: null }),
+        onchange: keepShownQuantities,
+        newLine: () => ({ product_id: null, qty: 1, quantity: null, unit_id: null, lot_name: '', location_dest_id: null }),
       },
     },
     defaults: () => ({ picking_type: 'outgoing', scheduled_date: today(), state: 'draft', move_ids: [] }),
@@ -761,7 +772,7 @@ export const salesModels = {
       ? 'Completed transfers cannot be changed; create a return instead'
       // Validation and returns follow these links, so they stay as the transfer was made with them.
       : before && ['purchase_id', 'return_of', ...(before.purchase_id ? ['picking_type'] : [])].some((key) => (before[key] ?? null) !== (r[key] ?? null))
-        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : consignmentGuard(db, before, r) ?? deliveryMailGuard(db, before, r) ?? deliverySmsGuard(db, before, r),
+        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : consignmentGuard(db, before, r) ?? deliveryMailGuard(db, before, r) ?? deliverySmsGuard(db, before, r) ?? lineUnitError(db, before, r),
     filters: [
       [{ id: 'receipts', label: 'Receipts', fn: (r) => r.picking_type === 'incoming' }, { id: 'deliveries', label: 'Deliveries', fn: (r) => r.picking_type === 'outgoing' }],
       [{ id: 'ready', label: 'Ready', fn: (r) => r.state === 'ready' }, { id: 'waiting', label: 'Waiting', fn: (r) => r.state === 'waiting' }, { id: 'late', label: 'Late', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.scheduled_date) && r.scheduled_date < today() }, { id: 'backorders', label: 'Backorders', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.backorder_id) }],

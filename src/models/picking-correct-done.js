@@ -5,6 +5,7 @@ import { currentActor, employeeFor } from './actor.js';
 import { today } from './common.js';
 import { findLotByName, resolveLotId } from './lot-valuation.js';
 import { doneQty } from './picking.js';
+import { stockUnitName } from './line-unit.js';
 import { freeTakenReservations } from './free-reservation.js';
 import {
   CORRECTABLE_TYPES, checkChangesAllowed, checkTransferEligible, lotNameOf, updateNextSteps, updateOrderQuantities,
@@ -232,8 +233,8 @@ export function correctDoneWizard(db, picking) {
       fields: {
         product_id: { type: 'many2one', relation: 'product', label: 'Product', readonly: true },
         lot_name: { type: 'char', label: 'Lot/Serial Number', readonly: true },
-        done_qty: { type: 'float', label: 'Done', readonly: true },
-        new_qty: { type: 'float', label: 'New Quantity' },
+        done_qty: { type: 'float', label: 'Done', readonly: true, suffix: (r, d) => stockUnitName(d, r?.product_id) },
+        new_qty: { type: 'float', label: 'New Quantity', suffix: (r, d) => stockUnitName(d, r?.product_id) },
       },
       default: (r.move_ids ?? []).map((m, index) => ({
         index, product_id: m.product_id ?? null, lot_name: lotNameOf(db, m), done_qty: doneQty(m), new_qty: doneQty(m),

@@ -120,11 +120,14 @@ function Field({ db, model, name, label: labelOverride, value, onChange, readonl
   const fieldCtx = { isNew, stored };
   const isReadonly = readonly || fieldReadonly(field, record, db, fieldCtx) || isFieldAdminLocked(field);
   const resolvedValue = field.valueFallback && !(value?.length) ? field.valueFallback(record) : value;
+  const suffixText = typeof field.suffix === 'function' ? field.suffix(record, db) : (field.suffix ? t(field.suffix) : '');
+  const input = <FieldInput db={db} model={model} fieldName={name} field={field} value={resolvedValue} onChange={onChange} id={id} readonly={isReadonly} placeholder={field.placeholder ? t(field.placeholder) : undefined} record={record} label={typeof label === 'string' ? label : undefined} isNew={isNew} stored={stored} canEditParent={canEditParent} onSaveDefinitions={onSaveDefinitions} readableModels={readableModels} />;
   return (
     <div className="field">
       {isLabelable(field, isReadonly, record, db, fieldCtx) ? <label htmlFor={id}>{text}</label> : <span className="field-label">{text}</span>}
-      <div className="field-value">
-        <FieldInput db={db} model={model} fieldName={name} field={field} value={resolvedValue} onChange={onChange} id={id} readonly={isReadonly} placeholder={field.placeholder ? t(field.placeholder) : undefined} record={record} label={typeof label === 'string' ? label : undefined} isNew={isNew} stored={stored} canEditParent={canEditParent} onSaveDefinitions={onSaveDefinitions} readableModels={readableModels} />
+      <div className={suffixText ? 'field-value field-pair field-inline' : 'field-value'}>
+        {input}
+        {suffixText && <span className="field-join">{suffixText}</span>}
         {field.help && <div className="field-help">{t(field.help)}</div>}
       </div>
     </div>
@@ -212,7 +215,7 @@ function renderGroupItem(item, { db, model, def, current, set, readonly, titled,
               </Fragment>
             );
           })}
-          {item.suffix && <span className="field-join">{t(item.suffix)}</span>}
+          {item.suffix && <span className="field-join">{typeof item.suffix === 'function' ? item.suffix(current, db) : t(item.suffix)}</span>}
           {fieldsToRender.map((f) => def.fields[f]?.help && <div key={`help-${f}`} className="field-help">{t(def.fields[f].help)}</div>)}
         </div>
       </div>

@@ -208,6 +208,7 @@ function spreadOverSteps(db, steps, changes) {
       else {
         plan.moves.push({
           product_id: move.product_id, qty: delta, ...(lot ? { lot_name: lot } : {}),
+          ...(move.unit_id ? { unit_id: move.unit_id } : {}),
           ...(Number.isInteger(move.so_line) ? { so_line: move.so_line } : {}),
           ...(Number.isInteger(move.po_line) ? { po_line: move.po_line } : {}),
         });

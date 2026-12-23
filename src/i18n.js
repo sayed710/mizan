@@ -6556,6 +6556,7 @@ const ar = {
   'Done quantities of goods owned by another partner cannot be corrected; create a return instead': 'لا يمكن تصحيح الكميات المنفَّذة لبضاعة يملكها شريك آخر؛ أنشئ مرتجعاً بدلاً من ذلك',
   'Stock owned by another partner can only change through a transfer that moves it': 'لا يتغير مخزون يملكه شريك آخر إلا بتحويل ينقله',
   'The company contact cannot change while it owns stock, or the new contact does': 'لا يمكن تغيير جهة اتصال الشركة ما دام لها أو لجهة الاتصال الجديدة مخزون مملوك باسمها',
+  'The unit must be of the same category as the product unit.': 'يجب أن تكون الوحدة من نفس فئة وحدة المنتج.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

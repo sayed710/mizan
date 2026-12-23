@@ -756,6 +756,7 @@ export function buildReturnSpec(db, picking, { excludePickingId = null, allowEmp
     ));
     return {
       product_id: l.product_id, qty, lot_name: l.lot_name ?? '', lot_id: l.lot_id ?? null,
+      ...(l.unit_id ? { unit_id: l.unit_id } : {}),
       ...(held ? { package_id: l.result_package_id } : {}),
       // Goods owned by another partner go back as theirs.
       ...(l.owner_id ? { owner_id: l.owner_id } : {}),

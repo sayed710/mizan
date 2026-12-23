@@ -264,6 +264,7 @@ export function exchangePicking(db, picking) {
       product_id: m.product_id,
       qty: r.state === 'done' ? (Number(m.quantity ?? m.qty) || 0) : (Number(m.qty) || 0),
       quantity: null,
+      ...(m.unit_id ? { unit_id: m.unit_id } : {}),
       ...(Number.isInteger(m.so_line) ? { so_line: m.so_line } : {}),
       ...(receipt && Number.isInteger(m.po_line) ? { po_line: m.po_line } : {}),
     })).filter((m) => m.qty > 0);
