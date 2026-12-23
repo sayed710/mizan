@@ -6,6 +6,7 @@ import { seed } from './seed.js';
 import { today } from './models/common.js';
 import { rateAt } from './models/currency.js';
 import { applyDiff, diffDb } from './sync.js';
+import { syncDelivered } from './models/timesheetplus.js';
 
 const press = (db, model, id, label, options) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id), options).db;
 const invoicesOf = (db, orderId) => search(db, 'account.move').filter((m) => m.sale_id === orderId);
@@ -184,4 +185,20 @@ test('delivery W2: a product added on the delivery becomes an order line, billed
   db = press(db, 'sale.order', order.id, 'Create Invoice');
   assert.deepEqual(lastInvoice(db, order.id).invoice_line_ids.map((l) => [l.product_id, l.qty]), [[7, 10], [8, 1]]);
   assert.equal(statusOf(db, order.id), 'upselling');
+});
+
+test('delivery W7: a service no other source counts takes its delivered quantity by hand', () => {
+  const start = write(seed(), 'product', 5, { invoice_policy: 'delivery' });
+  const order = confirmed(start, [{ product_id: 5, qty: 10, price_unit: 100, tax: 14 }, chair]);
+  const button = models['sale.order'].form.buttons.find((b) => b.label === 'Delivered Quantities');
+  const so = read(order.db, 'sale.order', order.id);
+  assert.ok(button.when(so, order.db));
+  assert.deepEqual(button.wizard(order.db, so).fields.map((f) => f.name), ['line_0']);
+  assert.throws(() => button.run(order.db, so, { line_0: -1 }), /cannot be negative/);
+  const db = button.run(order.db, so, { line_0: 4 }).db;
+  assert.equal(read(db, 'sale.order', order.id).order_line[0].qty_delivered, 4);
+  // A clerk's sync keeps it, on a confirmed (locked) order; a timesheet on another line leaves it alone.
+  assert.equal(read(applyDiff(order.db, diffDb(order.db, db), CLERK), 'sale.order', order.id).order_line[0].qty_delivered, 4);
+  assert.equal(read(syncDelivered(db, order.id), 'sale.order', order.id).order_line[0].qty_delivered, 4);
+  assert.equal(statusOf(db, order.id), 'to_invoice');
 });

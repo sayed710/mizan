@@ -346,6 +346,23 @@ const deliveryClosed = (db, order, line) => {
     && p.move_ids?.some((m) => (Number.isInteger(m.so_line) ? m.so_line === index : m.product_id === line.product_id))).map((p) => p.state);
   return states.includes('done') && states.every((s) => s === 'done' || s === 'cancel');
 };
+/**
+ * Whether a line's delivered quantity is typed by hand (Odoo qty_delivered_method "manual"): a service nothing else
+ * counts, neither billable timesheets nor a re-invoiced expense.
+ */
+const manualDelivery = (db, order, line, index) => !line.expense_id && !line.is_reward && !line.is_delivery
+  && read(db, 'product', line.product_id)?.type === 'service'
+  && !(db.records['account.analytic.line'] ?? []).some((t) => !t.move_id && t.billable === 'billable_time' && t.so_id === order.id && t.so_line_index === index);
+function setDelivered(db, order, values = {}) {
+  const order_line = order.order_line.map((l, i) => {
+    const typed = values[`line_${i}`];
+    if (typed === undefined || typed === '' || !manualDelivery(db, order, l, i)) return l;
+    const qty = Number(typed);
+    if (!Number.isFinite(qty) || qty < 0) throw new Error('Delivered quantities cannot be negative');
+    return { ...l, qty_delivered: qty };
+  });
+  return write(db, 'sale.order', order.id, { order_line });
+}
 /** Odoo sale.order.line _compute_invoice_status, with sale_stock's rule for short deliveries. */
 const lineInvoiceStatus = (db, order, line) => {
   if (Math.abs(qtyToInvoice(db, line, order)) > 1e-9) return 'to_invoice';
@@ -1189,6 +1206,13 @@ export const salesModels = {
             if (!['percentage', 'fixed'].includes(options?.method)) throw new Error('Choose a valid invoicing method');
             return invoiceFrom(db, r, 'out_invoice', 'sale_id', options);
           } },
+        // Services no transfer delivers take their delivered quantity here; Odoo edits the Delivered cell inline.
+        {
+          label: 'Delivered Quantities', when: (r, db) => r.state === 'sale' && (r.order_line ?? []).some((l, i) => manualDelivery(db, r, l, i)),
+          wizard: (db, r) => ({ title: 'Delivered Quantities', fields: r.order_line.flatMap((l, i) => (manualDelivery(db, r, l, i)
+            ? [{ name: `line_${i}`, type: 'float', label: l.name || read(db, 'product', l.product_id)?.name || `#${i + 1}`, default: Number(l.qty_delivered) || 0 }] : [])) }),
+          run: (db, r, values) => ({ db: setDelivered(db, r, values) }),
+        },
         { label: 'Cancel', when: (r) => r.state !== 'cancel', run: (db, r) => ({ db: cancelOrder(db, 'sale.order', r) }) },
       ],
       smart: [

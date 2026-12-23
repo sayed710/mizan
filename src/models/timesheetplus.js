@@ -138,9 +138,11 @@ export function billableHours(db, saleOrderId) {
 export function syncDelivered(db, saleOrderId) {
   const hours = billableHours(db, saleOrderId);
   const order = read(db, 'sale.order', saleOrderId);
+  // A line no billable timesheet points at keeps what was typed by hand.
+  const timed = new Set(search(db, model).filter((r) => isTimesheet(r) && r.billable === 'billable_time' && r.so_id === saleOrderId).map((r) => r.so_line_index));
   const order_line = (order.order_line ?? []).map((line, index) => {
     const product = read(db, 'product', line.product_id);
-    return product && product.type !== 'goods' && product.invoice_policy === 'delivery' ? { ...line, qty_delivered: hours[index] } : line;
+    return timed.has(index) && product && product.type !== 'goods' && product.invoice_policy === 'delivery' ? { ...line, qty_delivered: hours[index] } : line;
   });
   return write(db, 'sale.order', saleOrderId, { order_line });
 }

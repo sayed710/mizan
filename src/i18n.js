@@ -2617,7 +2617,7 @@ const ar = {
   'Receipt Reminder': 'تذكير الاستلام', 'Days Before Receipt': 'أيام قبل الاستلام', 'Promised Date': 'التاريخ الموعود', 'Received Qty Method': 'طريقة احتساب الكمية المستلمة',
   'Stock Moves': 'حركات المخزون', 'Manual Received Qty': 'الكمية المستلمة يدوياً', 'Propagate cancellation': 'تعميم الإلغاء', Arrival: 'الوصول', 'Receipt Status': 'حالة الاستلام',
   'Not Received': 'لم يُستلم', 'Partially Received': 'مستلم جزئياً', 'Fully Received': 'مستلم بالكامل', 'Is Late': 'متأخر', 'Deliver To': 'التسليم إلى',
-  'Received quantities cannot be negative': 'لا يمكن أن تكون الكميات المستلمة سالبة',
+  'Received quantities cannot be negative': 'لا يمكن أن تكون الكميات المستلمة سالبة', 'Delivered quantities cannot be negative': 'لا يمكن أن تكون الكميات المسلمة سالبة',
   'Expected delivery date of goods by the vendor based on the latest information': 'تاريخ التسليم المتوقع للبضائع من المورد وفق آخر المعلومات',
   'Date promised by the vendor for at least 1 or more products to be delivered by.': 'التاريخ الذي وعد المورد بتسليم منتج واحد على الأقل بحلوله.',
   'Completion date of the last receipt order.': 'تاريخ إتمام آخر أمر استلام.',
@@ -2631,7 +2631,7 @@ const ar = {
   // Purchase order lines: purchase description, line help.
   'Purchase Description': 'وصف الشراء', 'This note is added to purchase orders.': 'تُضاف هذه الملاحظة إلى أوامر الشراء.', 'Technical field for UX purpose.': 'حقل تقني لأغراض تجربة الاستخدام.', 'Technical Price Unit': 'سعر الوحدة التقني', 'Technical field for price computation': 'حقل تقني لحساب السعر',
   'Price To Update': 'سعر بانتظار التحديث', 'Some unit prices are out of date: they are updated when the RFQ is sent or the order is confirmed': 'بعض أسعار الوحدات غير محدّثة: تُحدَّث عند إرسال طلب عرض السعر أو تأكيد الأمر', 'The purchase agreement belongs to another company': 'اتفاقية الشراء تابعة لشركة أخرى',
-  'Allow Host Selection': 'السماح باختيار المضيف', 'Bill Control': 'التحكم في الفوترة', 'Drink Served': 'تم تقديم المشروب', Drink: 'المشروب', Drinks: 'المشروبات', 'Host Notified': 'تم إخطار المضيف', 'Notify Host': 'إخطار المضيف', 'Offer Drinks': 'تقديم مشروبات', 'On Site': 'في الموقع', 'Planned Time': 'الوقت المخطط', 'Requested Drink': 'المشروب المطلوب', 'Self Check-In': 'تسجيل ذاتي', 'Station Name': 'اسم المحطة', Stations: 'المحطات', 'Theme Color': 'لون السمة', 'Ordered Quantities': 'الكميات المطلوبة', 'Received Quantities': 'الكميات المستلمة',
+  'Allow Host Selection': 'السماح باختيار المضيف', 'Bill Control': 'التحكم في الفوترة', 'Drink Served': 'تم تقديم المشروب', Drink: 'المشروب', Drinks: 'المشروبات', 'Host Notified': 'تم إخطار المضيف', 'Notify Host': 'إخطار المضيف', 'Offer Drinks': 'تقديم مشروبات', 'On Site': 'في الموقع', 'Planned Time': 'الوقت المخطط', 'Requested Drink': 'المشروب المطلوب', 'Self Check-In': 'تسجيل ذاتي', 'Station Name': 'اسم المحطة', Stations: 'المحطات', 'Theme Color': 'لون السمة', 'Ordered Quantities': 'الكميات المطلوبة', 'Received Quantities': 'الكميات المستلمة', 'Delivered Quantities': 'الكميات المسلمة',
   'UoM Categories': 'فئات وحدات القياس',
   'Units of Measure': 'وحدات القياس',
   'Packagings': 'التغليف',
