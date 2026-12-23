@@ -7,12 +7,12 @@ import { installments } from './terms.js';
 import { normalizePhone, queueSms } from './sms.js';
 import { models } from '../registry.js';
 import { create, getActiveCompany, postNote, read, search, write } from '../orm.js';
-import { addDays, commercialPartnerId, isCashRoundingLine, isDocumentNumberLine, isoDate, sameCommercialPartner, today, total, validDate } from './common.js';
+import { addDays, amounts, commercialPartnerId, isCashRoundingLine, isDocumentNumberLine, isoDate, sameCommercialPartner, today, total, validDate } from './common.js';
 import { ACTIVITY_TYPES } from './mail.js';
 import { renderTemplate } from './mailing.js';
 import { currentActor, employeeFor } from './actor.js';
-import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isNoEntryPayment, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove } from './ledger.js';
-import { toCompany } from './currency.js';
+import { bookedStatementAmount, bookedShareForPayment, distributeInstallmentSettlements, invoiceCounterpartAccount, invoiceCurrencyRate, isBalanced, isLiquidityJournal, isNoEntryPayment, isPaymentMatched, isStatementJournal, journalId, journalItemIdentity, journalItems, moveToCompany, outstandingAccount, partnerAccount, paymentJournal, postEntry, resolveDocumentJournal, statementCompanyAmount, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, invoiceConversionDate } from './ledger.js';
+import { rateAt, toCompany } from './currency.js';
 import { cashBasisTransitionAccounts, isLegacyCashBasisRelease, postedCashBasis, isNonZeroBaseGridLine, isProfitLossAccount, isSectionOrNote, resolveLineTaxes, taxBaseTags, taxRepartitionLines } from './taxes.js';
 import { countryIdFor } from './country.js';
 import { deduplicatedTaxBase, taxItemBase } from './taxBase.js';
@@ -38,14 +38,41 @@ export const creditLimitEnabled = (db, companyId = null) => {
   return Boolean(read(db, 'res.company', cid)?.account_use_credit_limit);
 };
 
-/** Open receivable (posted, unpaid invoices) of a partner's commercial entity. */
+/**
+ * What a customer owes (Odoo `credit`): the open receivable items of its commercial entity, so credit notes, payments on
+ * account and manual entries count as they do in Aged Receivable.
+ */
 export const receivableOf = (db, partnerId, companyId = 1) => {
   const commercialId = commercialPartnerId(db, partnerId);
   if (!commercialId) return 0;
-  return roundCurrency((db.records['account.move'] ?? [])
-    .filter((m) => m.active !== false && m.state === 'posted' && m.move_type === 'out_invoice' && sameCommercialPartner(db, m.partner_id, commercialId) && (m.company_id ?? 1) === companyId)
-    .reduce((s, m) => s + moveToCompany(db, { ...m, company_id: companyId }, models['account.move'].fields.amount_residual.compute(m, db)), 0), companyCurrencyRecord(db, companyId));
+  const owes = (partner) => sameCommercialPartner(db, partner, commercialId);
+  const moves = (db.records['account.move'] ?? []).filter((m) => m.active !== false && (m.company_id ?? 1) === companyId);
+  let open = 0;
+  const add = (partner, _date, amount) => { if (owes(partner)) open += amount; };
+  const allDates = '9999-12-31';
+  ageDocumentInstallments(db, 'receivable', allDates, moves.filter((m) => owes(m.partner_id)), add);
+  ageUnappliedCredits(db, 'receivable', allDates, moves, add, companyId);
+  ageOtherEntries(db, 'receivable', allDates, moves, add);
+  return roundCurrency(open, companyCurrencyRecord(db, companyId));
 };
+
+/** A confirmed order's amount no posted invoice covers yet (Odoo `amount_to_invoice`), in company currency at today's rate. */
+function orderToInvoice(db, order) {
+  const companyId = order.company_id ?? 1;
+  const currency = documentCurrency(db, order);
+  const invoices = (db.records['account.move'] ?? []).filter((m) => m.sale_id === order.id && m.state !== 'cancel' && ['out_invoice', 'out_refund'].includes(m.move_type));
+  // Every quantity billed and nothing left in draft: a price changed on the invoice is not still to invoice.
+  if (invoices.length && invoices.every((m) => m.state === 'posted')
+    && (order.order_line ?? []).every((l) => isSectionOrNote(l) || (Number(l.qty_invoiced) || 0) >= (Number(l.qty) || 0))) return 0;
+  const billed = invoices.filter((m) => m.state === 'posted').reduce((sum, m) => {
+    const own = documentCurrency(db, m);
+    const amount = amounts(m.invoice_line_ids ?? [], own).total;
+    const inOrderCurrency = own.id === currency.id ? amount : amount * rateAt(db, currency.id, invoiceConversionDate(m), companyId) / invoiceCurrencyRate(db, m);
+    return sum + (m.move_type === 'out_refund' ? -1 : 1) * inOrderCurrency;
+  }, 0);
+  const open = roundCurrency(amounts(order.order_line ?? [], currency).total - billed, currency);
+  return open > 0 ? toCompany(db, currency.id, open, today(), companyId) : 0;
+}
 
 /** Warning for additional credit exposure (0 = no limit). */
 export function creditWarning(db, partnerId, amount, document = {}) {
@@ -67,7 +94,14 @@ export function creditWarning(db, partnerId, amount, document = {}) {
   const docCompanyAmount = document.invoice_currency_rate != null && Number(document.invoice_currency_rate) > 0
     ? roundCurrency((Number(amount) || 0) / Number(document.invoice_currency_rate), compCurrency)
     : toCompany(db, document.currency_id, amount, docDate, companyId);
-  const exposure = roundCurrency(receivableOf(db, commercial.id, companyId) + docCompanyAmount, compCurrency);
+  // Confirmed orders count for what is not invoiced yet; a draft invoice of one of them already stands for its share.
+  const toInvoice = (db.records['sale.order'] ?? [])
+    .filter((o) => o.state === 'sale' && (o.company_id ?? 1) === companyId && sameCommercialPartner(db, o.partner_invoice_id ?? o.partner_id, commercial.id))
+    .reduce((sum, o) => {
+      const open = orderToInvoice(db, o);
+      return sum + (document.move_type === 'out_invoice' && document.sale_id === o.id ? Math.max(0, open - docCompanyAmount) : open);
+    }, 0);
+  const exposure = roundCurrency(receivableOf(db, commercial.id, companyId) + toInvoice + docCompanyAmount, compCurrency);
   if (!(exposure > limit)) return '';
   return `${commercial.name} has reached its credit limit of: ${formatCurrency(limit, compCurrency)}. Total amount due (including this document): ${formatCurrency(exposure, compCurrency)}`;
 }

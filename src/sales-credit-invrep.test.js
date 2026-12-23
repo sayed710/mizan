@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { aggregate, create, search } from './orm.js';
+import { aggregate, create, read, search, write } from './orm.js';
 import { models } from './models/index.js';
-import { postMove } from './models/accounting.js';
+import { payMove, postMove } from './models/accounting.js';
+import { creditWarning, receivableOf } from './models/finance.js';
 import { today } from './models/common.js';
 import { seed } from './seed.js';
 
@@ -39,4 +40,69 @@ test('Invoice Analysis keeps the line quantity when its unit cannot measure the 
   const moves = invoice.db.records['account.move'].map((m) => (m.id === invoice.id ? { ...m, invoice_line_ids: [{ ...m.invoice_line_ids[0], uom_id: kg }] } : m));
   const [row] = report({ ...invoice.db, records: { ...invoice.db.records, 'account.move': moves } }, invoice.id);
   assert.deepEqual([row.quantity, row.product_uom_id], [3, kg]);
+});
+
+const run = (db, model, id, label, options) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id), options).db;
+const banner = (db, model, id) => models[model].form.warning(read(db, model, id), db);
+const due = (text) => Number(/including this document\): \$([\d,.]+)/.exec(text)?.[1].replace(/,/g, ''));
+const creditCustomer = () => {
+  const base = write(seed(), 'res.company', 1, { account_use_credit_limit: true });
+  return create(base, 'res.partner', { name: 'Limit customer', use_partner_credit_limit: true, credit_limit: 1 });
+};
+const order = (db, partnerId, price, vals = {}) => create(db, 'sale.order', { partner_id: partnerId, order_line: [{ product_id: 1, qty: 1, price_unit: price, tax: 0 }], ...vals });
+const orderInvoices = (db, id) => search(db, 'account.move').filter((m) => m.sale_id === id);
+
+test('the credit warning adds confirmed orders not yet invoiced, on draft and sent quotations only', () => {
+  const partner = creditCustomer();
+  const confirmed = order(partner.db, partner.id, 900);
+  let db = run(confirmed.db, 'sale.order', confirmed.id, 'Confirm');
+  const quote = order(db, partner.id, 500);
+  db = quote.db;
+  assert.equal(due(banner(db, 'sale.order', quote.id)), 1400);
+  assert.equal(due(banner(write(db, 'sale.order', quote.id, { state: 'sent' }), 'sale.order', quote.id)), 1400);
+  assert.equal(banner(db, 'sale.order', confirmed.id), '');
+  // A cancelled order owes nothing; a foreign currency one counts in company currency.
+  assert.equal(due(banner(run(db, 'sale.order', confirmed.id, 'Cancel'), 'sale.order', quote.id)), 500);
+  const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
+  const rated = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2020-01-01', rate: 2 }] });
+  const foreign = order(rated, partner.id, 200, { currency_id: eur.id });
+  assert.equal(due(banner(run(foreign.db, 'sale.order', foreign.id, 'Confirm'), 'sale.order', quote.id)), 1500);
+});
+
+test('an order and its down payment, final invoice, payment and credit note are each counted once', () => {
+  const partner = creditCustomer();
+  const sale = order(partner.db, partner.id, 100);
+  let db = run(sale.db, 'sale.order', sale.id, 'Confirm');
+  const quote = order(db, partner.id, 10);
+  db = quote.db;
+  const owed = () => due(banner(db, 'sale.order', quote.id)) - 10;
+  assert.equal(owed(), 100);
+  db = run(db, 'sale.order', sale.id, 'Create Invoice', { method: 'fixed', amount: 40 });
+  const [down] = orderInvoices(db, sale.id);
+  assert.equal(due(banner(db, 'account.move', down.id)), 100); // draft: not 100 + 40
+  db = postMove(db, down.id);
+  assert.equal(owed(), 100);
+  db = run(db, 'sale.order', sale.id, 'Create Invoice', { method: 'regular' });
+  const final = orderInvoices(db, sale.id).find((m) => m.id !== down.id);
+  assert.equal(due(banner(db, 'account.move', final.id)), 100);
+  db = postMove(db, final.id);
+  assert.equal(owed(), 100);
+  db = payMove(db, down.id, 40, today());
+  assert.equal(owed(), 60);
+  const note = create(db, 'account.move', { move_type: 'out_refund', partner_id: partner.id, invoice_date: today(), invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 25, tax: 0 }] });
+  db = postMove(note.db, note.id);
+  assert.equal(receivableOf(db, partner.id), 35);
+  assert.equal(owed(), 35);
+});
+
+test('a price lowered on the invoice of a fully billed order is not left as still to invoice', () => {
+  const partner = creditCustomer();
+  const sale = order(partner.db, partner.id, 100);
+  let db = run(sale.db, 'sale.order', sale.id, 'Confirm');
+  db = run(db, 'sale.order', sale.id, 'Create Invoice', { method: 'regular' });
+  const [invoice] = orderInvoices(db, sale.id);
+  db = write(db, 'account.move', invoice.id, { invoice_line_ids: invoice.invoice_line_ids.map((l) => ({ ...l, price_unit: 80 })) });
+  assert.equal(due(creditWarning(db, partner.id, 10)), 110); // still draft: the order stands
+  db = postMove(db, invoice.id);
+  assert.equal(due(creditWarning(db, partner.id, 10)), 90);
 });
