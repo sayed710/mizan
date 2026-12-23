@@ -121,7 +121,8 @@ export function Kanban({ db, model, records, open, groupBy, defaults }) {
               e.preventDefault();
               setOver(null);
               const id = Number(e.dataTransfer.getData('text/plain'));
-              if (id && canDrop) commit(write(getDb(), model, id, { [groupBy]: value }));
+              // A card dropped back into its own column has not moved: nothing to write.
+              if (id && canDrop && !recs.some((r) => r.id === id)) commit(write(getDb(), model, id, { [groupBy]: value }));
             }}
           >
             <header className="column-head" onClick={isFolded ? toggleFold : undefined}>
