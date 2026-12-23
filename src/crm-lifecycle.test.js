@@ -126,6 +126,7 @@ test('turning Is Won on or off on a stage updates the leads in it', () => {
   assert.ok(lead(off, id).probability < 100);
   assert.equal(lead(off, id).date_closed, null);
   assert.equal(lead(applyDiff(placed, diffDb(placed, on)), id).probability, 100);
+  assert.equal(lead(applyDiff(on, diffDb(on, off)), id).probability, lead(off, id).probability);
 });
 
 test('a new lead belongs to its creator, API leads to nobody, and assignment is dated', () => {
