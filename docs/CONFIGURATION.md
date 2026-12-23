@@ -33,12 +33,14 @@ The server reads these environment variables. The list lives in `server/config.j
 | `MIZAN_ETA_CLIENT_ID` | text |  | ETA e-invoicing client ID (Egypt). |
 | `MIZAN_ETA_CLIENT_SECRET` | secret |  | ETA e-invoicing client secret. |
 | `MIZAN_ETA_TAXPAYER_ID` | text |  | Registration number the ETA credentials belong to; other issuers are refused. |
-| `MIZAN_ETA_SIGNER_URL` | text |  | Local signing middleware that holds the ETA USB token and returns a CAdES-BES signature. |
+| `MIZAN_ETA_SIGNER_URL` | text |  | Local signing service that uses the ETA USB token and returns a CAdES-BES signature; `scripts/eta-signer.ps1` is one for Windows. |
+| `MIZAN_ETA_SIGNER_TOKEN` | secret |  | Shared random text sent to the signing service as a bearer token; `scripts/eta-signer.ps1` requires it (16 characters or more). |
+| `MIZAN_ETA_UNSIGNED_TEST` | flag |  | `1` files unsigned version 0.9 documents, which need no signer or USB token; refused outside the ETA test environment. |
 | `MIZAN_ETA_ID_URL` | text | `https://id.preprod.eta.gov.eg` | ETA identity (token) service base URL. |
 | `MIZAN_ETA_API_URL` | text | `https://api.preprod.invoicing.eta.gov.eg` | ETA invoicing API base URL. |
 | `MIZAN_ETA_INVOICE_TYPE` | text |  | Override the ETA documentType for invoices. |
 | `MIZAN_ETA_CREDIT_TYPE` | text |  | Override the ETA documentType for credit notes. |
-| `MIZAN_ETA_SIGNATURE_KEY` | text | `type` | Property name of the signature type in signatures[]. |
+| `MIZAN_ETA_SIGNATURE_KEY` | text | `signatureType` | Property name of the signature type in signatures[]. |
 | `MIZAN_ETA_SIGNATURE_TYPE` | text | `I` | Signature type value (I issuer, S service provider). |
 | `MIZAN_ETA_REFERENCE_KEY` | text | `references` | Property that carries the original invoice UUID on credit notes. |
 | `MIZAN_ETA_DOCUMENT_STATUS_PATH` | text | `/api/v1.0/documents/{uuid}/details` | ETA get-document status path (`{uuid}` is replaced with the document UUID). |

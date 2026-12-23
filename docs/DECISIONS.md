@@ -45,11 +45,15 @@ The company data and users are Egyptian, so the Egyptian Tax Authority e-invoice
 
 ETA submission needs:
 - the taxpayer's API credentials;
-- a signing certificate (a USB token or an HSM).
+- a signing certificate (a USB token or an HSM), for version 1.0 documents only.
 
 The document format, validation and submission client are built first. Live submission waits for those credentials.
 
 Until then `node scripts/eta-simulator.mjs` stands in for ETA and for the signer on this machine. It follows the published contract, signs with a throwaway certificate (real CAdES-BES, openssl 3) and prints the `MIZAN_ETA_*` values to start the server with. Passing against it does not replace the preprod test with the taxpayer's own registration.
+
+Two pieces the taxpayer does not have to buy or wait for:
+- Testing without a token: ETA validates no signature on version 0.9 documents, whose structure is that of 1.0. `MIZAN_ETA_UNSIGNED_TEST=1` files those, on the preprod address or this machine only, so the preprod test needs the taxpayer's registration and API credentials but no token.
+- Signing with the token: `scripts/eta-signer.ps1` is the signing service for a Windows PC. It uses the token through the Windows certificate store, so no signing software has to be bought. It signs only for a caller on the same computer that sends `MIZAN_ETA_SIGNER_TOKEN`. The token itself still comes from a licensed provider.
 
 ## D5. UAE e-invoices (ACC-019): send through Flick Network
 

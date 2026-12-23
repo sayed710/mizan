@@ -5721,6 +5721,7 @@ const ar = {
   'Submission UUID returned by the Egyptian Tax Authority': 'المعرّف الفريد للإرسال الذي أعادته مصلحة الضرائب المصرية',
   'Rejection details returned by the Egyptian Tax Authority': 'تفاصيل الرفض التي أعادتها مصلحة الضرائب المصرية',
   'ETA integration is not configured': 'تكامل مصلحة الضرائب غير مُعدّ',
+  'Unsigned ETA documents can only be sent to the ETA test environment': 'لا تُرسل مستندات الضرائب غير الموقّعة إلا إلى بيئة الاختبار لدى مصلحة الضرائب',
   'Only customer invoices and credit notes can be submitted to ETA': 'يمكن إرسال فواتير العملاء وإشعارات الدائن فقط إلى مصلحة الضرائب',
   'Post the document before submitting it to ETA': 'رحّل المستند قبل إرساله إلى مصلحة الضرائب',
   'This document has already been accepted by ETA': 'تم قبول هذا المستند من مصلحة الضرائب بالفعل',
