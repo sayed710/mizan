@@ -6533,6 +6533,15 @@ const ar = {
   'min: {min}, max: {max}': 'الحد الأدنى: {min}، الحد الأقصى: {max}',
   'No route applies to this product in the selected warehouses.': 'لا ينطبق أي مسار على هذا المنتج في المستودعات المختارة.',
   'Exchange is only available on a return of a delivery or a receipt': 'الاستبدال متاح فقط لمرتجع تسليم أو استلام',
+  // Product availability of transfers (picking-availability.js).
+  'Product Availability': 'توفر المنتجات',
+  'Latest product availability status of the picking': 'آخر حالة لتوفر منتجات التحويل',
+  'Product Availability State': 'حالة توفر المنتجات',
+  'Expected': 'متوقع',
+  'Late Availability': 'توفر متأخر',
+  'Forecast Availability': 'التوفر المتوقع',
+  'Exp {date}': 'متوقع {date}',
+  'Forecasted Report': 'تقرير التوقعات',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

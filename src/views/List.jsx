@@ -93,6 +93,8 @@ export function visibleListColumns(def, db, optionalState = {}, { list = null, o
 }
 
 const badgeClass = (map, value) => (map ? (map[value] ? `badge badge-${map[value]}` : 'badge') : null);
+/** A field coloured by record (`field.tone`) shows a badge only where it has a colour. */
+const toneClass = (tone) => (tone ? `badge badge-${tone}` : null);
 
 // Footer sums use the active company's reporting currency for monetary fields; `sum: false` opts a field out (running balances).
 // `consolidated` fields already hold every row in one reporting currency (their `currencyField`): they are added
@@ -200,7 +202,7 @@ export function List({ db, model, records, open, selected, setSelected, groupBy,
           && r.placeholder_code !== r.code;
         const rowWarnings = colIdx === 0 ? (def.listWarnings?.(r, db) ?? []) : [];
         const text = editable || isTags ? null : display(db, field, cellVal, r);
-        const badge = editable || isTags ? null : badgeClass(field.badge, cellVal);
+        const badge = editable || isTags ? null : field.tone ? toneClass(field.tone(cellVal, r, db)) : badgeClass(field.badge, cellVal);
         const showAvatar = !editable && !isTags && Boolean(field.avatar) && Boolean(text);
         // Odoo's relative-date and deadline columns show past dates in red.
         const pastDue = (field.widget === 'remaining_days' || field.dangerPast) && text && cellVal && cellVal < today();
