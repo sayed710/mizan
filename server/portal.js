@@ -6,6 +6,7 @@ import { documentCurrency, formatCurrency } from '../src/money.js';
 import * as quotePlus from '../src/models/quoteplus.js';
 import { residual } from '../src/models/accounting.js';
 import { canSettleInvoiceProvider, createInvoiceCheckout, PAYMENT_ADAPTERS } from '../src/models/paymentAdapter.js';
+import { models } from '../src/models/index.js';
 import { demoPaymentsAllowed } from './api.js';
 
 const ORDER = 'sale.order';
@@ -54,6 +55,16 @@ export function portalSignQuote(db, r, { name, signature }) {
   return quotePlus.signQuote(db, r.id, { name: name.trim(), signature: signature.trim() });
 }
 
+/** Odoo portal_quote_decline: while a signature is pending, cancel the quotation and keep the customer's reason. */
+export function portalDeclineQuote(db, r, { reason }) {
+  assertEditable(r);
+  if (!signaturePending(r)) refuse('This quotation can no longer be declined');
+  const text = reason?.trim();
+  if (!text || text.length > 1000) refuse('Tell us why you are declining, in 1000 characters at most');
+  const cancelled = models[ORDER].form.buttons.find((b) => b.label === 'Cancel').run(db, r).db;
+  return postNote(cancelled, ORDER, r.id, `Quotation declined by ${read(db, 'res.partner', r.partner_id)?.name}: ${text}`);
+}
+
 /** Adapter contract: payQuote(db, orderId, amount, { journal }) -> db; demo gate and replay protection stay server-side. */
 export function portalPayQuote(db, r, env = process.env) {
   assertEditable(r);
@@ -80,7 +91,7 @@ export function portalAddOption(db, r, rawIndex) {
 }
 
 export const page = (title, content) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escape(title)}</title><style>
-body{margin:0;background:#f5f6f7;color:#20252b;font:1rem/1.6 system-ui,sans-serif}main{max-width:56rem;margin:2rem auto;padding:1.5rem;background:white}h1{line-height:1.2;overflow-wrap:anywhere}a{color:#174f87}table{width:100%;border-collapse:collapse}th,td{text-align:start;padding:.7rem;border-bottom:1px solid #ddd;overflow-wrap:anywhere}label{display:block;margin-block:1rem}input{font:inherit;max-width:100%;box-sizing:border-box}input,button{padding:.7rem;min-height:48px}button{font:inherit;cursor:pointer}form{margin-block:1rem}dl{display:grid;grid-template-columns:1fr 1fr}dd{text-align:end}p{white-space:pre-wrap;overflow-wrap:anywhere}.scroll{overflow-x:auto}:focus-visible{outline:3px solid #174f87;outline-offset:3px}@media(max-width:40rem){main{margin:0;padding:1rem}th,td{padding:.4rem}}@media print{body{background:white}main{margin:0;max-width:none}.no-print{display:none}}
+body{margin:0;background:#f5f6f7;color:#20252b;font:1rem/1.6 system-ui,sans-serif}main{max-width:56rem;margin:2rem auto;padding:1.5rem;background:white}h1{line-height:1.2;overflow-wrap:anywhere}a{color:#174f87}table{width:100%;border-collapse:collapse}th,td{text-align:start;padding:.7rem;border-bottom:1px solid #ddd;overflow-wrap:anywhere}label{display:block;margin-block:1rem}input,textarea{font:inherit;max-width:100%;box-sizing:border-box}textarea{display:block;width:100%;padding:.7rem}summary{cursor:pointer;padding-block:.7rem}input,button{padding:.7rem;min-height:48px}button{font:inherit;cursor:pointer}form{margin-block:1rem}dl{display:grid;grid-template-columns:1fr 1fr}dd{text-align:end}p{white-space:pre-wrap;overflow-wrap:anywhere}.scroll{overflow-x:auto}:focus-visible{outline:3px solid #174f87;outline-offset:3px}@media(max-width:40rem){main{margin:0;padding:1rem}th,td{padding:.4rem}}@media print{body{background:white}main{margin:0;max-width:none}.no-print{display:none}}
 </style></head><body><main>${content}</main></body></html>`;
 const form = (url, action, token, content) => `<form method="post" action="${escape(url.split('?')[0] + '/' + action)}"><input type="hidden" name="access_token" value="${escape(token)}">${content}</form>`;
 
@@ -115,7 +126,10 @@ function documentPage(db, model, r, url, query, env) {
   let controls = '';
   if (isOrder && editable(r) && !printing) {
     if (!r.signature && r.payment_state !== 'paid') controls += optionsOf(r).map((o, index) => optionAdded(r, o) ? '' : form(url, 'option', token, `<input type="hidden" name="option" value="${index}"><span>${escape(o.name || read(db, 'product', o.product_id)?.name)} — ${documentMoney(o.price_unit)}</span> <button type="submit">Add</button>`)).join('');
-    if (signaturePending(r)) controls += form(url, 'sign', token, '<h2>Sign quotation</h2><label>Your name <input name="name" autocomplete="name" required maxlength="120"></label><label>Typed signature <input name="signature" required maxlength="2000"></label><button type="submit">Sign and accept</button>');
+    if (signaturePending(r)) {
+      controls += form(url, 'sign', token, '<h2>Sign quotation</h2><label>Your name <input name="name" autocomplete="name" required maxlength="120"></label><label>Typed signature <input name="signature" required maxlength="2000"></label><button type="submit">Sign and accept</button>');
+      controls += `<details><summary>Decline this quotation</summary>${form(url, 'decline', token, '<label>Reason <textarea name="reason" rows="4" required maxlength="1000"></textarea></label><button type="submit">Decline</button>')}</details>`;
+    }
     const due = paymentDue(db, r);
     if (due) {
       controls += `<h2>Payment required</h2><p>Prepayment: ${documentMoney(due)}</p>`;
@@ -198,7 +212,7 @@ export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, ca
     if (url.pathname !== '/my' && !url.pathname.startsWith('/my/')) return false;
     if (!['GET', 'POST'].includes(req.method)) return error(res, 405, 'Method not allowed');
     if (req.method === 'GET' && url.pathname === '/my') return send(res, 200, homePage(getDb(), sessionUser(req), urlFor));
-    const route = /^\/my\/(orders|invoices)\/(\d{1,9})(?:\/(sign|pay|option)(?:\/(demo))?)?$/.exec(url.pathname);
+    const route = /^\/my\/(orders|invoices)\/(\d{1,9})(?:\/(sign|pay|option|decline)(?:\/(demo))?)?$/.exec(url.pathname);
     const isDemoCheckoutLanding = Boolean(route && req.method === 'GET' && route[1] === 'invoices' && route[3] === 'pay' && route[4] === 'demo');
     const isOrderPost = Boolean(route && req.method === 'POST' && route[1] === 'orders' && route[3] && !route[4]);
     const isInvoicePayPost = Boolean(route && req.method === 'POST' && route[1] === 'invoices' && route[3] === 'pay' && !route[4]);
@@ -253,7 +267,8 @@ export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, ca
     let message;
     try {
       const next = route[3] === 'sign' ? portalSignQuote(db, r, { name: input.get('name'), signature: input.get('signature') })
-        : route[3] === 'pay' ? portalPayQuote(db, r, env) : portalAddOption(db, r, input.get('option'));
+        : route[3] === 'pay' ? portalPayQuote(db, r, env)
+          : route[3] === 'decline' ? portalDeclineQuote(db, r, { reason: input.get('reason') }) : portalAddOption(db, r, input.get('option'));
       commitDb(next, { actor: 'portal' });
       message = 'Your quotation has been updated';
     } catch (e) { message = shown(e, `${model} ${r.id}`); }

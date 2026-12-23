@@ -288,3 +288,40 @@ test('internal errors are logged and the customer gets a plain message', async (
   assert.match(location, /could not be completed/);
   assert.match(logged[0][2].error.message, /SECRET/);
 });
+
+test('declining with a reason cancels the quotation and keeps the reason as plain text', async (t) => {
+  const f = await fixture(t);
+  assert.match(await (await f.get(f.url)).text(), /Decline this quotation/);
+  const reason = '<script>alert(1)</script> too expensive';
+  const response = await f.post('decline', { reason });
+  assert.equal(response.status, 303);
+  assert.doesNotMatch(response.headers.get('location'), /script/);
+  assert.equal(read(f.db(), 'sale.order', f.id).state, 'cancel');
+  const note = f.db().messages.find((m) => m.model === 'sale.order' && m.res_id === f.id && m.body.includes('declined by'));
+  assert.ok(note.body.endsWith(reason));
+  const html = await (await f.get(f.url)).text();
+  assert.doesNotMatch(html, /<script>|Sign and accept|Decline this quotation/);
+  const cancelled = f.db();
+  await f.post('decline', { reason: 'again' });
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  assert.equal(f.db(), cancelled);
+});
+
+test('declining is refused unless a signature is pending, the reason is sound and the token is right', async (t) => {
+  const f = await fixture(t);
+  const open = f.db();
+  for (const vals of [{ require_signature: false }, { signature: 'Sara' }, { validity_date: '2000-01-01' }, { state: 'cancel' }, { state: 'sale' }]) {
+    f.set(force(open, 'sale.order', f.id, vals));
+    const before = f.db();
+    await f.post('decline', { reason: 'no' });
+    assert.equal(f.db(), before, JSON.stringify(vals));
+  }
+  f.set(open);
+  await f.post('decline', { reason: '   ' });
+  await f.post('decline', { reason: 'x'.repeat(1001) });
+  await f.post('decline');
+  assert.equal((await f.post('decline', { access_token: 'f'.repeat(64), reason: 'no' })).status, 404);
+  assert.equal((await f.post('decline', { reason: 'no' }, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+  assert.equal((await f.get(f.url.replace('?', '/decline?'))).status, 404);
+  assert.equal(f.db(), open);
+});
