@@ -123,3 +123,23 @@ test('M7: an ordered-quantity line delivered beyond its order is an upselling op
   assert.equal(statusOf(db, order.id), 'upselling');
   assert.ok(models['sale.order'].fields.invoice_status.options.some(([v]) => v === 'upselling'));
 });
+
+test('W8: a short delivery without backorder is Fully Invoiced once what was delivered is billed', () => {
+  const order = confirmed(onDelivery(), [lamp]);
+  let db = deliver(order.db, order.id, 6);
+  assert.equal(statusOf(db, order.id), 'to_invoice');
+  db = press(db, 'sale.order', order.id, 'Create Invoice');
+  assert.equal(statusOf(db, order.id), 'invoiced');
+  db = press(db, 'account.move', lastInvoice(db, order.id).id, 'Confirm');
+  assert.equal(statusOf(db, order.id), 'invoiced');
+});
+
+test('W8: with a backorder open the order still has nothing to invoice', () => {
+  const order = confirmed(onDelivery(), [lamp]);
+  const picking = transferOf(order.db, order.id);
+  let db = write(order.db, 'stock.picking', picking.id, { move_ids: picking.move_ids.map((l) => ({ ...l, quantity: 6 })) });
+  const button = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
+  db = button.run(db, read(db, 'stock.picking', picking.id), {}, { backorder: true }).db;
+  db = press(db, 'sale.order', order.id, 'Create Invoice');
+  assert.equal(statusOf(db, order.id), 'no');
+});

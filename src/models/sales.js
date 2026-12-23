@@ -303,14 +303,24 @@ const invoiceStatus = (r, confirmed) => {
  */
 const billsOnlyWithOthers = (db, l) => Boolean(l.is_reward || l.is_delivery
   || (l.product_id ? read(db, 'product', l.product_id)?.default_code === 'SHIP' : Number(l.price_unit) < 0));
-/** Odoo sale.order.line _compute_invoice_status. */
+/** Whether every transfer move of an order line is over, one at least done: nothing more will be delivered. */
+const deliveryClosed = (db, order, line) => {
+  const index = order.order_line.indexOf(line);
+  const states = (db.records['stock.picking'] ?? []).filter((p) => p.sale_id === order.id
+    && p.move_ids?.some((m) => (Number.isInteger(m.so_line) ? m.so_line === index : m.product_id === line.product_id))).map((p) => p.state);
+  return states.includes('done') && states.every((s) => s === 'done' || s === 'cancel');
+};
+/** Odoo sale.order.line _compute_invoice_status, with sale_stock's rule for short deliveries. */
 const lineInvoiceStatus = (db, order, line) => {
   if (Math.abs(qtyToInvoice(db, line, order)) > 1e-9) return 'to_invoice';
   const qty = Number(line.qty) || 0;
   // Invoiced on the ordered quantity but delivered beyond it: there is more to sell.
   const policy = line.product_id ? read(db, 'product', line.product_id)?.invoice_policy : null;
   if (policy && policy !== 'delivery' && qty >= 0 && (Number(line.qty_delivered) || 0) > qty + 1e-9) return 'upselling';
-  return (Number(line.qty_invoiced) || 0) >= qty - 1e-9 ? 'invoiced' : 'no';
+  if ((Number(line.qty_invoiced) || 0) >= qty - 1e-9) return 'invoiced';
+  // Goods billed on delivery, delivered short without a backorder and billed: nothing is left.
+  return policy === 'delivery' && Number(line.qty_delivered) > 0 && read(db, 'product', line.product_id)?.type === 'goods'
+    && deliveryClosed(db, order, line) ? 'invoiced' : 'no';
 };
 const saleInvoiceStatus = (r, db) => {
   if (r.state !== 'sale' || !r.order_line?.length) return 'no';
