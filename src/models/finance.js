@@ -22,6 +22,7 @@ import { paymentCompanyAmount, settlementCompanyAmount, settlementCompanyAllocat
 import { exchangeAccount } from './exchange-account.js';
 import { onlineAccountForJournal } from './onlineSync.js';
 import { effectiveCompanyLockDates, isAccountingManager } from './lockexception.js';
+import { invoicedQtyParts, linesWithAddedQty } from './sales.js';
 import { withholdingPaymentError } from './withholding.js';
 import { flickFilingRule } from './flickAe.js';
 import { auditAccountStatusDeleteGuard } from './auditRules.js';
@@ -51,26 +52,29 @@ export const receivableOf = (db, partnerId, companyId = 1) => {
   const add = (partner, _date, amount) => { if (owes(partner)) open += amount; };
   const allDates = '9999-12-31';
   ageDocumentInstallments(db, 'receivable', allDates, moves.filter((m) => owes(m.partner_id)), add);
-  ageUnappliedCredits(db, 'receivable', allDates, moves, add, companyId);
+  ageUnappliedCredits(db, 'receivable', allDates, moves, add, companyId, owes);
   ageOtherEntries(db, 'receivable', allDates, moves, add);
   return roundCurrency(open, companyCurrencyRecord(db, companyId));
 };
 
-/** A confirmed order's amount no posted invoice covers yet (Odoo `amount_to_invoice`), in company currency at today's rate. */
-function orderToInvoice(db, order) {
+/**
+ * A confirmed order's amount no posted invoice covers yet (Odoo `amount_to_invoice`), in company currency at today's
+ * rate: each line's remaining quantity at the order's own price, less down payments billed and not deducted yet.
+ */
+function orderToInvoice(db, order, invoices) {
   const companyId = order.company_id ?? 1;
   const currency = documentCurrency(db, order);
-  const invoices = (db.records['account.move'] ?? []).filter((m) => m.sale_id === order.id && m.state !== 'cancel' && ['out_invoice', 'out_refund'].includes(m.move_type));
-  // Every quantity billed and nothing left in draft: a price changed on the invoice is not still to invoice.
-  if (invoices.length && invoices.every((m) => m.state === 'posted')
-    && (order.order_line ?? []).every((l) => isSectionOrNote(l) || (Number(l.qty_invoiced) || 0) >= (Number(l.qty) || 0))) return 0;
-  const billed = invoices.filter((m) => m.state === 'posted').reduce((sum, m) => {
+  const posted = invoices.filter((m) => m.state === 'posted');
+  const { lines, unlinked } = invoicedQtyParts({ ...db, records: { ...db.records, 'account.move': posted } }, 'sale.order', { ...order, order_line: order.order_line ?? [] });
+  const remaining = linesWithAddedQty(db, { ...order, order_line: lines }, 'qty_invoiced', unlinked)
+    .map((l) => ({ ...l, qty: (Number(l.qty) || 0) - (Number(l.qty_invoiced) || 0) }));
+  const advances = posted.reduce((sum, m) => {
     const own = documentCurrency(db, m);
-    const amount = amounts(m.invoice_line_ids ?? [], own).total;
+    const amount = amounts((m.invoice_line_ids ?? []).filter((l) => l.down_payment_key), own).total;
     const inOrderCurrency = own.id === currency.id ? amount : amount * rateAt(db, currency.id, invoiceConversionDate(m), companyId) / invoiceCurrencyRate(db, m);
     return sum + (m.move_type === 'out_refund' ? -1 : 1) * inOrderCurrency;
   }, 0);
-  const open = roundCurrency(amounts(order.order_line ?? [], currency).total - billed, currency);
+  const open = roundCurrency(amounts(remaining, currency).total - advances, currency);
   return open > 0 ? toCompany(db, currency.id, open, today(), companyId) : 0;
 }
 
@@ -95,10 +99,11 @@ export function creditWarning(db, partnerId, amount, document = {}) {
     ? roundCurrency((Number(amount) || 0) / Number(document.invoice_currency_rate), compCurrency)
     : toCompany(db, document.currency_id, amount, docDate, companyId);
   // Confirmed orders count for what is not invoiced yet; a draft invoice of one of them already stands for its share.
+  const invoices = Map.groupBy((db.records['account.move'] ?? []).filter((m) => m.sale_id && ['out_invoice', 'out_refund'].includes(m.move_type)), (m) => m.sale_id);
   const toInvoice = (db.records['sale.order'] ?? [])
     .filter((o) => o.state === 'sale' && (o.company_id ?? 1) === companyId && sameCommercialPartner(db, o.partner_invoice_id ?? o.partner_id, commercial.id))
     .reduce((sum, o) => {
-      const open = orderToInvoice(db, o);
+      const open = orderToInvoice(db, o, invoices.get(o.id) ?? []);
       return sum + (document.move_type === 'out_invoice' && document.sale_id === o.id ? Math.max(0, open - docCompanyAmount) : open);
     }, 0);
   const exposure = roundCurrency(receivableOf(db, commercial.id, companyId) + toInvoice + docCompanyAmount, compCurrency);
@@ -2858,8 +2863,9 @@ function ageDocumentInstallments(db, kind, at, moves, add, includeDraft = false)
 }
 
 /** Add each payment's unallocated portion until it is applied or reversed. */
-function ageUnappliedCredits(db, kind, at, moves, add, companyId) {
+function ageUnappliedCredits(db, kind, at, moves, add, companyId, concerns = () => true) {
   for (const payment of search(db, 'account.payment')) {
+    if (!concerns(payment.partner_id)) continue;
     if (companyId != null && (payment.company_id ?? 1) !== companyId) continue;
     if (!payment.move_id || !['posted', 'reversed', 'rejected'].includes(payment.state) || payment.date > at) continue;
     if (payment.partner_type !== (kind === 'receivable' ? 'customer' : 'supplier')) continue;

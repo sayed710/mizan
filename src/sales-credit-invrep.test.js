@@ -106,3 +106,25 @@ test('a price lowered on the invoice of a fully billed order is not left as stil
   db = postMove(db, invoice.id);
   assert.equal(due(creditWarning(db, partner.id, 10)), 90);
 });
+
+test('a partial invoice at another price leaves the rest at the order price', () => {
+  const partner = creditCustomer();
+  const sale = create(partner.db, 'sale.order', { partner_id: partner.id, date_order: today(), order_line: [{ product_id: 1, qty: 10, price_unit: 10, tax: 0 }] });
+  let db = run(sale.db, 'sale.order', sale.id, 'Confirm');
+  db = run(db, 'sale.order', sale.id, 'Create Invoice', { method: 'regular' });
+  const [invoice] = orderInvoices(db, sale.id);
+  db = postMove(write(db, 'account.move', invoice.id, { invoice_line_ids: invoice.invoice_line_ids.map((l) => ({ ...l, qty: 4, price_unit: 5 })) }), invoice.id);
+  // 20 owed on the invoice, and 6 of the 10 still to invoice at 10 each.
+  assert.equal(due(creditWarning(db, partner.id, 10)), 90);
+});
+
+test('a manual credit entry matched with an invoice is counted once', () => {
+  const partner = creditCustomer();
+  let db = partner.db;
+  const invoice = create(db, 'account.move', { move_type: 'out_invoice', partner_id: partner.id, invoice_date: today(), invoice_line_ids: [{ product_id: 1, qty: 1, price_unit: 100, tax: 0 }] });
+  db = postMove(invoice.db, invoice.id);
+  const account = (type) => search(db, 'account.account').find((a) => a.account_type === type).id;
+  const entry = create(db, 'account.move', { move_type: 'entry', date: today(), line_ids: [{ account_id: account('asset_receivable'), partner_id: partner.id, name: 'x', debit: 0, credit: 40 }, { account_id: account('income'), name: 'x', debit: 40, credit: 0 }] });
+  db = postMove(entry.db, entry.id);
+  assert.equal(receivableOf(db, partner.id), 60);
+});
