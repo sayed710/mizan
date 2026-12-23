@@ -383,7 +383,10 @@ function handleModelApi({ method, path, query, body, db, user, allowed = null, c
       // A limited user's new record belongs to the company they are working in, not to company 1. An explicit empty
       // company on an optional-company model (product.supplierinfo) is kept: that record is shared by every company (Odoo).
       const keepShared = OPTIONAL_COMPANY_MODELS.has(model) && Object.hasOwn(vals, 'company_id');
-      const res = create(db, model, !SHARED_MODELS.has(model) && companies && company && vals.company_id == null && !keepShared ? { ...vals, company_id: company } : vals);
+      // Defaults that depend on who creates the record (Odoo's env.uid, such as a product's Responsible) take the
+      // authenticated caller explicitly, per request: the server never sets a process-wide actor for concurrent requests.
+      const own = { ...models[model].creatorDefaults?.(db, vals, user?.login ?? null), ...vals };
+      const res = create(db, model, !SHARED_MODELS.has(model) && companies && company && own.company_id == null && !keepShared ? { ...own, company_id: company } : own);
       const { db: saved } = commit(res.db);
       return { status: 201, body: read(scopedDb(saved), model, res.id), db: saved };
     }

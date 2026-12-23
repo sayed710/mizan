@@ -6483,6 +6483,10 @@ const ar = {
   'You are trying to put products going to different locations into the same package': 'تحاول وضع منتجات متجهة إلى مواقع مختلفة في الطرد نفسه',
   'Where do you want to send the products?': 'إلى أين تريد إرسال المنتجات؟',
   'Choose one of the destinations of the products to pack': 'اختر إحدى وجهات المنتجات المراد تعبئتها',
+  'Expiry has been reminded': 'تم التذكير بانتهاء الصلاحية',
+  'Alert Date Reached': 'تم بلوغ تاريخ التنبيه',
+  'The alert date has been reached for this lot/serial number': 'تم بلوغ تاريخ التنبيه لهذه الدفعة/الرقم التسلسلي',
+  'This user will be responsible of the next activities related to logistic operations for this product.': 'سيكون هذا المستخدم مسؤولاً عن الأنشطة التالية المتعلقة بالعمليات اللوجستية لهذا المنتج.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */
