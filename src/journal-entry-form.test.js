@@ -371,9 +371,9 @@ test('smart buttons cover Reversal Entries, Payments, Reconciled items, Adjustin
   db = postMove(adj.db, adj.id);
   const def1 = create(db, 'account.deferral', {
     name: 'Def 1',
-    deferral_type: 'expense',
+    kind: 'expense',
     source_move_id: srcEntry.id,
-    total_amount: 100,
+    amount: 100,
     start_date: '2026-04-01',
     end_date: '2026-06-30',
     recognition_account_id: expAcc.id,
@@ -383,8 +383,8 @@ test('smart buttons cover Reversal Entries, Payments, Reconciled items, Adjustin
   db = def1.db;
   const def2 = create(db, 'account.deferral', {
     name: 'Def 2',
-    deferral_type: 'expense',
-    total_amount: 200,
+    kind: 'expense',
+    amount: 200,
     start_date: '2026-04-01',
     end_date: '2026-06-30',
     recognition_account_id: expAcc.id,
@@ -394,9 +394,9 @@ test('smart buttons cover Reversal Entries, Payments, Reconciled items, Adjustin
   db = def2.db;
   db = create(db, 'account.deferral', {
     name: 'Def Other',
-    deferral_type: 'expense',
+    kind: 'expense',
     source_move_id: 999999,
-    total_amount: 50,
+    amount: 50,
     start_date: '2026-04-01',
     end_date: '2026-06-30',
     recognition_account_id: expAcc.id,

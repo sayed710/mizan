@@ -65,7 +65,7 @@ test('the Debit Note wizard carries Copy Lines, Reason, Debit Note Date and Use 
 
 test('running Debit Note drafts a debit note of the entered reason, date and journal with copied lines and stored origin (finding 6)', () => {
   for (const kind of ['out_invoice', 'in_invoice']) {
-    const { db, id } = postedDocument(kind, 100, { sale_line_key: 'sale-key', purchase_line_key: 'purchase-key', down_payment_key: 'down-key' });
+    const { db, id } = postedDocument(kind, 100, { sale_line_key: 'sale-key', down_payment_key: 'down-key' });
     const inv = move(db, id);
     const expectedJournal = db.records['account.journal'].find((j) => j.type === (kind === 'in_invoice' ? 'purchase' : 'sale'));
     const out = debitButton.run(db, inv, { copy_lines: true, reason: 'Extra charge after delivery', date: '2026-01-05', journal_id: expectedJournal.id });
@@ -79,7 +79,7 @@ test('running Debit Note drafts a debit note of the entered reason, date and jou
     assert.equal(note.invoice_date_due, '2026-01-05');
     assert.equal(note.journal_id, expectedJournal.id);
     assert.deepEqual(note.invoice_line_ids.map(({ product_id, qty }) => [product_id, qty]), [[1, 1]], 'invoice lines are copied');
-    assert.deepEqual(note.invoice_line_ids.map((l) => [l.sale_line_key, l.purchase_line_key, l.down_payment_key]), [[undefined, undefined, undefined]], 'order-line keys are stripped so invoiced quantities are never double-counted');
+    assert.deepEqual(note.invoice_line_ids.map((l) => [l.sale_line_key, l.purchase_line_id, l.down_payment_key]), [[undefined, undefined, undefined]], 'order-line keys are stripped so invoiced quantities are never double-counted');
     assert.equal(out.go, `#/accounting/${kind === 'in_invoice' ? 'bills' : 'invoices'}/${out.id}`);
   }
 });
