@@ -6585,6 +6585,7 @@ const ar = {
   'Goods cannot be allocated from a cancelled transfer': 'لا يمكن تخصيص البضاعة من تحويل ملغى',
   'The source transfer does not have this product': 'تحويل المصدر لا يحتوي على هذا المنتج',
   'Allocated quantity exceeds the available quantity on the source transfer': 'الكمية المخصّصة تتجاوز الكمية المتاحة في تحويل المصدر',
+  'The unit must be of the same category as the product unit.': 'يجب أن تكون الوحدة من نفس فئة وحدة المنتج.',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

@@ -7,6 +7,7 @@ import { lineNote } from './product-inventory-info.js';
 import { effectivePickingType, showAllocationReport, transferWarehouse } from './stock-location.js';
 import { hasAllocatedGoods } from './allocation.js';
 import { stockUomId } from './uom.js';
+import { shownQty } from './line-unit.js';
 import { resolvePrintPackageNames } from './package-move.js';
 import { packageSubtreeIds, packageSubtreeQuants, plannedPackageChain } from './package-tree.js';
 import { transferPackageIds } from './package-ops.js';
@@ -47,13 +48,30 @@ export function stockDocuments(model, report) {
   return asked.length ? [...new Set(asked)] : [known[0]];
 }
 
+const lineUnitId = (db, l) => l?.unit_id || stockUomId(db, l?.product_id ? read(db, 'product', l.product_id) : null);
+
+function applyDisplayUnit(db, row, fields) {
+  const { _unitId, _mixedUnits, ...rest } = row;
+  const stockId = stockUomId(db, read(db, 'product', row.product_id));
+  const unitId = _mixedUnits ? stockId : (_unitId ?? stockId);
+  const unitLine = { product_id: row.product_id, unit_id: unitId };
+  const uom = (unitId ? read(db, 'uom.uom', unitId)?.name : null) ?? rest.uom ?? '';
+  const converted = Object.fromEntries(fields.map((f) => [f, shownQty(db, unitLine, rest[f])]));
+  return { ...rest, ...converted, uom };
+}
+
 /** Lines summed per key, in the order the keys first appear. */
 function sumBy(rows, keyOf, fields) {
   const out = new Map();
   for (const row of rows) {
     const key = keyOf(row);
     const prior = out.get(key);
-    out.set(key, prior ? { ...prior, ...Object.fromEntries(fields.map((f) => [f, prior[f] + row[f]])) } : row);
+    const sameUnit = prior && !prior._mixedUnits && !row._mixedUnits && prior._unitId === row._unitId;
+    out.set(key, prior ? {
+      ...prior,
+      ...Object.fromEntries(fields.map((f) => [f, prior[f] + row[f]])),
+      _mixedUnits: !sameUnit,
+    } : row);
   }
   return [...out.values()];
 }
@@ -92,13 +110,22 @@ export function deliverySlip(db, picking) {
   const lines = (picking.move_ids ?? []).filter((l) => l.product_id);
   const rows = sumBy(lines.map((l) => {
     const { outerName, innerName } = resolvePrintPackageNames(db, picking, l);
-    return { ...about(db, l.product_id), note: lineNote(db, picking, l), package: outerName, innerPackage: innerName, lot: withLots ? l.lot_name ?? '' : '', ordered: demand(l), delivered: processed(picking, l) };
+    return { ...about(db, l.product_id), _unitId: lineUnitId(db, l), note: lineNote(db, picking, l), package: outerName, innerPackage: innerName, lot: withLots ? l.lot_name ?? '' : '', ordered: demand(l), delivered: processed(picking, l) };
   }), (r) => `${r.product_id}|${r.package}|${r.innerPackage}|${r.lot}`, ['ordered', 'delivered']);
   const postponed = new Map();
-  for (const l of later.flatMap((p) => p.move_ids ?? [])) postponed.set(l.product_id, (postponed.get(l.product_id) ?? 0) + demand(l));
+  for (const l of later.flatMap((p) => p.move_ids ?? [])) {
+    const prev = postponed.get(l.product_id);
+    const u = lineUnitId(db, l);
+    postponed.set(l.product_id, prev
+      ? { qty: prev.qty + demand(l), _unitId: prev._unitId, _mixedUnits: prev._mixedUnits || prev._unitId !== u }
+      : { qty: demand(l), _unitId: u, _mixedUnits: false });
+  }
   const ordered = rows.map((row, i) => {
     const first = rows.findIndex((r) => r.product_id === row.product_id) === i;
-    return first ? { ...row, ordered: row.ordered + (postponed.get(row.product_id) ?? 0) } : row;
+    const post = first ? postponed.get(row.product_id) : null;
+    if (!post) return applyDisplayUnit(db, row, ['ordered', 'delivered']);
+    const mixed = row._mixedUnits || post._mixedUnits || row._unitId !== post._unitId;
+    return applyDisplayUnit(db, { ...row, ordered: row.ordered + post.qty, _mixedUnits: mixed }, ['ordered', 'delivered']);
   });
   const open = picking.picking_type === 'outgoing' ? later.filter((p) => p.state !== 'done') : [];
   return {
@@ -108,7 +135,11 @@ export function deliverySlip(db, picking) {
     rows: ordered,
     showLot: ordered.some((r) => r.lot),
     packages: [...new Set(ordered.map((r) => r.package))].sort((a, b) => Number(!a) - Number(!b) || a.localeCompare(b)),
-    remaining: sumBy(open.flatMap((p) => p.move_ids ?? []).filter((l) => l.product_id).map((l) => ({ ...about(db, l.product_id), qty: demand(l) })), (r) => r.product_id, ['qty']),
+    remaining: sumBy(
+      open.flatMap((p) => p.move_ids ?? []).filter((l) => l.product_id).map((l) => ({ ...about(db, l.product_id), _unitId: lineUnitId(db, l), qty: demand(l) })),
+      (r) => r.product_id,
+      ['qty'],
+    ).map((r) => applyDisplayUnit(db, r, ['qty'])),
   };
 }
 
@@ -119,7 +150,7 @@ function operationLines(db, picking) {
   return (picking.move_ids ?? []).filter((l) => l.product_id && processed(picking, l) > EPS).map((l) => {
     const toNames = resolvePrintPackageNames(db, picking, { result_package_id: l.result_package_id });
     return {
-      ...about(db, l.product_id), note: lineNote(db, picking, l), qty: processed(picking, l), lot: l.lot_name ?? '', transfer: picking.name,
+      ...about(db, l.product_id), _unitId: lineUnitId(db, l), note: lineNote(db, picking, l), qty: processed(picking, l), lot: l.lot_name ?? '', transfer: picking.name,
       from: placeName(db, l.location_id ?? picking.location_id), to: placeName(db, lineDestination(picking, l)),
       fromPackage: packageName(db, l.package_id), toPackage: toNames.outerName, toInnerPackage: toNames.innerName,
     };
@@ -128,10 +159,11 @@ function operationLines(db, picking) {
 
 /** Picking operations: one row per product with its total, and one row per place or lot when there is more than one to show. */
 export function pickingOperations(db, picking) {
-  const lines = operationLines(db, picking).sort(byPlace);
-  const products = sumBy(lines, (l) => l.product_id, ['qty']).map((row) => {
-    const own = lines.filter((l) => l.product_id === row.product_id);
-    return { ...row, details: own.length > 1 || own.some((l) => l.lot) ? own : [] };
+  const rawLines = operationLines(db, picking).sort(byPlace);
+  const products = sumBy(rawLines, (l) => l.product_id, ['qty']).map((row) => {
+    const own = rawLines.filter((l) => l.product_id === row.product_id);
+    const details = own.length > 1 || own.some((l) => l.lot) ? own.map((l) => applyDisplayUnit(db, l, ['qty'])) : [];
+    return { ...applyDisplayUnit(db, row, ['qty']), details };
   });
   return {
     title: OPERATIONS[picking.picking_type] ?? 'Transfer',
@@ -139,7 +171,7 @@ export function pickingOperations(db, picking) {
     contact: transferContact(db, picking),
     showFrom: picking.picking_type !== 'incoming',
     showTo: picking.picking_type !== 'outgoing',
-    showBarcode: lines.some((l) => l.barcode || l.lot),
+    showBarcode: rawLines.some((l) => l.barcode || l.lot),
     products,
   };
 }
@@ -187,7 +219,7 @@ export function pickingPackageContents(db, picking, pkg) {
 export function batchOperations(db, batch) {
   const pickings = (batch.picking_lines ?? []).map((l) => read(db, 'stock.picking', l.picking_id)).filter((p) => p && p.state !== 'cancel');
   const groups = new Map();
-  for (const line of pickings.flatMap((p) => operationLines(db, p)).sort((a, b) => byPlace(a, b) || a.product_id - b.product_id)) {
+  for (const line of pickings.flatMap((p) => operationLines(db, p)).sort((a, b) => byPlace(a, b) || a.product_id - b.product_id).map((l) => applyDisplayUnit(db, l, ['qty']))) {
     const key = `${line.from}|${line.to}`;
     groups.set(key, { from: line.from, to: line.to, lines: [...(groups.get(key)?.lines ?? []), line] });
   }
