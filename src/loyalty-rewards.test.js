@@ -233,7 +233,7 @@ test('server: confirming by sync accepts only the rewards the programs give', ()
   assert.doesNotThrow(() => sync(server, bigger, { isAdmin: true }));
   // The record lock does not watch taxes; this check does.
   assert.throws(() => sync(server, edit(rewards((l) => ({ ...l, ...vat14 })))), mismatch);
-  assert.doesNotThrow(() => sync(server, edit((o) => ({ order_line: o.order_line.map((l) => (l.is_reward ? { ...l, qty_invoiced: 1 } : l)) }))));
+  assert.doesNotThrow(() => sync(server, press(server, 'Create Invoice', made.id)));
 });
 
 test('server: a loyalty reward, a coupon made offline and a second order on one gift card pass', () => {
