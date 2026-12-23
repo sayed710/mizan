@@ -11,6 +11,7 @@ import { routeAction } from './models/routes.js';
 import { defaultRuleRoute } from './models/orderpoint-forecast.js';
 import { ruleChain } from './models/rule-steps.js';
 import { applyDiff } from './sync.js';
+import { createCompany } from './models/company.js';
 import { addDays, today } from './models/common.js';
 
 const run = (db, model, id, label) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id)).db;
@@ -125,6 +126,19 @@ test("a package's route serves the push steps too: its push rule beats the wareh
   assert.deepEqual(chain.map((s) => s.picking_type_id), [wh.pick_type_id, wh.int_type_id]);
 });
 
+test("a receipt line's package route serves its push steps as well (Qodo #460)", () => {
+  let db = configured({ reception_steps: 'two_steps' });
+  const wh = mainWh(db);
+  const route = create(db, 'stock.route', { name: 'Package check', company_id: 1 });
+  db = create(route.db, 'stock.rule', { name: 'Package check', action: 'push', route_id: route.id, location_src_id: wh.wh_input_stock_loc_id,
+    location_dest_id: wh.lot_stock_id, picking_type_id: wh.int_type_id, warehouse_id: wh.id, company_id: 1 }).db;
+  const pkg = create(db, 'stock.quant.package', { name: 'PKG-IN', route_id: route.id });
+  const types = (line) => planTransferChains(pkg.db, wh.id, 'incoming', [{ product_id: 7, qty: 1 }], { lineValues: [line] })[0].map((s) => s.picking_type_id);
+  assert.deepEqual(types({}), [wh.in_type_id, wh.store_type_id]);
+  assert.deepEqual(types({ package_id: pkg.id }), [wh.in_type_id, wh.int_type_id]);
+  assert.deepEqual(types({ route_id: route.id }), [wh.in_type_id, wh.int_type_id]);
+});
+
 test('a chain the rules leave short of its destination takes the warehouse step path', () => {
   let db = configured({ reception_steps: 'two_steps' });
   const wh = mainWh(db);
@@ -219,6 +233,44 @@ test('an older client syncing route / route_id keeps its product and category ro
   assert.throws(() => applyDiff(server, { upserts: { product: [{ ...legacy, route: 'dropship' }] }, bases: { product: { [pid]: { route: 'stock' } } } }), /changed by someone else/);
   server = applyDiff(server, { upserts: { 'product.category': [{ ...oldView(category(cid)), route_id: null }] }, bases: { 'product.category': { [cid]: { route_id: custom.id } } } });
   assert.deepEqual(category(cid).route_ids, []);
+});
+
+test('an older client changes only the single route it knew, and a new client may edit from an old base (Qodo #460)', () => {
+  let db = seed();
+  const ids = {};
+  for (const name of ['a', 'b', 'c']) ({ db, id: ids[name] } = create(db, 'stock.route', { name, product_selectable: true, company_id: 1 }));
+  db = write(db, 'product', 3, { route_ids: [ids.a, ids.b] });
+  const edit = (base, vals, at = db) => {
+    const { route_ids: _ids, ...old } = read(at, 'product', 3);
+    return applyDiff(at, { upserts: { product: [{ ...old, ...vals }] }, bases: { product: { 3: base } } }).records.product.find((p) => p.id === 3).route_ids;
+  };
+  assert.deepEqual(edit({ route_id: ids.a }, { route_id: ids.c }), [ids.b, ids.c]);
+  assert.deepEqual(edit({ route_id: ids.a }, { route_id: null }), [ids.b]);
+  // No way to tell which route the old field stood for: none is dropped.
+  assert.deepEqual(write(db, 'product', 3, { route_id: ids.c }).records.product.find((p) => p.id === 3).route_ids, [ids.a, ids.b, ids.c]);
+  // The base predates route_ids, the edit does not.
+  const one = write(db, 'product', 3, { route_ids: [ids.a] });
+  assert.deepEqual(edit({ route_id: ids.a }, { route_ids: [ids.b, ids.c] }, one), [ids.b, ids.c]);
+  assert.throws(() => edit({ route_id: ids.b }, { route_ids: [ids.c] }, one), /changed by someone else/);
+});
+
+test("an older client's supply choice on a shared product leaves the companies its user cannot reach alone (Qodo #460)", () => {
+  const second = createCompany(seed(), { name: 'Out of reach' });
+  let db = second.db;
+  const other = globalRoute(db, second.id, 'mto') ?? null;
+  if (other) db = write(db, 'stock.route', other.id, { active: false });
+  db = write(db, 'stock.route', globalRoute(db, 1, 'mto').id, { active: false });
+  const routesOf = (at) => at.records['stock.route'].filter((r) => r.company_id === second.id);
+  const { route_ids: _ids, ...old } = read(db, 'product', 3);
+  const id = Math.max(...db.records.product.map((p) => p.id)) + 1;
+  const sent = { upserts: { product: [{ ...old, id, name: 'Shared', company_id: null, route: 'mto_buy', route_id: null }] } };
+  const limited = applyDiff(db, sent, { companies: new Set([1]) });
+  assert.deepEqual(routesOf(limited), routesOf(db));
+  assert.deepEqual(limited.records.product.find((p) => p.id === id).route_ids, [globalRoute(db, 1, 'mto').id, globalRoute(db, 1, 'buy').id]);
+  assert.equal(read(limited, 'stock.route', globalRoute(db, 1, 'mto').id).active, true);
+  // With access to both companies, both supply it.
+  const full = applyDiff(db, sent);
+  assert.equal(full.records.product.find((p) => p.id === id).route_ids.length, 4);
 });
 
 test('migration 117 moves product and category routes to route_ids, once', () => {

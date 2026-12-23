@@ -119,15 +119,16 @@ const CODE_KIND = { incoming: 'incoming', outgoing: 'outgoing' };
  */
 function ruleSpecs(db, wh, type, line, { scheduled_date } = {}, { route_id = null, package_id = null } = {}) {
   const company = wh.company_id ?? 1;
+  const pkgRoute = package_id ? read(db, 'stock.quant.package', package_id)?.route_id : null;
+  const routes = { route_ids: route_id ? [route_id] : [], package_route_ids: pkgRoute ? [pkgRoute] : [] };
   let chain;
   if (type === 'outgoing') {
-    const pkgRoute = package_id ? read(db, 'stock.quant.package', package_id)?.route_id : null;
     chain = ruleChain(db, line.product_id, warehouseStepPath(db, wh, 'outgoing').at(-1), {
-      route_ids: route_id ? [route_id] : [], package_route_ids: pkgRoute ? [pkgRoute] : [], warehouse_id: wh.id, company_id: company,
+      ...routes, warehouse_id: wh.id, company_id: company,
       // The goods leave from stock: what buys, manufactures or dropships the line is the order's procurement (routes.js).
       upstream: false, accept: (r) => ['pull', 'pull_push'].includes(r.action),
     });
-  } else chain = receiptChain(db, wh, line.product_id);
+  } else chain = receiptChain(db, wh, line.product_id, routes);
   // A chain the rules leave short of its destination (a missing or archived step rule) takes the fixed path instead.
   if (!chain?.steps.length || !chain.reached || chain.steps.some((s) => !s.location_id || !s.location_dest_id)) return null;
   const shifted = chain.steps.some((s) => s.offset);
