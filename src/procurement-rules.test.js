@@ -152,17 +152,23 @@ test("a package's route serves the push steps too: its push rule beats the wareh
     [[wh.out_type_id, [8]], [wh.int_type_id, [7]]].sort((a, b) => a[0] - b[0]));
 });
 
-test("a receipt line's package route serves its push steps as well (Qodo #460)", () => {
+test("the route of the package received goods were put in serves their push step (Qodo #460)", () => {
   let db = configured({ reception_steps: 'two_steps' });
   const wh = mainWh(db);
   const route = create(db, 'stock.route', { name: 'Package check', company_id: 1 });
   db = create(route.db, 'stock.rule', { name: 'Package check', action: 'push', route_id: route.id, location_src_id: wh.wh_input_stock_loc_id,
     location_dest_id: wh.lot_stock_id, picking_type_id: wh.int_type_id, warehouse_id: wh.id, company_id: 1 }).db;
   const pkg = create(db, 'stock.quant.package', { name: 'PKG-IN', route_id: route.id });
-  const types = (line) => planTransferChains(pkg.db, wh.id, 'incoming', [{ product_id: 7, qty: 1 }], { lineValues: [line] })[0].map((s) => s.picking_type_id);
-  assert.deepEqual(types({}), [wh.in_type_id, wh.store_type_id]);
-  assert.deepEqual(types({ package_id: pkg.id }), [wh.in_type_id, wh.int_type_id]);
-  assert.deepEqual(types({ route_id: route.id }), [wh.in_type_id, wh.int_type_id]);
+  // Only the receipt is planned; the package the goods were put in brings its route to the push once they are received.
+  assert.deepEqual(planTransferChains(pkg.db, wh.id, 'incoming', [{ product_id: 7, qty: 1 }])[0].map((s) => s.picking_type_id), [wh.in_type_id]);
+  const storedBy = (vals) => {
+    const po = confirmPurchase(pkg.db, [{ product_id: 7, qty: 1, price_unit: 10, tax: 0 }]);
+    const receipt = search(po.db, 'stock.picking').find((p) => p.purchase_id === po.id);
+    const packed = write(po.db, 'stock.picking', receipt.id, { move_ids: receipt.move_ids.map((m) => ({ ...m, quantity: 1, ...vals })) });
+    return search(run(packed, 'stock.picking', receipt.id, 'Validate'), 'stock.picking').filter((p) => p.move_orig_picking_id === receipt.id).map((p) => p.picking_type_id);
+  };
+  assert.deepEqual(storedBy({}), [wh.store_type_id]);
+  assert.deepEqual(storedBy({ result_package_id: pkg.id }), [wh.int_type_id]);
 });
 
 test('a chain the rules leave short of its destination takes the warehouse step path', () => {
