@@ -115,7 +115,7 @@ export function App() {
   if (route.app === 'print' && route.menu === 'followup') return <Suspense fallback={<Loading />}><FollowUpLetter partnerId={route.id} companyId={route.params.get('company') || undefined} at={route.params.get('at') || undefined} /></Suspense>;
   if (route.app === 'followup' && route.menu === 'send') return <Suspense fallback={<Loading />}><FollowUpWizard partnerId={route.id} companyId={route.params.get('company') || undefined} onClose={() => history.back()} /></Suspense>;
   if (['print', 'preview'].includes(route.app) && stockDocument(route.menu)) return <Suspense fallback={<Loading />}><StockPrint model={route.menu} id={route.id} report={route.params.get('report')} preview={route.app === 'preview'} /></Suspense>;
-  if (route.app === 'labels') return <Suspense fallback={<Loading />}><Labels key={route.menu} model={route.menu} params={route.params} /></Suspense>;
+  if (route.app === 'labels') return <Suspense fallback={<Loading />}><Labels key={`${route.menu}|${route.params.get('kind') ?? ''}|${route.params.get('next') ?? ''}`} model={route.menu} params={route.params} /></Suspense>;
   if (route.app === 'print') return <Suspense fallback={<Loading />}><PrintDoc model={route.menu} id={route.id} proforma={route.params.get('report') === 'proforma'} report={route.params.get('report') || null} /></Suspense>;
   if (route.app === 'preview') return <Suspense fallback={<Loading />}><PrintDoc model={route.menu} id={route.id} preview={true} proforma={route.params.get('report') === 'proforma'} report={route.params.get('report') || null} /></Suspense>;
   if (route.app === 'open') {
