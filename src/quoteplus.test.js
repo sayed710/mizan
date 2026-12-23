@@ -9,6 +9,7 @@ import { applyDiff, diffDb } from './sync.js';
 import { addDays, amounts, today } from './models/common.js';
 import { ecommerceModels } from './models/ecommerce.js';
 import { isBalanced } from './models/ledger.js';
+import { changeFormValue, newDefaults } from './views/formDefaults.js';
 import { addOption, applyTemplate, expireQuotes, payQuote, prepaymentAmount, quotePlusModels, signQuote } from './models/quoteplus.js';
 
 const definition = quotePlusModels['sale.order'];
@@ -325,4 +326,48 @@ test('a template without a company is offered in every company, a set one only i
     setActiveCompany(1);
     assert.deepEqual(names(), ['Everywhere']);
   } finally { setActiveCompany(null); }
+});
+
+test('template products are shared or of the template company, also when forged in a sync change', () => {
+  const branch = accountingCompany(seed());
+  const db = write(branch.db, 'product', 6, { company_id: branch.id });
+  const refused = /Template products must be shared or belong to the template company/;
+  for (const field of ['line_ids', 'option_ids']) {
+    for (const company_id of [1, null]) {
+      assert.throws(() => create(db, 'sale.order.template', { name: 'Foreign', company_id, [field]: [{ product_id: 6, qty: 1 }] }), refused);
+    }
+  }
+  const own = create(db, 'sale.order.template', { name: 'Own', company_id: branch.id, line_ids: [{ product_id: 6, qty: 1 }, { product_id: 1, qty: 1 }] });
+  assert.throws(() => write(own.db, 'sale.order.template', own.id, { company_id: null }), refused);
+  assert.throws(() => applyDiff(own.db, diffDb(own.db, forged(own.db, 'sale.order.template', own.id, { company_id: 1 })), { isAdmin: true }), refused);
+});
+
+test('a new template takes the validity and acceptance of its company, also when the company changes', () => {
+  const branch = accountingCompany(seed());
+  const first = write(branch.db, 'res.company', 1, { quotation_validity_days: 10 });
+  const db = write(first, 'res.company', branch.id, { quotation_validity_days: 45, portal_confirmation_sign: false, portal_confirmation_pay: true, prepayment_percent: 25 });
+  const settings = (r) => [r.number_of_days, r.require_signature, r.require_payment, r.prepayment_percent];
+
+  const made = create(db, 'sale.order.template', { name: 'Default' });
+  assert.equal(read(made.db, 'sale.order.template', made.id).number_of_days, 10);
+  const explicit = create(db, 'sale.order.template', { name: 'Explicit', number_of_days: 5 });
+  assert.equal(read(explicit.db, 'sale.order.template', explicit.id).number_of_days, 5);
+
+  const fresh = newDefaults(db, 'sale.order.template', {}, new URLSearchParams(), null);
+  assert.deepEqual(settings(fresh), [10, true, false, 0]);
+  const changes = changeFormValue('sale.order.template', fresh, {}, 'company_id', branch.id, db);
+  assert.deepEqual(settings({ ...fresh, ...changes }), [45, false, true, 25]);
+  // A saved template keeps its own terms.
+  const moved = write(made.db, 'sale.order.template', made.id, { company_id: branch.id });
+  assert.deepEqual(settings(read(moved, 'sale.order.template', made.id)), [10, true, false, 0]);
+});
+
+test('a quotation with only optional products can be saved as a template', () => {
+  const q = quote({ order_line: [], option_ids: [{ product_id: 6, qty: 1, price_unit: 5 }] });
+  const record = read(q.db, 'sale.order', q.id);
+  assert.equal(action('Save as Template').when(record), true);
+  assert.equal(action('Save as Template').when({ ...record, option_ids: [] }), false);
+  const saved = action('Save as Template').run(q.db, record);
+  const template = read(saved.db, 'sale.order.template', read(saved.db, 'sale.order', q.id).sale_order_template_id);
+  assert.deepEqual(template.option_ids.map((l) => l.product_id), [6]);
 });

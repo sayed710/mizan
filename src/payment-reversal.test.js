@@ -140,7 +140,7 @@ test('cash-basis discount reversal removes only the releases created by each all
 });
 
 test('reversing an order prepayment clears the stored payment state without undoing confirmation', () => {
-  const sale = create(seed(), 'sale.order', { partner_id: 1, require_payment: true, order_line: [{ product_id: 7, qty: 1, price_unit: 100, tax: 0 }] });
+  const sale = create(seed(), 'sale.order', { partner_id: 1, require_signature: false, require_payment: true, order_line: [{ product_id: 7, qty: 1, price_unit: 100, tax: 0 }] });
   const paid = portalPayQuote(sale.db, read(sale.db, 'sale.order', sale.id), { MIZAN_DEMO_PAYMENTS: '1', NODE_ENV: 'test' });
   const payment = search(paid, 'account.payment').find((p) => p.sale_id === sale.id);
   assert.equal(read(paid, 'sale.order', sale.id).payment_state, 'paid');

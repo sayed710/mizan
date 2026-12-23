@@ -1366,7 +1366,6 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
   );
 }
 
-/** Purchase settings kept on the company, as Odoo's res.config.settings shows them: approval levels and locking. */
 // Odoo Sales settings: what new quotations and templates ask of the customer, and how long they stay valid.
 function SalesSection({ company, readOnly, onWriteCompany }) {
   const disabled = readOnly || !company;
@@ -1399,6 +1398,7 @@ function SalesSection({ company, readOnly, onWriteCompany }) {
   );
 }
 
+/** Purchase settings kept on the company, as Odoo's res.config.settings shows them: approval levels and locking. */
 function PurchaseSection({ company, readOnly, onWriteCompany }) {
   const fields = models['res.company']?.fields ?? {};
   if (!fields.po_double_validation || !fields.po_lock) return null;

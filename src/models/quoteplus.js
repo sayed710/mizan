@@ -56,6 +56,20 @@ const templateLines = (label, extra = {}) => ({
 const settingsFor = (db, vals) => companySalesDefaults(db, vals?.company_id ?? getActiveCompany() ?? currentCompany(db));
 const acceptance = ({ require_signature, require_payment, prepayment_percent }) => ({ require_signature, require_payment, prepayment_percent });
 const validUntil = (days) => (days > 0 ? addDays(today(), days) : null);
+const templateSettings = (db, vals) => {
+  const settings = settingsFor(db, vals);
+  return { ...acceptance(settings), number_of_days: settings.validity_days };
+};
+// A template's products must be usable by every company that can use the template.
+function templateProductError(db, before, r) {
+  const key = (x) => JSON.stringify([x.company_id ?? null, x.line_ids, x.option_ids]);
+  if (before && key(before) === key(r)) return null;
+  const foreign = [...(r.line_ids ?? []), ...(r.option_ids ?? [])].some((l) => {
+    const company = read(db, 'product', l.product_id)?.company_id;
+    return company && company !== r.company_id;
+  });
+  return foreign ? 'Template products must be shared or belong to the template company' : null;
+}
 // A template without a company serves every company.
 const sameCompany = (template, r) => !template.company_id || template.company_id === (r?.company_id ?? 1);
 const acceptanceFields = {
@@ -213,9 +227,11 @@ export const quotePlusModels = {
       active: { type: 'boolean', label: 'Active' },
     },
     defaults: () => ({ number_of_days: 30, line_ids: [], option_ids: [], active: true, require_signature: false, require_payment: false, prepayment_percent: 0 }),
-    createDefaults: (db, vals) => acceptance(settingsFor(db, vals)),
+    createDefaults: templateSettings,
+    // A new template that changes company takes that company's settings.
+    onchange: (r, key, db) => (key === 'company_id' && r.id == null ? templateSettings(db, r) : {}),
     guard: (db, before, r) => !Number.isInteger(Number(r.number_of_days)) || Number(r.number_of_days) < 0 ? 'Validity must be a non-negative number of days'
-      : !Number.isFinite(Number(r.prepayment_percent)) || Number(r.prepayment_percent) < 0 || Number(r.prepayment_percent) > 100 ? 'Prepayment percentage must be between 0 and 100' : null,
+      : !Number.isFinite(Number(r.prepayment_percent)) || Number(r.prepayment_percent) < 0 || Number(r.prepayment_percent) > 100 ? 'Prepayment percentage must be between 0 and 100' : templateProductError(db, before, r),
     list: ['name', 'number_of_days', 'require_signature', 'require_payment', 'company_id', 'active'],
     kanban: { title: 'name', lines: ['number_of_days'] },
     form: {
@@ -296,7 +312,7 @@ export const quotePlusModels = {
             if (!id) throw new Error('Choose a quotation template');
             return { db: applyTemplate(db, r.id, Number(id)) };
           } },
-        { label: 'Save as Template', when: (r) => editable(r) && !!r.order_line?.length,
+        { label: 'Save as Template', when: (r) => editable(r) && !!(r.order_line?.length || r.option_ids?.length),
           run: (db, r) => {
             const saved = saveAsTemplate(db, r.id);
             return { db: saved.db, go: `#/sales/quote-templates/${saved.id}` };
