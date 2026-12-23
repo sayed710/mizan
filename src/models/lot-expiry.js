@@ -4,6 +4,7 @@ import { getActiveCompany, read, write } from '../orm.js';
 import { inventoryFeature } from './inventory-features.js';
 import { addDays, dayOf, today } from './common.js';
 import { pastRemoval, productExpiryOn } from './location-strategy.js';
+import { toCustomer } from './return-chain.js';
 import { getLotReceiptDate, logisticsModels, withLotReceiptDate } from './logistics.js';
 import { physicalInventoryModels } from './physical-inventory.js';
 import { pickingTypeModels } from './picking-type.js';
@@ -42,7 +43,7 @@ function lastDeliveryPartnerId(db, lot) {
   if (!lot?.id) return null;
   const company = lot.company_id ?? 1;
   const deliveries = (db.records['stock.picking'] ?? [])
-    .filter((p) => p.state === 'done' && p.picking_type === 'outgoing' && !p.return_of && (p.company_id ?? 1) === company)
+    .filter((p) => p.state === 'done' && toCustomer(db, p) && (p.company_id ?? 1) === company)
     .filter((p) => (p.move_ids ?? []).some((m) => lotMatchesLine(lot, m)))
     .sort((a, b) => (a.date_done ?? '').localeCompare(b.date_done ?? '') || a.id - b.id);
   return deliveries.at(-1)?.partner_id ?? null;

@@ -5,11 +5,13 @@ import { t } from '../i18n.js';
 import { display, formatDate } from '../ui.jsx';
 import { BarcodeSvg } from './BarcodeSvg.jsx';
 import { code128 } from '../code128.js';
+import { PICKING_DISPLAY_STATES, pickingDisplayState } from '../models/picking.js';
 import { addressLines, documentCompany } from '../models/company.js';
 import { batchOperations, deliverySlip, packageContents, pickingOperations, returnSlip, stockDocument } from '../models/stock-print.js';
 
 const RETURN_COMMAND = 'OBTRETU'; // scanning it opens the return of the transfer scanned before it
-const STATES = { draft: 'Draft', waiting: 'Waiting', ready: 'Ready', done: 'Done', cancel: 'Cancelled' };
+const STATES = Object.fromEntries(PICKING_DISPLAY_STATES);
+const stateLabel = (db, p) => t(STATES[pickingDisplayState(db, p)] ?? p.state);
 
 function Barcode({ value, height = 44, text = false }) {
   if (!code128(value)) return text ? <span>{value}</span> : null;
@@ -121,7 +123,7 @@ function Operations({ db, picking, company }) {
   return (
     <Paper company={company} contact={ops.contact}>
       <Heading barcode title={ops.title} name={picking.name} info={[
-        ['Order', picking.origin], ['Warehouse', ops.warehouse], ['Status', t(STATES[picking.state] ?? picking.state)],
+        ['Order', picking.origin], ['Warehouse', ops.warehouse], ['Status', stateLabel(db, picking)],
         done ? ['Done Date', picking.date_done && formatDate(picking.date_done)] : ['Scheduled Date', picking.scheduled_date && formatDate(picking.scheduled_date)],
       ]} />
       {ops.products.length ? (
@@ -188,7 +190,7 @@ function BatchTransfer({ db, batch, company }) {
         <Heading barcode title="Summary:" name={batch.name} info={info} />
         <table className="paper-lines">
           <thead><tr><th>{t('Transfer')}</th><th>{t('Barcode')}</th><th>{t('Status')}</th><th>{t('Scheduled Date')}</th></tr></thead>
-          <tbody>{data.pickings.map((p) => <tr key={p.id}><td><bdi>{p.name}</bdi></td><td><Barcode value={p.name} /></td><td>{t(STATES[p.state] ?? p.state)}</td><td>{p.scheduled_date ? formatDate(p.scheduled_date) : ''}</td></tr>)}</tbody>
+          <tbody>{data.pickings.map((p) => <tr key={p.id}><td><bdi>{p.name}</bdi></td><td><Barcode value={p.name} /></td><td>{stateLabel(db, p)}</td><td>{p.scheduled_date ? formatDate(p.scheduled_date) : ''}</td></tr>)}</tbody>
         </table>
       </Paper>
       <Paper company={company}>

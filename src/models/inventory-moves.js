@@ -2,7 +2,7 @@
 import { getActiveCompany } from '../orm.js';
 import { dayOf, today } from './common.js';
 import { pastRemoval, productExpiryOn } from './location-strategy.js';
-import { heldQty, quantReservationMap } from './picking.js';
+import { heldQty, pickingDisplayState, quantReservationMap } from './picking.js';
 import { categoryPath } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
 import { uomForLegacy } from './uom.js';
@@ -14,6 +14,7 @@ const isAppliedCount = (p) => p.origin === 'Physical Inventory' && p.state === '
 
 export const MOVE_STATUS_LABELS = {
   draft: 'Draft',
+  waiting_another: 'Waiting Another Move',
   waiting: 'Waiting',
   ready: 'Ready',
   done: 'Done',
@@ -103,7 +104,8 @@ function matchesMoveFilters(row, opts) {
   if (opts.statuses?.length) {
     const allowed = new Set();
     for (const s of opts.statuses) {
-      if (s === 'todo') { allowed.add('waiting'); allowed.add('ready'); }
+      if (s === 'todo') { allowed.add('waiting_another'); allowed.add('waiting'); allowed.add('ready'); }
+      else if (s === 'waiting') { allowed.add('waiting_another'); allowed.add('waiting'); }
       else allowed.add(s);
     }
     if (!allowed.has(row.status)) return false;
@@ -130,6 +132,10 @@ function buildMoveRow(p, line, lineIndex, ctx) {
   const fromId = line.location_id ?? p.location_id ?? null;
   const toId = lineDestination(p, line);
   const lot = line.lot_id ? lotById.get(line.lot_id) : (line.lot_name ? lotByName.get(`${product.id}|${line.lot_name}`) : null);
+  // A waiting line shows Odoo's "Waiting Another Move" while an earlier operation must bring its goods.
+  // Once per transfer: every line of it shares the transfer's status.
+  let status = ctx.statusOf.get(p.id);
+  if (status === undefined) ctx.statusOf.set(p.id, (status = pickingDisplayState(db, p)));
   return {
     id: `${p.id}:${lineIndex}`,
     pickingId: p.id,
@@ -151,8 +157,8 @@ function buildMoveRow(p, line, lineIndex, ctx) {
     partnerName: p.partner_id ? (partners.get(p.partner_id)?.name ?? '') : '',
     qty: isDone ? doneQty(line) : (Number(line.qty) || 0),
     uomName: uomNameFor(db, product, uoms),
-    status: p.state || 'draft',
-    statusLabel: MOVE_STATUS_LABELS[p.state] ?? p.state ?? '',
+    status,
+    statusLabel: MOVE_STATUS_LABELS[status] ?? status,
     kind: moveKind(p, locById.get(fromId), locById.get(toId), scrapIds),
   };
 }
@@ -162,7 +168,7 @@ export function movesHistory(db, options = {}) {
   const company = activeCompany(db, options.companyId);
   const { byId: locById, labelOf: locLabel } = buildLocationLabelMap(db);
   const scrapIds = buildScrapPickingIds(db, company, locById);
-  const ctx = { db, locById, locLabel, scrapIds, ...buildLookups(db, company) };
+  const ctx = { db, locById, locLabel, scrapIds, statusOf: new Map(), ...buildLookups(db, company) };
   const rows = [];
 
   for (const p of db.records['stock.picking'] ?? []) {

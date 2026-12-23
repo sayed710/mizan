@@ -66,7 +66,7 @@ test('returning stock units takes back the matching amount of a line sold in doz
   assert.equal(delivered(press(ret.db, 'stock.picking', ret.id, 'Validate').db, so.id), 1);
 });
 
-test('the rest of a partly validated return is still a return, and a return cannot itself be returned', () => {
+test('the rest of a partly validated return is still a return, and a return is itself returned within what it moved', () => {
   const { db, so, picking } = confirmedSale(10);
   const done = press(db, 'stock.picking', picking, 'Validate').db;
   const ret = returnOf(done, picking, 10);
@@ -76,7 +76,11 @@ test('the rest of a partly validated return is still a return, and a return cann
   const backorder = search(first, 'stock.picking').find((p) => p.backorder_id === ret.id);
   assert.equal(backorder.return_of, picking);
   assert.equal(delivered(press(first, 'stock.picking', backorder.id, 'Validate').db, so), 0);
-  assert.throws(() => press(first, 'stock.picking', ret.id, 'Return'), /cannot be returned/);
+  // Odoo 20 returns a return like any done transfer: the return of the return ships its 4 units to the customer again.
+  const again = returnOf(first, ret.id);
+  assert.deepEqual(read(again.db, 'stock.picking', again.id).move_ids.map((l) => l.qty), [4]);
+  assert.equal(read(again.db, 'stock.picking', again.id).picking_type, 'outgoing');
+  assert.equal(delivered(press(again.db, 'stock.picking', again.id, 'Validate').db, so), 10);
 });
 
 test('returns go back to the order line they were delivered from, and the next return offers the lot still out', () => {

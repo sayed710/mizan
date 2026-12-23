@@ -10,6 +10,7 @@ import {
   CORRECTABLE_TYPES, checkChangesAllowed, checkTransferEligible, lotNameOf, updateNextSteps, updateOrderQuantities,
 } from './picking-correct-done-checks.js';
 import { productProperty } from './productconfig-helpers.js';
+import { rootPickingType } from './return-chain.js';
 import { lineDestination } from './putaway.js';
 import { transferQuants } from './quant.js';
 import { moveStock } from './sales.js';
@@ -85,8 +86,7 @@ function stockLineFor(db, picking, move, qty, compId, sign) {
 }
 
 function counterpartRoleFor(db, picking, p, compId) {
-  const original = picking.return_of ? read(db, 'stock.picking', picking.return_of) : null;
-  const customerSide = (picking.picking_type === 'outgoing' && !picking.return_of) || original?.picking_type === 'outgoing';
+  const customerSide = rootPickingType(db, picking) === 'outgoing';
   const hasOutput = Boolean(productProperty(db, p, 'property_stock_account_output_categ_id', compId));
   const anglo = Boolean(read(db, 'res.company', compId)?.anglo_saxon_accounting);
   return customerSide ? (hasOutput || anglo ? 'output' : 'cogs') : 'input';
