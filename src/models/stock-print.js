@@ -6,7 +6,7 @@ import { locationCompleteName } from './location-fields.js';
 import { lineNote } from './product-inventory-info.js';
 import { effectivePickingType, transferWarehouse } from './stock-location.js';
 import { stockUomId } from './uom.js';
-import { shownQty } from './line-unit.js';
+import { lineUnitId, shownQty } from './line-unit.js';
 import { resolvePrintPackageNames } from './package-move.js';
 import { packageSubtreeIds, packageSubtreeQuants, plannedPackageChain } from './package-tree.js';
 import { transferPackageIds } from './package-ops.js';
@@ -46,8 +46,6 @@ export function stockDocuments(model, report) {
   const asked = String(report ?? '').split(',').map((r) => r.trim()).filter((r) => known.includes(r));
   return asked.length ? [...new Set(asked)] : [known[0]];
 }
-
-const lineUnitId = (db, l) => l?.unit_id || stockUomId(db, l?.product_id ? read(db, 'product', l.product_id) : null);
 
 function applyDisplayUnit(db, row, fields) {
   const { _unitId, _mixedUnits, ...rest } = row;
