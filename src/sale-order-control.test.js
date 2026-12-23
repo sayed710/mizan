@@ -44,3 +44,41 @@ test('W11: only draft or cancelled orders are deleted', () => {
   const quoted = order(seed());
   assert.ok(!read(sync(quoted.db, unlink(quoted.db, 'sale.order', [quoted.id])), 'sale.order', quoted.id));
 });
+
+const taxedQuote = () => {
+  const made = create(seed(), 'account.tax', { name: 'VAT 14 test', amount: 14, amount_type: 'percent', type_tax_use: 'sale' });
+  const line = models['sale.order'].fields.order_line.onchange({ product_id: 7, qty: 2, price_unit: 100, tax_ids: [made.id] }, 'tax_ids', made.db, { company_id: 1 });
+  return { ...create(made.db, 'sale.order', { partner_id: 3, order_line: [line] }), taxId: made.id };
+};
+const lines = (patch) => (o) => ({ order_line: o.order_line.map((l) => ({ ...l, ...patch })) });
+const noTax = { tax: 0, tax_id: null, tax_name: '', tax_breakdown: null, invoice_repartition_line_ids: [], refund_repartition_line_ids: [] };
+
+test('W4: hidden money fields of a confirmed order cannot be changed by a client', () => {
+  const quoted = taxedQuote();
+  const db = press(quoted.db, quoted.id, 'Confirm');
+  const tamper = (patch) => () => sync(db, forge(db, 'sale.order', quoted.id, patch));
+  assert.throws(tamper(lines(noTax)), /cannot change/);
+  for (const patch of [{ currency_id: 2 }, { fiscal_position_id: 1 }, { loyalty_uses: [{ programId: 1, spent: 5 }] }, { amount_paid: 500 }, { payment_state: 'paid' }]) {
+    assert.throws(tamper(patch), /cannot change/, JSON.stringify(patch));
+  }
+  assert.throws(tamper(lines({ qty_invoiced: 2 })), /follows its invoices/);
+  // The invoicing fields an administrator's Create Invoice writes are not a forgery.
+  const billed = press(db, quoted.id, 'Create Invoice', { method: 'regular' });
+  const saved = sync(db, billed, { author: 'boss', isAdmin: false });
+  assert.equal(read(saved, 'sale.order', quoted.id).order_line[0].qty_invoiced, 2);
+  assert.throws(() => sync(saved, forge(saved, 'sale.order', quoted.id, lines({ qty_invoiced: 0 }))), /follows its invoices/);
+});
+
+test('W4: a quotation tax snapshot must be the one of its taxes', () => {
+  const quoted = taxedQuote();
+  for (const patch of [noTax, { tax: 0 }, { tax_breakdown: null, tax: 1, tax_name: 'x' }, { tax_ids: [], tax_id: null, tax: 14, tax_include: true }]) {
+    assert.throws(() => sync(quoted.db, forge(quoted.db, 'sale.order', quoted.id, lines(patch))), /do not match/, JSON.stringify(patch));
+  }
+  // Removing the taxes, choosing them again and editing other fields all sync.
+  const bare = sync(quoted.db, forge(quoted.db, 'sale.order', quoted.id, lines({ tax_ids: [], tax_id: null, ...noTax, tax_breakdown: [] })));
+  assert.equal(read(bare, 'sale.order', quoted.id).amount_tax ?? 0, 0);
+  const picked = models['sale.order'].fields.order_line.onchange({ ...read(bare, 'sale.order', quoted.id).order_line[0], tax_ids: [quoted.taxId] }, 'tax_ids', bare, { company_id: 1 });
+  assert.ok(sync(bare, forge(bare, 'sale.order', quoted.id, { order_line: [picked] })));
+  const product = models['sale.order'].fields.order_line.onchange({ product_id: 1, qty: 1 }, 'product_id', quoted.db, { company_id: 1 });
+  assert.ok(sync(quoted.db, forge(quoted.db, 'sale.order', quoted.id, (o) => ({ order_line: [...o.order_line, product] }))));
+});

@@ -1,15 +1,21 @@
 // Sales order control, as Odoo's sale app has it. The server checks every change from the records alone (sync.js passes
 // `ctx`; local writes do not), so a modified client cannot skip what the buttons do.
 import { read } from '../orm.js';
+import { lineTaxSnapshots } from './purchase-order-control.js';
+import { isSectionOrNote, resolveLineTaxes, taxBreakdown, taxSnapshot } from './taxes.js';
 import { lineToStockQty } from './uom.js';
 
 const confirmed = (state) => state === 'sale' || state === 'done';
+const settled = (state) => confirmed(state) || state === 'cancel';
 /** Odoo's action_quotation_sent, action_confirm, action_cancel and action_draft. */
 const NEXT = { draft: ['sent', 'sale', 'cancel'], sent: ['draft', 'sale', 'cancel'], sale: ['cancel'], done: ['cancel'], cancel: ['draft'] };
 
 const TRANSITION_ERROR = 'This status change is not allowed for a sales order';
 const NO_DELIVERY_ERROR = 'Confirm this order with its Confirm button: its goods have no delivery.';
 const DELETE_ERROR = 'You can not delete a sent quotation or a confirmed sales order. You must first cancel it.';
+const SETTLED_ERROR = 'The company, currency, fiscal position, warehouse, taxes, loyalty rewards and payments of a confirmed or cancelled sales order cannot change';
+const INVOICED_ERROR = 'The invoiced quantity of an order line follows its invoices';
+const TAX_ERROR = 'The taxes of an order line do not match the taxes chosen on it';
 
 /**
  * Whether goods still to be delivered have no new delivery or dropship order covering them: what Confirm makes in the
@@ -47,10 +53,82 @@ function transitionError(db, before, r, ctx) {
   return null;
 }
 
+const stable = (value) => JSON.stringify(value, (key, item) => (item && typeof item === 'object' && !Array.isArray(item)
+  ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item));
+const taxIdsOf = (l) => (l.tax_ids?.length ? l.tax_ids : l.tax_id != null ? [l.tax_id] : []).map(Number);
+/** What totals and postings read from a line's tax snapshot: its component taxes and its own rate. */
+const readTaxes = (l) => stable([resolveLineTaxes(l).map((t) => resolveLineTaxes({ ...t, tax_breakdown: null })), resolveLineTaxes({ ...l, tax_breakdown: null })]);
+/** A line without a chosen tax may carry only a plain percentage (shipping, marketplace and reward lines). */
+const plainRate = (l) => !l.tax_breakdown?.length && resolveLineTaxes(l).every((t) => t.tax_id == null && t.tax_type === 'percent' && t.tax >= 0
+  && !t.tax_include && !t.tax_cash_basis && !t.tax_is_withholding && t.tax_group_id == null && !t.invoice_repartition_line_ids.length && !t.refund_repartition_line_ids.length);
+
+/** A line that carries only its tax and rate, as imports and older records do, is compared on what sets its amount. */
+const bare = (l) => !l.tax_breakdown?.length && !l.tax_name && !l.invoice_repartition_line_ids?.length && !l.refund_repartition_line_ids?.length;
+const amountTaxes = (l) => stable(resolveLineTaxes(l).map((t) => [t.tax_id, t.tax, t.tax_type, t.tax_include, t.tax_cash_basis, t.tax_is_withholding]));
+
+/** The snapshots the server itself would take of the taxes `ids`, as picking a product or taxes does. */
+function serverTaxes(db, r, ids) {
+  const tax = read(db, 'account.tax', ids[0]);
+  if (!tax) return [];
+  const company = r.company_id ?? 1;
+  const own = taxSnapshot(tax, db, null, company);
+  const several = { ...own, tax_breakdown: taxBreakdown(db, ids, null, company) };
+  return ids.length > 1 ? [several] : [several, own, taxSnapshot(tax, db, r.fiscal_position_id, company)];
+}
+
+/** A new or changed line whose tax snapshot is neither one already stored for those taxes nor what they give now. */
+function forgedTaxes(db, originalDb, before, r) {
+  const linesOf = (o) => [...(o?.order_line ?? []), ...(o?.option_ids ?? [])].filter((l) => !isSectionOrNote(l));
+  const keyOf = (l) => stable([taxIdsOf(l), readTaxes(l)]);
+  const own = new Set(linesOf(before).map(keyOf));
+  let stored = null;
+  return linesOf(r).some((l) => {
+    const key = keyOf(l);
+    if (own.has(key)) return false;
+    const ids = taxIdsOf(l);
+    const like = ids.length === 1 && bare(l) ? amountTaxes : readTaxes;
+    if (ids.length ? serverTaxes(db, r, ids).some((s) => like(s) === like(l)) : plainRate(l)) return false;
+    // A copy of an earlier order, or a template priced before the tax changed, keeps what was stored then.
+    stored ??= new Set((originalDb.records['sale.order'] ?? []).flatMap(linesOf).map(keyOf));
+    return !stored.has(key);
+  });
+}
+
+/** Whether this change creates, edits or deletes a record of `model` linked to the order (by `sale_id`). */
+function touched(db, ctx, model, id) {
+  const linked = (from) => (from.records[model] ?? []).filter((x) => x.sale_id === id);
+  const before = linked(ctx.originalDb ?? db);
+  const after = linked(db);
+  return before.length !== after.length || before.some((x) => ctx.deleting?.[model]?.includes(x.id))
+    || after.some((x) => stable(x) !== stable(before.find((y) => y.id === x.id)));
+}
+
+const spentOnly = (uses) => stable((uses ?? []).map((u) => Object.fromEntries(Object.entries(u).filter(([k]) => !k.startsWith('consumed_')))));
+
+/**
+ * The hidden money fields of an order: a salesperson's client may not change them once it is confirmed (or cancelled, as
+ * Set to Quotation keeps them), and a quotation's tax snapshot must be the one of its taxes.
+ */
+function moneyError(db, before, r, ctx) {
+  // Invoiced quantities follow the order's invoices, which only a change to one of them moves.
+  const lineKey = (l, i) => (settled(before?.state) ? i : l.sale_line_key ?? `#${i}`);
+  const invoiced = new Map((before?.order_line ?? []).map((l, i) => [lineKey(l, i), Number(l.qty_invoiced) || 0]));
+  if ((r.order_line ?? []).some((l, i) => (Number(l.qty_invoiced) || 0) !== (invoiced.get(lineKey(l, i)) ?? 0)) && !touched(db, ctx, 'account.move', r.id)) return INVOICED_ERROR;
+  if (!settled(before?.state)) return forgedTaxes(db, ctx.originalDb ?? db, before, r) ? TAX_ERROR : null;
+  const changed = (field, empty = null) => stable(before[field] ?? empty) !== stable(r[field] ?? empty);
+  // Cancel gives the rewards back, which removes only what confirming recorded on them.
+  const loyalty = r.state === 'cancel' && before.state !== 'cancel' ? spentOnly(before.loyalty_uses) !== spentOnly(r.loyalty_uses) : changed('loyalty_uses', []);
+  if (changed('company_id', 1) || changed('currency_id') || changed('fiscal_position_id') || changed('warehouse_id') || loyalty) return SETTLED_ERROR;
+  if (stable(lineTaxSnapshots(before.order_line)) !== stable(lineTaxSnapshots((r.order_line ?? []).slice(0, before.order_line?.length ?? 0)))) return SETTLED_ERROR;
+  // Reversing a payment of the order updates what the order shows as paid.
+  return (changed('amount_paid', 0) || changed('payment_state')) && !touched(db, ctx, 'account.payment', r.id) ? SETTLED_ERROR : null;
+}
+
 export function extendSaleOrderControl(base) {
   return {
     ...base,
-    guard: (db, before, r, ctx, vals) => base.guard?.(db, before, r, ctx, vals) ?? (ctx ? transitionError(db, before, r, ctx) : null),
+    guard: (db, before, r, ctx, vals) => base.guard?.(db, before, r, ctx, vals)
+      ?? (ctx ? transitionError(db, before, r, ctx) ?? (ctx.isAdmin === false ? moneyError(db, before, r, ctx) : null) : null),
     // Odoo _unlink_except_draft_or_cancel.
     protectDelete: (db, r, ...rest) => base.protectDelete?.(db, r, ...rest) ?? (['draft', 'cancel'].includes(r.state ?? 'draft') ? null : DELETE_ERROR),
   };

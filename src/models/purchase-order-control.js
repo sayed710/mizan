@@ -49,7 +49,7 @@ const AUTO_LOCK_ERROR = 'This company locks purchase orders when they are confir
 const confirmed = (state) => state === 'purchase';
 /** Line fields that snapshot the chosen taxes: hidden on the form, so the generic lock does not compare them. */
 const taxSnapshotField = (k) => k.startsWith('tax') || k.endsWith('_repartition_line_ids');
-const taxSnapshot = (lines) => (lines ?? []).map((l) => Object.fromEntries(Object.keys(l ?? {}).filter(taxSnapshotField).sort().map((k) => [k, l[k] ?? null])));
+export const lineTaxSnapshots = (lines) => (lines ?? []).map((l) => Object.fromEntries(Object.keys(l ?? {}).filter(taxSnapshotField).sort().map((k) => [k, l[k] ?? null])));
 
 /** Whether received goods were not all returned: by the done transfers, as the line quantities a client sends could be lowered. */
 function holdsReceivedGoods(db, r, pickings) {
@@ -187,7 +187,7 @@ export const purchaseOrderControlModels = {
         if (['purchase', 'cancel'].includes(before.state) && (r.currency_id ?? null) !== (before.currency_id ?? null)) return CURRENCY_ERROR;
         // Mizan keeps a confirmed order's lines as approved and received; their hidden tax snapshot is part of them. Lines a bill
         // adds after them (purchase-bill-link.js) bring their own.
-        if (['purchase', 'cancel'].includes(before.state) && JSON.stringify(taxSnapshot(before.order_line)) !== JSON.stringify(taxSnapshot((r.order_line ?? []).slice(0, (before.order_line ?? []).length)))) return TAXES_ERROR;
+        if (['purchase', 'cancel'].includes(before.state) && JSON.stringify(lineTaxSnapshots(before.order_line)) !== JSON.stringify(lineTaxSnapshots((r.order_line ?? []).slice(0, (before.order_line ?? []).length)))) return TAXES_ERROR;
         return transitionError(db, before, r);
       },
       // A confirmation also sends the vendor, lines and agreement it was checked against (and whose ordered quantities

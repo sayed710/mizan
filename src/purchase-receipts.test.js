@@ -421,7 +421,7 @@ test("an inter-company quote plans its lines on the buying company's vendor line
   const start = db = create(db, 'product.supplierinfo', { partner_id: seller, product_id: 2, price: 30, min_qty: 1, delay: 9, company_id: 1 }).db;
   const quote = (base) => {
     const sale = create(base, 'sale.order', { company_id: 1, partner_id: read(base, 'res.company', 2).partner_id, order_line: [{ product_id: 2, qty: 3, price_unit: 42, tax: 0 }] });
-    const after = interCompanyRules(write(sale.db, 'sale.order', sale.id, { state: 'sale' }), sale.id);
+    const after = run(sale.db, 'sale.order', sale.id, 'Confirm'); // confirmed by its button: a state written by hand has no delivery
     return { db: after, po: read(after, 'purchase.order', read(after, 'sale.order', sale.id).auto_purchase_id) };
   };
   let { po } = quote(db);
