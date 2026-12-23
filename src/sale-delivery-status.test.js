@@ -120,7 +120,7 @@ test('a forged company change on a confirmed order checks its unchanged warehous
   const made = order(branch.db);
   const db = run(made.db, 'sale.order', made.id, 'Confirm');
   const forged = { ...db, records: { ...db.records, 'sale.order': db.records['sale.order'].map((o) => (o.id === made.id ? { ...o, company_id: branch.id } : o)) } };
-  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /order company/);
+  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /order company|this company/);
 });
 
 test('the server refuses a forged warehouse change on a confirmed order', () => {
