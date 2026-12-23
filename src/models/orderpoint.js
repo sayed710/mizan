@@ -82,6 +82,7 @@ export function manufactureOrderpoint(db, op, prod, qty, { date = null } = {}) {
     company_id: op.company_id ?? 1,
     ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
     ...(date ? { date_start: addDays(date, -(Number(bom.produce_delay) || 0)), date_deadline: date } : {}),
+    ...(op.move_dest_picking_id ? { move_dest_picking_id: op.move_dest_picking_id } : {}),
   });
 }
 
@@ -111,7 +112,7 @@ export const datedBuyRule = (op, { supply }) => ({ ...op, supply_date: supply })
 /**
  * A buy or manufacture rule reached through make-to-order pulls (Odoo: the pull rule's move asks its source for the
  * goods, and the rule found there buys or manufactures): the transfers into the reordering rule's location, waiting
- * for the order, with the purchase line linked to the first of them, then the purchase or manufacturing order.
+ * for the order, with the purchase line or manufacturing order linked to the first of them, then the purchase or manufacturing order.
  * Returns { db, id } (id: the order made or extended), the database unchanged with id null when there is no vendor to
  * buy from, or null when the chain has no transfers (a buy or manufacture rule into the location itself). `at` dates
  * the transfers, `buyAt` the purchase, `date` the manufacturing order; `dates` (orderpointDates) gives the purchase
@@ -122,8 +123,9 @@ export function supplyThroughPulls(db, op, prod, supply, qty, at, { date = null,
   const known = new Set((db.records['stock.picking'] ?? []).map((p) => p.id));
   const pulled = pullOrderpoint(db, op, supply.chain, qty, at, { supplied: true });
   const firstId = (pulled.records['stock.picking'] ?? []).map((p) => p.id).filter((id) => !known.has(id)).sort((a, b) => a - b)[0] ?? null;
-  if (supply.kind === 'manufacture') return manufactureOrderpoint(pulled, op, prod, qty, { date });
-  const bought = buyOrderpointOrder(pulled, { ...(dates ? datedBuyRule(op, dates) : op), move_dest_picking_id: firstId }, prod, qty, buyAt);
+  const linked = { ...op, move_dest_picking_id: firstId };
+  if (supply.kind === 'manufacture') return manufactureOrderpoint(pulled, linked, prod, qty, { date });
+  const bought = buyOrderpointOrder(pulled, dates ? datedBuyRule(linked, dates) : linked, prod, qty, buyAt);
   return bought.orderId ? { db: bought.db, id: bought.orderId } : { db, id: null };
 }
 
