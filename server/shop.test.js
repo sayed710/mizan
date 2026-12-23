@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { read, search, write } from '../src/orm.js';
+import { create, read, search, write } from '../src/orm.js';
 import { seed } from '../src/seed.js';
 import { demoPaymentsAllowed, publicCart, publicOrder, publicOrderStatus, publicSite } from './api.js';
 
@@ -111,4 +111,17 @@ test('goods beyond the stock on hand and archived products are refused', () => {
   assert.match(checkout(db, { lines: [{ product_id: 1, qty: stock + 1 }] }).body.error, /in stock/);
   const archived = write(db, 'product', 1, { active: false });
   assert.match(checkout(archived).body.error, /not available online/);
+});
+
+test('the website offers and accepts only shared pricelists and its own company\'s, in sequence', () => {
+  const list = (db, name, vals) => create(db, 'product.pricelist', { name, selectable: true, items: [{ product_id: null, min_qty: 0, compute_price: 'fixed', fixed_price: 1 }], ...vals });
+  const theirs = list(seed(), 'Theirs', { company_id: 2 });
+  const last = list(theirs.db, 'Last', { company_id: 1, sequence: 90 });
+  const first = list(last.db, 'First', { sequence: 1 });
+  const names = publicSite(first.db).pricelists.map((p) => p.name);
+  assert.ok(!names.includes('Theirs'));
+  assert.deepEqual([names[0], names.at(-1)], ['First', 'Last']);
+  const untaxed = (pricelist) => publicCart(first.db, { lines: [{ product_id: 4, qty: 1 }], pricelist }).body.untaxed;
+  assert.equal(untaxed(theirs.id), untaxed(null));
+  assert.equal(untaxed(first.id), 1);
 });
