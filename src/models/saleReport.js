@@ -5,6 +5,7 @@ import { read } from '../orm.js';
 import { addDays, commercialPartnerId, monthFilters, today } from './common.js';
 import { companyCurrencyRecord, documentCurrency, roundCurrency } from '../money.js';
 import { conversionRate } from './currency.js';
+import { invoiceConversionDate, invoiceCurrencyRate } from './ledger.js';
 import { computeLineTaxes, isSectionOrNote } from './taxes.js';
 import { qtyToInvoice } from './sales.js';
 import { consolidation, uomRatio } from './purchaseReport.js';
@@ -23,26 +24,48 @@ function rateOrNull(db, from, to, date, companyId) {
  * Untaxed amount the posted invoices (less credit notes) hold per order line, in the order's currency, keyed by
  * line index; key -1 is the down payments, which Mizan keeps on invoices only. NaN marks a missing rate.
  */
-function invoicedByLine(db, order, moves, orderCurrency, companyId) {
-  const lines = order.order_line ?? [];
+function invoicedByLine(db, order, moves, orderCurrency, ownCurrency, companyId) {
   const amounts = new Map();
+  if (!moves.length) return amounts;
+  const add = (map, key, amount) => map.set(key, (map.get(key) ?? 0) + amount);
+  const units = (line) => number(line.qty) * uomRatio(db, line.uom_id, read(db, 'product', line.product_id)?.uom_id);
+  const lines = order.order_line ?? [];
+  const byKey = new Map(lines.flatMap((l, i) => (l.sale_line_key ? [[l.sale_line_key, i]] : [])));
+  const linkedQty = new Map();
+  const unlinked = new Map();
   for (const move of moves) {
-    let currency = null;
-    try { currency = documentCurrency(db, move); } catch { /* the amount is unavailable */ }
-    const rate = rateOrNull(db, currency, orderCurrency, move.invoice_date ?? move.date ?? today(), companyId);
-    const refund = move.move_type === 'out_refund';
+    let currency = null, rate = null;
+    try {
+      currency = documentCurrency(db, move);
+      // Through the company currency at the invoice's own rate, which may be typed by hand.
+      rate = currency?.id === orderCurrency?.id ? 1
+        : rateOrNull(db, ownCurrency, orderCurrency, invoiceConversionDate(move), companyId) / invoiceCurrencyRate(db, move);
+    } catch { /* the amount is unavailable */ }
+    const sign = move.move_type === 'out_refund' ? -1 : 1;
     for (const line of move.invoice_line_ids ?? []) {
       if (isSectionOrNote(line)) continue;
-      let at = -1;
-      if (!line.down_payment_key) {
-        // Lines invoiced before sale_line_key existed are matched by product, as invoiced quantities are.
-        if (line.sale_line_key) at = lines.findIndex((l) => l.sale_line_key === line.sale_line_key);
-        else if (line.product_id) at = lines.findIndex((l) => l.product_id === line.product_id);
-        if (at < 0) continue;
+      const at = line.down_payment_key ? -1 : byKey.get(line.sale_line_key);
+      const amount = rate > 0 ? sign * computeLineTaxes(line, { currency, side: sign < 0 ? 'refund' : 'invoice' }).untaxed * rate : NaN;
+      if (at !== undefined) {
+        add(amounts, at, amount);
+        if (at >= 0) add(linkedQty, at, sign * units(line));
+      } else if (!line.sale_line_key && line.product_id) {
+        const group = unlinked.get(line.product_id) ?? { amount: 0, qty: 0 };
+        unlinked.set(line.product_id, { amount: group.amount + amount, qty: group.qty + sign * units(line) });
       }
-      const untaxed = computeLineTaxes(line, { currency, side: refund ? 'refund' : 'invoice' }).untaxed;
-      amounts.set(at, (amounts.get(at) ?? 0) + (rate > 0 ? (refund ? -untaxed : untaxed) * rate : NaN));
     }
+  }
+  // Lines invoiced before sale_line_key existed fill the product's order lines in order, as invoiced quantities do.
+  for (const [productId, { amount, qty }] of unlinked) {
+    const own = lines.flatMap((l, i) => (l.product_id === productId && !l.is_downpayment ? [i] : []));
+    let left = qty;
+    own.forEach((i, n) => {
+      const last = n === own.length - 1;
+      const take = last ? left : Math.min(left, Math.max(0, units(lines[i]) - (linkedQty.get(i) ?? 0)));
+      left -= take;
+      const share = qty > 0 ? take / qty : Number(last);
+      if (share) add(amounts, i, amount * share);
+    });
   }
   return amounts;
 }
@@ -113,7 +136,7 @@ export function saleReportLines(db) {
       pricelist_id: order.pricelist_id ?? null,
       currency_id: reportCurrency?.id ?? null,
     };
-    const invoiced = invoicedByLine(db, order, movesByOrder.get(order.id) ?? [], orderCurrency, companyId);
+    const invoiced = invoicedByLine(db, order, movesByOrder.get(order.id) ?? [], orderCurrency, ownCurrency, companyId);
 
     (order.order_line ?? []).forEach((line, index) => {
       if (isSectionOrNote(line)) return;
@@ -136,7 +159,7 @@ export function saleReportLines(db) {
         ...head,
         id: order.id * 10000 + index + 1,
         line_name: line.name?.trim() || product?.name || '',
-        line_invoice_status: lineInvoiceStatus({ confirmed, downPayment, amountLeft, qtyLeft, policy, ordered, delivered, invoiced: invoicedQty }),
+        line_invoice_status: lineInvoiceStatus({ confirmed: state === 'sale', downPayment, amountLeft, qtyLeft, policy, ordered, delivered, invoiced: invoicedQty }),
         product_id: line.product_id ?? null,
         product_tmpl_id: product ? (product.variant_of ?? product.id) : null,
         categ_id: product?.categ_id ?? null,
@@ -167,7 +190,7 @@ export function saleReportLines(db) {
         ...head,
         id: order.id * 10000 + 9999,
         line_name: 'Down Payment',
-        line_invoice_status: confirmed ? 'to_invoice' : 'no',
+        line_invoice_status: state === 'sale' ? 'to_invoice' : 'no',
         product_id: null, product_tmpl_id: null, categ_id: null, product_uom_id: null,
         product_uom_qty: 0, qty_delivered: 0, qty_to_deliver: 0, qty_invoiced: 0, qty_to_invoice: 0,
         price_subtotal: 0, price_total: 0,

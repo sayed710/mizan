@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { aggregate, applyFilters, create, read, search, write } from './orm.js';
+import { aggregate, applyFilters, create, groupRecords, read, search, write } from './orm.js';
 import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
 import { apps, findLeaf, models, modelsForApps } from './models/index.js';
@@ -132,4 +132,26 @@ test('a user without the invoices sees no invoiced amounts, and the report canno
   let replayed = db;
   try { replayed = applyDiff(db, diffDb(db, forged)); } catch { /* refused */ }
   assert.equal(rows(replayed, so.id)[0].price_total, 200, 'a forged report row changes nothing');
+});
+
+test('older invoices without line links fill the order lines in order, at the rate typed on the invoice', () => {
+  const eur = create(seed(), 'res.currency', { name: 'XTS', symbol: 'X', rounding: 0.01, active: true, rate_ids: [{ date: addDays(today(), -30), rate: 2, company_id: null }] });
+  const p = product(eur.db);
+  const so = order(p.db, [{ product_id: p.id, qty: 2, price_unit: 100, tax: 0 }, { product_id: p.id, qty: 3, price_unit: 100, tax: 0 }]);
+  const db = run(so.db, 'sale.order', so.id, 'Confirm');
+  const old = { id: 9001, name: 'INV/OLD', sale_id: so.id, state: 'posted', move_type: 'out_invoice', company_id: 1, partner_id: 7, invoice_date: today(), date: today() };
+  const withMove = (vals) => ({ ...db, records: { ...db.records, 'account.move': [...db.records['account.move'], { ...old, ...vals }] } });
+  const billed = rows(withMove({ invoice_line_ids: [{ product_id: p.id, qty: 4, price_unit: 100, tax: 0 }] }), so.id);
+  assert.deepEqual(billed.map((r) => r.untaxed_amount_invoiced), [200, 200]);
+  const foreign = rows(withMove({ currency_id: eur.id, invoice_currency_rate: 4, invoice_line_ids: [{ product_id: p.id, qty: 4, price_unit: 400, tax: 0 }] }), so.id);
+  assert.deepEqual(foreign.map((r) => r.untaxed_amount_invoiced), [200, 200]);
+});
+
+test('a customer with two tags counts in the group of each', () => {
+  const a = create(seed(), 'res.partner.category', { name: 'Alpha tag' });
+  const b = create(a.db, 'res.partner.category', { name: 'Beta tag' });
+  const customer = create(b.db, 'res.partner', { name: 'Two tags', tag_ids: [a.id, b.id] });
+  const p = product(customer.db);
+  const so = order(p.db, [{ product_id: p.id, qty: 1, price_unit: 100, tax: 0 }], { partner_id: customer.id });
+  assert.deepEqual(groupRecords(so.db, 'sale.report', rows(so.db, so.id), 'partner_tag_ids').map((g) => [g.label, total(g.records, 'price_subtotal')]), [['Alpha tag', 100], ['Beta tag', 100]]);
 });
