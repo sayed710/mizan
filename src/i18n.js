@@ -1983,6 +1983,8 @@ const ar = {
   'This sales team has leads of another company: move them to another team first': 'يضم فريق المبيعات هذا عملاء محتملين من شركة أخرى: انقلهم إلى فريق آخر أولاً',
   'This sales team belongs to another company': 'فريق المبيعات هذا يتبع شركة أخرى',
   Tags: 'الوسوم', Opportunity: 'الفرصة', Contact: 'جهة الاتصال', 'Expected Revenue': 'الإيراد المتوقع', 'Probability (%)': 'الاحتمالية (%)',
+  'Prorated Revenue': 'الإيراد المرجّح', 'Conversion Date': 'تاريخ التحويل', 'Closed Date': 'تاريخ الإغلاق', 'Days to Assign': 'أيام حتى الإسناد', 'Days to Close': 'أيام حتى الإغلاق', 'Upcoming Closings': 'إغلاقات قادمة',
+  'Probability must be between 0 and 100': 'يجب أن تكون الاحتمالية بين 0 و100', 'A lead in a Won stage keeps a 100% probability and cannot be lost. Move it to another stage first.': 'الفرصة في مرحلة الفوز تبقى احتماليتها 100% ولا يمكن خسارتها. انقلها إلى مرحلة أخرى أولاً.',
   Stage: 'المرحلة', Salesperson: 'مندوب المبيعات', 'Expected Closing': 'الإغلاق المتوقع', 'Created on': 'تاريخ الإنشاء', Priority: 'الأولوية',
   Notes: 'ملاحظات', 'Product Name': 'اسم المنتج', 'Internal Reference': 'المرجع الداخلي', 'Product Type': 'نوع المنتج', Category: 'الفئة',
   'Sales Price': 'سعر البيع', Cost: 'التكلفة', 'On Hand': 'الكمية المتاحة', 'Min. Quantity': 'الحد الأدنى', Number: 'الرقم', Customer: 'العميل',

@@ -67,7 +67,7 @@ test('lifecycle: open, lost, restored and won leads are rescored from the record
 
   db = write(db, 'crm.lead', made.id, { stage_id: WON });
   assert.equal(predictiveProbability(db, read(db, 'crm.lead', made.id)), 100);
-  assert.equal(search(refreshProbabilities(db), 'crm.lead').find((l) => l.id === made.id).automated_probability, open);
+  assert.equal(search(refreshProbabilities(db), 'crm.lead').find((l) => l.id === made.id).automated_probability, 100, 'a won stage wins the lead');
 });
 
 const addTeam = (db, vals) => create(db, 'crm.team', { name: 'T', ...vals });
