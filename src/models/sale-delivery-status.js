@@ -104,6 +104,8 @@ export function extendSaleOrderForDelivery(base) {
       delivery_status: { type: 'selection', label: 'Delivery Status', readonly: true, options: DELIVERY_STATUS, compute: deliveryStatus, hideWhen: (r, db) => !deliveryStatus(r, db), badge: { pending: 'info', started: 'info', partial: 'warning', full: 'success', cancel: 'danger' } },
       effective_date: { type: 'date', label: 'Effective Date', readonly: true, compute: effectiveDate, hideWhen: (r, db) => !effectiveDate(r, db), help: 'Completion date of the first delivery order.' },
     },
+    // Hidden until chosen in the list's column menu (Odoo's optional columns).
+    optionalList: [...(base.optionalList ?? []), 'delivery_status', 'effective_date', 'commitment_date', 'validity_date', 'client_order_ref', 'amount_untaxed', 'amount_tax'],
     form: {
       ...base.form,
       // Purchase orders this order raised (buy on order, dropship), as Odoo's Purchase smart button.

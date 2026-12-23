@@ -150,3 +150,10 @@ test('the order counts the purchase orders it raised', () => {
   assert.equal(shown(db), true);
   assert.equal(search(db, smart.model).filter((p) => p[smart.field] === made.id).length, 1);
 });
+
+test('the orders list offers the delivery columns, hidden until chosen', () => {
+  const { list, optionalList, fields } = models['sale.order'];
+  for (const name of ['delivery_status', 'effective_date', 'commitment_date', 'validity_date', 'client_order_ref', 'amount_untaxed', 'amount_tax']) {
+    assert.ok(optionalList.includes(name) && !list.includes(name) && fields[name], name);
+  }
+});
