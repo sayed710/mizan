@@ -202,3 +202,36 @@ test('delivery W7: a service no other source counts takes its delivered quantity
   assert.equal(read(syncDelivered(db, order.id), 'sale.order', order.id).order_line[0].qty_delivered, 4);
   assert.equal(statusOf(db, order.id), 'to_invoice');
 });
+
+test('the flow measured on Odoo: down payment, regular invoice, then what a partial delivery adds', () => {
+  let start = write(seed(), 'product', 1, { list_price: 100, invoice_policy: 'order' });
+  start = write(start, 'product', 7, { list_price: 50, invoice_policy: 'delivery' });
+  const s1 = { product_id: 1, qty: 10, price_unit: 100, tax: 14 };
+  const s2 = { product_id: 7, qty: 4, price_unit: 50, tax: 14 };
+  const quote = create(start, 'sale.order', { partner_id: 3, order_line: [s1, s2] });
+  const draft = read(quote.db, 'sale.order', quote.id);
+  assert.deepEqual([draft.amount_untaxed, draft.amount_total, draft.invoice_status], [1200, 1368, 'no']);
+  let db = press(quote.db, 'sale.order', quote.id, 'Confirm');
+  const picking = transferOf(db, quote.id);
+  assert.equal(statusOf(db, quote.id), 'to_invoice');
+  // Seven of the first product are what stays ordered; the open delivery follows.
+  db = write(db, 'sale.order', quote.id, { order_line: read(db, 'sale.order', quote.id).order_line.map((l, i) => (i ? l : { ...l, qty: 7 })) });
+  db = write(db, 'stock.picking', picking.id, { move_ids: picking.move_ids.map((l) => (l.product_id === 1 ? { ...l, qty: 7 } : l)) });
+  db = press(db, 'sale.order', quote.id, 'Create Invoice', { method: 'percentage', amount: 30 });
+  const advance = lastInvoice(db, quote.id);
+  assert.deepEqual([advance.amount_untaxed, advance.amount_tax, advance.amount_total], [270, 37.8, 307.8]);
+  db = press(db, 'account.move', advance.id, 'Confirm');
+  db = press(db, 'sale.order', quote.id, 'Create Invoice');
+  const regular = lastInvoice(db, quote.id);
+  assert.deepEqual([regular.amount_untaxed, regular.amount_tax, regular.amount_total], [430, 60.2, 490.2]);
+  assert.equal(statusOf(db, quote.id), 'no');
+  db = press(db, 'account.move', regular.id, 'Confirm');
+  db = write(db, 'stock.picking', picking.id, { move_ids: read(db, 'stock.picking', picking.id).move_ids.map((l) => ({ ...l, quantity: l.product_id === 1 ? 5 : 4 })) });
+  const validate = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
+  db = validate.run(db, read(db, 'stock.picking', picking.id), {}, { backorder: true }).db;
+  assert.equal(statusOf(db, quote.id), 'to_invoice');
+  db = press(db, 'sale.order', quote.id, 'Create Invoice');
+  const rest = lastInvoice(db, quote.id);
+  assert.deepEqual([rest.move_type, rest.amount_total], ['out_invoice', 228]);
+  assert.equal(statusOf(db, quote.id), 'invoiced');
+});
