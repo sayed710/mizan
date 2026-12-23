@@ -357,6 +357,7 @@ const CONTROL_FIELDS = [
   'display_invoice_amount_total_words', 'display_invoice_tax_company_currency', 'sign_invoice',
   'extract_in_invoice_digitalization_mode',
   'account_reports_negative_format',
+  'portal_confirmation_sign', 'portal_confirmation_pay', 'prepayment_percent', 'quotation_validity_days',
 ];
 
 export { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS };
@@ -562,6 +563,8 @@ function companyGuard(db, before, r, ctx) {
   if (r.currency_next_execution_date != null && r.currency_next_execution_date !== '' && !validDate(r.currency_next_execution_date)) {
     return 'Currency next execution date must be a valid date';
   }
+  if (r.prepayment_percent != null && r.prepayment_percent !== '' && !(Number(r.prepayment_percent) >= 0 && Number(r.prepayment_percent) <= 100)) return 'Prepayment percentage must be between 0 and 100';
+  if (r.quotation_validity_days != null && r.quotation_validity_days !== '' && !(Number.isInteger(r.quotation_validity_days) && r.quotation_validity_days >= 0)) return 'Validity must be a non-negative number of days';
   if (r.account_default_credit_limit != null && r.account_default_credit_limit !== '') {
     const n = Number(r.account_default_credit_limit);
     if (!Number.isFinite(n) || n < 0) return 'Default Credit Limit must be non-negative';
@@ -1049,6 +1052,17 @@ export function createCompany(db, vals, legacyMain = false) {
   return { ...res, db: ensureFollowUpLevels(ensureStatementReports(ensureReturnTypes(write(next, 'res.company', res.id, accounts)), res.id), res.id) };
 }
 
+/** A company's quotation settings. One made before they existed keeps 30 days, no signature and no payment. */
+export function companySalesDefaults(db, companyId) {
+  const company = record(db, 'res.company', companyId ?? 1);
+  const pay = !!company?.portal_confirmation_pay;
+  return {
+    require_signature: !!company?.portal_confirmation_sign, require_payment: pay,
+    prepayment_percent: pay ? Number(company.prepayment_percent ?? 100) : 0,
+    validity_days: Number(company?.quotation_validity_days ?? 30),
+  };
+}
+
 /** Create a business record with database-local company defaults using the current ORM. */
 export function createForCompany(db, model, vals) {
   return create(db, model, { ...(scoped.has(model) ? { company_id: currentCompany(db) } : {}), ...vals });
@@ -1314,6 +1328,11 @@ export const companyModels = {
       audit_trail: { type: 'boolean', label: 'Restrictive Audit Trail' },
       account_use_credit_limit: { type: 'boolean', label: 'Sales Credit Limit' },
       account_default_credit_limit: { type: 'monetary', label: 'Default Credit Limit' },
+      // Quotation settings (Odoo sale res.company): new quotations and templates take them.
+      portal_confirmation_sign: { type: 'boolean', label: 'Online Signature' },
+      portal_confirmation_pay: { type: 'boolean', label: 'Online Payment' },
+      prepayment_percent: { type: 'float', label: 'Prepayment %' },
+      quotation_validity_days: { type: 'integer', label: 'Default Quotation Validity', help: 'Days between quotation proposal and expiration. 0 days means automatic expiration is disabled.' },
       fiscalyear_last_day: { type: 'integer', label: 'Fiscal Year End Day' },
       fiscalyear_last_month: { type: 'integer', label: 'Fiscal Year End Month' },
       currency_provider: {
@@ -1359,6 +1378,10 @@ export const companyModels = {
       deferred_revenue_periodicity: 'month',
       deferred_expense_periodicity: 'month',
       account_reports_negative_format: 'minus',
+      portal_confirmation_sign: true,
+      portal_confirmation_pay: false,
+      prepayment_percent: 100,
+      quotation_validity_days: 30,
       inventory_valuation: 'real_time',
       anglo_saxon_accounting: false,
       inventory_period: 'manual',
