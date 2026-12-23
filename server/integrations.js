@@ -17,6 +17,7 @@ import { addShipping, orderWeight } from '../src/models/logistics.js';
 import { markSms, normalizePhone, queueSms } from '../src/models/sms.js';
 import { markWhatsApp, queueWhatsApp, renderWhatsApp, replyTarget } from '../src/models/whatsapp.js';
 import { partnerTagIds } from '../src/models/crm.js';
+import { etaConfig, etaConfigured } from './etaEg.js';
 
 const AI_MODEL = 'claude-opus-5-5';
 
@@ -25,7 +26,7 @@ export function integrationStatus(env = process.env) {
     ai: env.MIZAN_AI === '1' || !!(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN),
     whatsapp: !!(env.MIZAN_WHATSAPP_TOKEN && env.MIZAN_WHATSAPP_PHONE_ID),
     sms: !!(env.MIZAN_TWILIO_SID && env.MIZAN_TWILIO_TOKEN && env.MIZAN_TWILIO_FROM),
-    eta: !!(env.MIZAN_ETA_CLIENT_ID?.trim() && env.MIZAN_ETA_CLIENT_SECRET?.trim() && env.MIZAN_ETA_TAXPAYER_ID?.trim() && env.MIZAN_ETA_SIGNER_URL?.trim()),
+    eta: etaConfigured(etaConfig(env)),
     flick: !!(env.MIZAN_FLICK_API_KEY?.trim() && env.MIZAN_FLICK_PARTICIPANT_ID?.trim() && env.MIZAN_FLICK_SELLER_ID?.trim()),
     shipping_api: true,
     marketplace: true,

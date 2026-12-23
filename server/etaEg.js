@@ -35,12 +35,15 @@ export function etaConfig(env = process.env) {
     clientSecret: clean(env?.MIZAN_ETA_CLIENT_SECRET),
     taxpayerId: clean(env?.MIZAN_ETA_TAXPAYER_ID),
     signerUrl: clean(env?.MIZAN_ETA_SIGNER_URL),
+    signerToken: clean(env?.MIZAN_ETA_SIGNER_TOKEN),
+    unsignedTest: clean(env?.MIZAN_ETA_UNSIGNED_TEST) === '1',
     idUrl: trimSlash(clean(env?.MIZAN_ETA_ID_URL) || DEFAULT_ID_URL),
     apiUrl: trimSlash(clean(env?.MIZAN_ETA_API_URL) || DEFAULT_API_URL),
     // Unconfirmed spec points stay overridable via env rather than hard-coded guesses.
     invoiceType: clean(env?.MIZAN_ETA_INVOICE_TYPE) || null,
     creditType: clean(env?.MIZAN_ETA_CREDIT_TYPE) || null,
-    signatureKey: clean(env?.MIZAN_ETA_SIGNATURE_KEY) || 'type',
+    // ETA's field table says `type`, but its signed sample (files/one-doc-I.json) and live integrations send this name.
+    signatureKey: clean(env?.MIZAN_ETA_SIGNATURE_KEY) || 'signatureType',
     signatureType: clean(env?.MIZAN_ETA_SIGNATURE_TYPE) || 'I',
     referenceKey: clean(env?.MIZAN_ETA_REFERENCE_KEY) || 'references',
     documentStatusPath: clean(env?.MIZAN_ETA_DOCUMENT_STATUS_PATH) || DEFAULT_DOCUMENT_STATUS_PATH,
@@ -49,9 +52,25 @@ export function etaConfig(env = process.env) {
   };
 }
 
+/** Credentials, plus a signer, or a test address when this is unsigned testing. */
+export const etaConfigured = (cfg) => !!(cfg.clientId && cfg.clientSecret && cfg.taxpayerId && (cfg.unsignedTest ? isEtaTestAddress(cfg.apiUrl) : cfg.signerUrl));
+
+/** ETA's test address, or this machine (the simulator): the only places an unsigned document may go. */
+function isEtaTestAddress(url) {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return (protocol === 'https:' && hostname.endsWith('.preprod.invoicing.eta.gov.eg')) || ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Credentials and documents go to the configured address only: a redirect is an error answer, not a new address. */
+const etaFetch = (url, init) => globalThis.fetch(url, { ...init, redirect: 'manual' });
+
 function sanitize(text, cfg, extraSecrets = []) {
   let out = String(text ?? '');
-  for (const secret of [cfg.clientSecret, cfg.clientId, ...extraSecrets]) {
+  for (const secret of [cfg.clientSecret, cfg.clientId, cfg.signerToken, ...extraSecrets]) {
     if (secret) out = out.replaceAll(secret, '[redacted]');
   }
   return out;
@@ -129,7 +148,7 @@ async function signSerialized(cfg, serialized, fetchFn) {
   try {
     res = await fetchFn(cfg.signerUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', ...(cfg.signerToken ? { Authorization: `Bearer ${cfg.signerToken}` } : {}) },
       body: serialized,
       signal: AbortSignal.timeout(ETA_TIMEOUT_MS),
     });
@@ -388,7 +407,10 @@ function validateMoveForEtaAction(db, move) {
  */
 export async function submitEtaDocument(env, store, { id }) {
   const cfg = etaConfig(env);
-  if (!cfg.clientId || !cfg.clientSecret || !cfg.taxpayerId || !cfg.signerUrl) {
+  if (cfg.unsignedTest && !isEtaTestAddress(cfg.apiUrl)) {
+    throw new Error('Unsigned ETA documents can only be sent to the ETA test environment');
+  }
+  if (!etaConfigured(cfg)) {
     throw new Error('ETA integration is not configured');
   }
   if (cfg.signatureType.toUpperCase() !== 'I') {
@@ -444,10 +466,12 @@ export async function submitEtaDocument(env, store, { id }) {
   }
 
   const docToSign = applyUnconfirmedOverrides(document, move0, cfg);
+  // ETA checks no signature on version 0.9, whose structure is otherwise that of 1.0.
+  if (cfg.unsignedTest) docToSign.documentTypeVersion = '0.9';
   const serialized = serializeEta(docToSign);
   const parties = etaParties(docToSign);
   const attemptId = randomUUID();
-  const fetchFn = globalThis.fetch;
+  const fetchFn = etaFetch;
   const existingMeta = parseAttemptMeta(move0.eta_attempt_meta);
   const priorUuids = [...new Set([
     ...(existingMeta?.priorUuids ?? []),
@@ -489,7 +513,7 @@ export async function submitEtaDocument(env, store, { id }) {
     let signature;
     try {
       token = await fetchToken(cfg, fetchFn);
-      signature = await signSerialized(cfg, serialized, fetchFn);
+      if (!cfg.unsignedTest) signature = await signSerialized(cfg, serialized, fetchFn);
     } catch (e) {
       store.check?.();
       const freshDb = store.get();
@@ -508,7 +532,7 @@ export async function submitEtaDocument(env, store, { id }) {
 
     const signedDoc = {
       ...docToSign,
-      signatures: [{ [cfg.signatureKey]: cfg.signatureType, value: signature }],
+      signatures: cfg.unsignedTest ? [] : [{ [cfg.signatureKey]: cfg.signatureType, value: signature }],
     };
 
     let submission = await postDocumentSubmission(cfg, signedDoc, token, fetchFn);
@@ -784,7 +808,7 @@ export async function refreshEtaStatus(env, store, { id }) {
   const priorUuids = attemptMeta?.priorUuids ?? [];
   const priorSubmissionUuids = attemptMeta?.priorSubmissionUuids ?? [];
 
-  const fetchFn = globalThis.fetch;
+  const fetchFn = etaFetch;
   let token = await fetchToken(cfg, fetchFn);
   let recoveredLongId = null;
   let recoveredSubUuid = null;

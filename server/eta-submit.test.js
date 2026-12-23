@@ -82,7 +82,7 @@ test('ETA submit: invoice accepted writes UUID, long ID, submission UUID, accept
       assert.equal(init.headers.Authorization, 'Bearer tok-1');
       const payload = JSON.parse(init.body);
       assert.equal(payload.documents.length, 1);
-      assert.deepEqual(payload.documents[0].signatures, [{ type: 'I', value: 'BASE64CADESSIG==' }]);
+      assert.deepEqual(payload.documents[0].signatures, [{ signatureType: 'I', value: 'BASE64CADESSIG==' }]);
       return jsonResponse({
         submissionUUID: 'SUB-UUID-12345',
         acceptedDocuments: [{ uuid: 'abcdefghijklmnopqrstuvwxyz', longId: 'LONG-ID-999', internalId: document.internalID }],
@@ -420,6 +420,21 @@ test('ETA submit: secrets never appear in thrown errors or in the db', async () 
   assert.ok(!serializedDb.includes('BEARER-SECRET-TOKEN-5544'));
 });
 
+test('no ETA call follows a redirect, and the signer gets its token', async () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx);
+  const calls = mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'T', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: () => new Response('', { status: 307, headers: { location: 'https://elsewhere.example/' } }),
+  });
+  await submitEtaDocument(baseEnv({ MIZAN_ETA_SIGNER_TOKEN: 'shared-signer-secret' }), makeStore(ctx), { id }).catch(() => {});
+  assert.equal(calls.submit.length, 1);
+  for (const { url, init } of [...calls.token, ...calls.signer, ...calls.submit]) assert.equal(init.redirect, 'manual', url);
+  assert.equal(calls.signer[0].init.headers.Authorization, 'Bearer shared-signer-secret');
+  assert.notEqual(read(ctx.db, 'account.move', id).eta_state, 'submitted');
+});
+
 test('ETA config & integrationStatus: eta is false when any required env var is missing, and unconfirmed options are configurable', () => {
   const full = baseEnv();
   assert.equal(integrationStatus(full).eta, true);
@@ -432,21 +447,21 @@ test('ETA config & integrationStatus: eta is false when any required env var is 
   const defaults = etaConfig(full);
   assert.equal(defaults.idUrl, 'https://id.preprod.eta.gov.eg');
   assert.equal(defaults.apiUrl, 'https://api.preprod.invoicing.eta.gov.eg');
-  assert.equal(defaults.signatureKey, 'type');
+  assert.equal(defaults.signatureKey, 'signatureType');
   assert.equal(defaults.signatureType, 'I');
 
   const prod = etaConfig({
     ...full,
     MIZAN_ETA_ID_URL: 'https://id.eta.gov.eg/',
     MIZAN_ETA_API_URL: 'https://api.invoicing.eta.gov.eg/',
-    MIZAN_ETA_SIGNATURE_KEY: 'signatureType',
+    MIZAN_ETA_SIGNATURE_KEY: 'type',
     MIZAN_ETA_SIGNATURE_TYPE: 'S',
     MIZAN_ETA_INVOICE_TYPE: 'I',
     MIZAN_ETA_CREDIT_TYPE: 'C',
   });
   assert.equal(prod.idUrl, 'https://id.eta.gov.eg');
   assert.equal(prod.apiUrl, 'https://api.invoicing.eta.gov.eg');
-  assert.equal(prod.signatureKey, 'signatureType');
+  assert.equal(prod.signatureKey, 'type');
   assert.equal(prod.signatureType, 'S');
   assert.equal(prod.invoiceType, 'I');
   assert.equal(prod.creditType, 'C');
@@ -481,7 +496,7 @@ test('ETA submit: configurable unconfirmed documentType and signature key/type a
       MIZAN_ETA_ID_URL: 'https://id.eta.gov.eg',
       MIZAN_ETA_API_URL: 'https://api.invoicing.eta.gov.eg',
       MIZAN_ETA_INVOICE_TYPE: 'I',
-      MIZAN_ETA_SIGNATURE_KEY: 'signatureType',
+      MIZAN_ETA_SIGNATURE_KEY: 'type',
       MIZAN_ETA_SIGNATURE_TYPE: 'i',
     }),
     makeStore(ctx),
@@ -489,7 +504,7 @@ test('ETA submit: configurable unconfirmed documentType and signature key/type a
   );
   assert.equal(signedBody, expectedSerialized);
   assert.equal(submittedDoc.documentType, 'I');
-  assert.deepEqual(submittedDoc.signatures, [{ signatureType: 'i', value: 'CFG-SIG' }]);
+  assert.deepEqual(submittedDoc.signatures, [{ type: 'i', value: 'CFG-SIG' }]);
 });
 
 test('ETA fallback: manual downloadEtaJson + recordEtaAcceptance still works on a move never auto-submitted', () => {
