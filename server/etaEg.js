@@ -52,8 +52,8 @@ export function etaConfig(env = process.env) {
   };
 }
 
-/** Credentials, plus a signer unless this is unsigned testing. */
-export const etaConfigured = (cfg) => !!(cfg.clientId && cfg.clientSecret && cfg.taxpayerId && (cfg.signerUrl || cfg.unsignedTest));
+/** Credentials, plus a signer, or a test address when this is unsigned testing. */
+export const etaConfigured = (cfg) => !!(cfg.clientId && cfg.clientSecret && cfg.taxpayerId && (cfg.unsignedTest ? isEtaTestAddress(cfg.apiUrl) : cfg.signerUrl));
 
 /** ETA's test address, or this machine (the simulator): the only places an unsigned document may go. */
 function isEtaTestAddress(url) {
@@ -407,11 +407,11 @@ function validateMoveForEtaAction(db, move) {
  */
 export async function submitEtaDocument(env, store, { id }) {
   const cfg = etaConfig(env);
-  if (!etaConfigured(cfg)) {
-    throw new Error('ETA integration is not configured');
-  }
   if (cfg.unsignedTest && !isEtaTestAddress(cfg.apiUrl)) {
     throw new Error('Unsigned ETA documents can only be sent to the ETA test environment');
+  }
+  if (!etaConfigured(cfg)) {
+    throw new Error('ETA integration is not configured');
   }
   if (cfg.signatureType.toUpperCase() !== 'I') {
     throw new Error('Unsupported MIZAN_ETA_SIGNATURE_TYPE: ETA requires an issuer (I) signature; provider-only signing is not supported');

@@ -15,6 +15,7 @@ import { creditNote, postMove } from '../src/models/accounting.js';
 import { buildEta, serializeEta } from '../src/models/etaEg.js';
 import { canonical, findOpenssl, startEtaSimulator } from '../scripts/eta-simulator.mjs';
 import { clearEtaTokenCache, refreshEtaStatus, submitEtaDocument } from './etaEg.js';
+import { integrationStatus } from './integrations.js';
 import { egSetup, makeStore, postInvoice } from './eta-fixtures.js';
 
 const openssl = findOpenssl();
@@ -341,7 +342,9 @@ test('unsigned version 0.9 documents are filed without a signer, and only on a t
   const env = { ...sim.env, MIZAN_ETA_SIGNER_URL: '', MIZAN_ETA_UNSIGNED_TEST: '1' };
   for (const url of ['https://api.invoicing.eta.gov.eg', 'https://preprod.example.com', 'https://api.preprod.evil.example', 'http://api.preprod.invoicing.eta.gov.eg']) {
     await assert.rejects(submitEtaDocument({ ...env, MIZAN_ETA_API_URL: url }, makeStore(ctx), { id }), /only be sent to the ETA test environment/, url);
+    assert.equal(integrationStatus({ ...env, MIZAN_ETA_API_URL: url }).eta, false, url);
   }
+  assert.equal(integrationStatus(env).eta, true);
   assert.equal(moveOf(ctx, id).eta_state ?? null, null);
   await submitEtaDocument(env, makeStore(ctx), { id });
   await refreshEtaStatus(env, makeStore(ctx), { id });
