@@ -1208,6 +1208,8 @@ export const salesModels = {
       statusbarHide: ['cancel'],
       buttons: [
         { label: 'Send by Email', email: 'document', vals: { state: 'sent' }, when: (r) => ['draft', 'sent'].includes(r.state) },
+        // Odoo "Send again": a confirmed order goes out too and keeps its state.
+        { label: 'Send by Email', email: 'document', vals: {}, when: (r) => r.state === 'sale' },
         {
           label: 'Configure Combos',
           when: (r, db) => ['draft', 'sent', 'sale'].includes(r.state) && (r.order_line ?? []).some((line) => read(db, 'product', line.product_id)?.type === 'combo' && !activeComboKeys(r).has(line.sale_line_key)),

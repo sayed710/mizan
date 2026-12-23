@@ -29,6 +29,7 @@ import { migrate } from '../src/migrations.js';
 import { createVisitTracker, visitKey, publicAnswer, publicAsk, publicBlogPost, publicBlogSite, publicForumThread, publicVote } from './blog.js';
 import { smtpConfig } from './smtp.js';
 import { hasDeliveryMails, sendDeliveryMails } from './deliveryMail.js';
+import { saleMailEvents, sendSaleMails } from './saleMail.js';
 import { hasDeliverySms, sendDeliverySms } from './deliverySms.js';
 import { createMailTransport } from './mailTransport.js';
 import { livechatInfo, livechatMessage, livechatPoll, livechatRate, livechatStart } from './livechat.js';
@@ -329,10 +330,12 @@ const commitDb = (raw, { full = false, actor = 'system', action = 'replace', aud
   });
   epoch = nextEpoch;
   const transfersChanged = db?.records?.['stock.picking'] !== next.records['stock.picking'];
+  const saleMails = full ? [] : saleMailEvents(db, next);
   db = next;
   revision++;
   if (transfersChanged && hasDeliveryMails(db)) setImmediate(runDeliveryMails);
   if (transfersChanged && hasDeliverySms(db)) setImmediate(runDeliverySms);
+  if (saleMails.length) setImmediate(runSaleMails, saleMails);
 };
 /** Log an account-administration step (never a password, hash or key) in the same transaction as the step itself. */
 const withAudit = (actor, model, resId, action, changes, step) => {
@@ -1011,7 +1014,7 @@ async function api(req, res, path) {
             ? await sendCustomerStatement(SMTP, snapshot, body)
             : path.endsWith('followup')
             ? await sendFollowUp(SMTP, snapshot, user, { partnerId: body.partnerId, companyId: body.companyId, ...(body.joinInvoices !== undefined ? { joinInvoices: Boolean(body.joinInvoices) } : {}), ...(body.pendingLetter !== undefined ? { pendingLetter: Boolean(body.pendingLetter) } : {}) }, undefined, writeOptions(user, allowed))
-            : await sendDocument(SMTP, snapshot, user, body, { blobs, writeOptions: writeOptions(user, allowed), readable: readableFor(user) });
+            : await sendDocument(SMTP, snapshot, user, body, { blobs, writeOptions: writeOptions(user, allowed), readable: readableFor(user), portalUrl: (order) => `${baseUrl}${portal.portalUrl('sale.order', order)}` });
         delivered = Boolean(out.db);
         if (!out.db) return send(res, out.status, out.body);
         if (at !== epoch) return send(res, 409, { error: 'The email was sent, but the data was restored meanwhile, so the send was not recorded', delivered: true });
@@ -1654,6 +1657,17 @@ async function runDeliveryMails() {
   }
 }
 setImmediate(runDeliveryMails);
+// A signed or confirmed sales order is noted and confirmed to its customer right after it is saved.
+async function runSaleMails(events) {
+  const base = configuredBase();
+  try {
+    const onError = (error) => log('error', 'sales confirmation email failed', { error });
+    const portalUrl = base ? (order) => `${base}${portal.portalUrl('sale.order', order)}` : undefined;
+    await sendSaleMails(SMTP, storeFor({ author: 'Scheduler', isAdmin: true }), events, { portalUrl, onError });
+  } catch (e) {
+    log('error', 'sales confirmation emails failed', { error: e });
+  }
+}
 // The same for the confirmation text message (Inventory's Text Confirmation), through the SMS gateway.
 let deliverySmsRunning = false;
 async function runDeliverySms() {
