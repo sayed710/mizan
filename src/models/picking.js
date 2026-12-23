@@ -5,7 +5,7 @@ import { productSupplyKind } from './product-routes.js';
 import { create, getActiveCompany, read, readStoredField, search, write } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
 import { lineToStockQty } from './uom.js';
-import { defaultStockLocationId, effectivePickingType } from './stock-location.js';
+import { defaultStockLocationId, effectivePickingType, mainWarehouse } from './stock-location.js';
 import { childLocationIds, pastRemoval, removalOrder } from './location-strategy.js';
 import { lineDestination } from './putaway.js';
 import { freeTakenReservations } from './free-reservation.js';
@@ -182,12 +182,29 @@ function allocateReservations(db, productId, company, { exceptPickingId = null, 
 }
 
 const SALE_INDEX = new WeakMap();
-/** The purchase or manufacturing orders of a sale; indexed once per table state, as transfer lists ask for every row. */
+/** The purchase orders, manufacturing orders or transfers of a sale; indexed once per table state, as transfer lists ask for every row. */
 function ordersOfSale(db, model, saleId) {
   const rows = db.records[model];
   if (!rows) return [];
   if (!SALE_INDEX.has(rows)) SALE_INDEX.set(rows, Map.groupBy(rows, (r) => r.sale_id));
   return SALE_INDEX.get(rows).get(saleId) ?? [];
+}
+
+/**
+ * What the sale's own resupply chain brought into its warehouse's stock for an order line: the done steps of that
+ * chain (transfers of the sale whose moves of the line take the supplier's stock) that end in the stock, less what
+ * their returns took back out (a return of a return brings it in again).
+ */
+function resuppliedQty(db, order, line) {
+  const wh = read(db, 'stock.warehouse', order.warehouse_id) ?? mainWarehouse(db, order.company_id ?? 1);
+  if (!wh?.lot_stock_id) return 0;
+  const stock = childLocationIds(db, wh.lot_stock_id);
+  const done = ordersOfSale(db, 'stock.picking', order.id).filter((p) => p.state === 'done');
+  const moved = (p, counts = () => true) => (p.move_ids ?? []).filter((m) => m.so_line === line.so_line && m.product_id === line.product_id && counts(m))
+    .reduce((sum, m) => sum + (Number(m.qty) || 0), 0);
+  const returned = (p) => done.filter((r) => r.return_of === p.id).reduce((sum, r) => sum + moved(r) - returned(r), 0);
+  return done.filter((p) => !p.return_of && stock.has(p.location_dest_id) && !stock.has(p.location_id))
+    .reduce((sum, p) => { const qty = moved(p, (m) => m.procurement_route === 'stock'); return qty ? sum + qty - returned(p) : sum; }, 0);
 }
 
 /** Quantities on MTO moves must be supplied by this sale's own procurement. */
@@ -197,8 +214,9 @@ function procurementAvailable(db, picking, line) {
   const saleLine = order?.order_line?.[line.so_line];
   const product = read(db, 'product', line.product_id);
   const route = line.procurement_route ?? (product ? productSupplyKind(db, product) : undefined);
-  if (!saleLine || !['mto_buy', 'mto_make'].includes(route)) return Infinity;
-  const supplied = route === 'mto_buy'
+  if (!saleLine || !['mto_buy', 'mto_make', 'mto_resupply'].includes(route)) return Infinity;
+  const supplied = route === 'mto_resupply' ? resuppliedQty(db, order, line)
+    : route === 'mto_buy'
     ? ordersOfSale(db, 'purchase.order', order.id).filter((po) => po.state === 'purchase').flatMap((po) => po.order_line ?? [])
       .filter((l) => l.so_line === line.so_line && l.product_id === product.id)
       .reduce((sum, l) => sum + lineToStockQty(db, { ...l, qty: Number(l.qty_delivered) || 0 }, product), 0)
@@ -408,8 +426,31 @@ function partlyReserved(line, chunks, isSerial) {
   return [...splitReservedLine(line, chunks, isSerial).map(held), ...(rest > EPS ? [{ ...line, quantity: 0, auto_qty: 0, qty: rest }] : [])];
 }
 
-/** Whether the transfer that brings this one its goods is still to be validated. */
-const awaitsStep = (db, picking) => picking.move_orig_picking_id != null && readStoredField(db, 'stock.picking', picking.move_orig_picking_id, 'state') !== 'done';
+const SUPPLY_INDEX = new WeakMap();
+/** The rows of a table by the transfer they were ordered for (`move_dest_picking_id`); indexed once per table state. */
+function suppliesOf(db, model, linksOf, pickingId) {
+  const rows = db.records[model];
+  if (!rows) return [];
+  if (!SUPPLY_INDEX.has(rows)) SUPPLY_INDEX.set(rows, Map.groupBy(rows.flatMap((row) => linksOf(row).filter((l) => l.move_dest_picking_id).map((link) => ({ row, link }))), ({ link }) => link.move_dest_picking_id));
+  return SUPPLY_INDEX.get(rows).get(pickingId) ?? [];
+}
+
+/**
+ * Whether the purchase or manufacturing order made for this transfer (supplyThroughPulls) has still to bring its goods:
+ * Odoo's make-to-order move takes only what its origin move brings. A cancelled order, or one whose receipts were
+ * cancelled, brings nothing more: the transfer then takes what there is in stock.
+ */
+function awaitsSupply(db, picking) {
+  const bought = suppliesOf(db, 'purchase.order', (po) => po.order_line ?? [], picking.id);
+  const made = suppliesOf(db, 'mrp.production', (mo) => [mo], picking.id);
+  if (bought.some(({ link }) => Number(link.qty_delivered) > 0) || made.some(({ row }) => row.state === 'done')) return false;
+  return made.some(({ row }) => row.state !== 'cancel') || bought.some(({ row }) => row.state !== 'cancel'
+    && (row.state !== 'purchase' || (db.records['stock.picking'] ?? []).some((p) => p.purchase_id === row.id && !['done', 'cancel'].includes(p.state))));
+}
+
+/** Whether the transfer, or the order, that brings this one its goods is still to be done. */
+const awaitsStep = (db, picking) => (picking.move_orig_picking_id != null
+  ? readStoredField(db, 'stock.picking', picking.move_orig_picking_id, 'state') !== 'done' : awaitsSupply(db, picking));
 
 /**
  * Odoo's state of one open line (stock.move): `waiting` ("Waiting Another Move") while the step before it or the order's

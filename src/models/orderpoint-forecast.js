@@ -15,7 +15,7 @@ import {
 import { convert, lineToStockQty, stockUomId, unitsCompatible } from './uom.js';
 import { mainWarehouse } from './warehouse.js';
 import { lineDestination } from './putaway.js';
-import { effectiveResupplyRoute } from './orderpoint-resupply.js';
+import { orderpointKind, orderpointSupply } from './orderpoint-route.js';
 
 export const IN_PROGRESS_PO_STATES = ['draft', 'sent', 'to approve'];
 const PLAN_CACHE = new WeakMap();
@@ -218,14 +218,14 @@ export function getForecastAtHorizon(db, op, horizonDate) {
   return onHand + netMoves;
 }
 
-/** Whether a reordering rule manufactures or buys: its own route, else the product's. */
 /** Route of a new rule: the product's own buy or manufacture choice first, then its bill of materials. */
 export const defaultRuleRoute = (db, product, hasBom) => {
   const kind = product ? productSupplyKind(db, product) : 'stock';
   return kind === 'mto_make' || (hasBom && kind !== 'mto_buy') ? 'manufacture' : 'buy';
 };
 
-export const orderpointRoute = (db, op, product) => op.route_id || (product && productSupplyKind(db, product) === 'mto_make' ? 'manufacture' : 'buy');
+/** What ordering a reordering rule does, as the rules found for its location say: 'buy', 'manufacture', 'resupply' or 'pull'. */
+export const orderpointRoute = (db, op, product) => orderpointKind(db, op, product);
 
 export const ownLineOf = (op) => (l) => (l.orderpoint_id ?? null) === (op.id ?? null) && l.product_id === op.product_id;
 
@@ -286,7 +286,7 @@ function chosenPartnerSupplier(db, op, prod, qty, at) {
  * Never raises qty to vendor min; when no line's minimum is met, picks the vendor as if the smallest min were ordered.
  */
 export function effectiveSupplierForRule(db, op, prod, qty, at = today()) {
-  if (!prod || op.route_id === 'resupply' || effectiveResupplyRoute(db, op, prod) || orderpointRoute(db, op, prod) === 'manufacture') {
+  if (!prod || orderpointRoute(db, op, prod) !== 'buy') {
     return { seller: null, partnerId: null, qualified: false };
   }
   if (op.procurement_partner_id) return chosenPartnerSupplier(db, op, prod, qty, at);
@@ -353,7 +353,10 @@ export function getQtyInProgress(db, op) {
     for (const l of po.order_line ?? []) {
       if (l.display_type || l.product_id !== op.product_id) continue;
       let matches;
-      if (l.orderpoint_id) {
+      // Odoo purchase_stock _get_lines_domain: a rule's line feeding a transfer (move_dest_ids) is counted by that
+      // transfer, not as the rule's quantity in progress.
+      if (l.orderpoint_id && l.move_dest_picking_id) matches = false;
+      else if (l.orderpoint_id) {
         if (l.orderpoint_id === op.id) matches = true;
         else {
           const lineOp = idx ? idx.opById.get(l.orderpoint_id) : (db.records['stock.warehouse.orderpoint'] ?? []).find((x) => x.id === l.orderpoint_id);
@@ -380,11 +383,10 @@ export function getQtyInProgress(db, op) {
   return total;
 }
 
-const computeRulePlan = (db, op, at, { ignoreMin = false, prod = read(db, 'product', op.product_id), resupplyRoute = effectiveResupplyRoute(db, op, prod) } = {}) => {
+const computeRulePlan = (db, op, at, { ignoreMin = false, prod = read(db, 'product', op.product_id) } = {}) => {
   const companyId = op.company_id ?? 1;
-  const isResupply = op.route_id === 'resupply' || Boolean(resupplyRoute);
-  const route = isResupply ? 'resupply' : (prod ? orderpointRoute(db, op, prod) : op.route_id);
-  const noVendor = route === 'manufacture' || route === 'resupply';
+  const route = orderpointRoute(db, op, prod);
+  const noVendor = route !== 'buy';
   const horizonDays = companyHorizonDays(db, companyId);
   const daysToPurchase = noVendor ? 0 : companyDaysToPurchase(db, companyId);
   const min = Number(op.product_min_qty) || 0;
@@ -419,16 +421,16 @@ const computeRulePlan = (db, op, at, { ignoreMin = false, prod = read(db, 'produ
 
 export const resolvedRulePlan = (db, op, at = today(), { ignoreMin = false } = {}) => {
   const prod = read(db, 'product', op.product_id);
-  const resupplyRoute = effectiveResupplyRoute(db, op, prod);
-  if (!db?.records) return computeRulePlan(db, op, at, { ignoreMin, prod, resupplyRoute });
+  const supply = orderpointSupply(db, op, prod);
+  if (!db?.records) return computeRulePlan(db, op, at, { ignoreMin, prod });
   let perDb = PLAN_CACHE.get(db.records);
   if (!perDb) {
     perDb = new Map();
     PLAN_CACHE.set(db.records, perDb);
   }
-  const key = `${op.id ?? ''}|${op.product_id ?? ''}|${op.warehouse_id ?? ''}|${op.location_id ?? ''}|${op.product_min_qty ?? ''}|${op.product_max_qty ?? ''}|${op.replenishment_uom_id ?? ''}|${op.route_id ?? ''}|${op.resupply_route_id ?? ''}|${resupplyRoute?.id ?? ''}|${op.supplier_id ?? ''}|${op.company_id ?? ''}|${at}|${ignoreMin ? 1 : 0}`;
+  const key = `${op.id ?? ''}|${op.product_id ?? ''}|${op.warehouse_id ?? ''}|${op.location_id ?? ''}|${op.product_min_qty ?? ''}|${op.product_max_qty ?? ''}|${op.replenishment_uom_id ?? ''}|${op.route_id ?? ''}|${supply.kind}|${supply.route?.id ?? ''}|${op.supplier_id ?? ''}|${op.company_id ?? ''}|${at}|${ignoreMin ? 1 : 0}`;
   if (perDb.has(key)) return perDb.get(key);
-  const plan = computeRulePlan(db, op, at, { ignoreMin, prod, resupplyRoute });
+  const plan = computeRulePlan(db, op, at, { ignoreMin, prod });
   perDb.set(key, plan);
   return plan;
 };

@@ -42,9 +42,7 @@ function vendorRows(db, op, prod, companyId, at) {
 }
 
 function warehouseRows(db, op, prod, at) {
-  const currentRouteId = op.route_id === 'resupply'
-    ? op.resupply_route_id
-    : effectiveResupplyRoute(db, op, prod)?.id ?? null;
+  const currentRouteId = effectiveResupplyRoute(db, op, prod)?.id ?? null;
   return resupplyOptions(db, op, { at }).map((opt) => ({
     ...opt,
     warehouse: read(db, 'stock.warehouse', opt.warehouse_id)?.name ?? '',
@@ -74,9 +72,10 @@ export function computeOrderpointInfo(db, ruleId, { at = today(), draft = null }
   const companyId = eff.company_id ?? 1;
   const company = read(db, 'res.company', companyId);
   const plan = resolvedRulePlan(db, eff, at);
-  const isResupply = plan.route === 'resupply';
-  const isManufacture = !isResupply && plan.route === 'manufacture';
-  const noVendor = isManufacture || isResupply;
+  // A pull from another location of the warehouse shows as a resupply: no vendor, no days to purchase.
+  const isResupply = plan.route === 'resupply' || plan.route === 'pull';
+  const isManufacture = plan.route === 'manufacture';
+  const noVendor = plan.route !== 'buy';
   const daysToPurchase = noVendor ? 0 : companyDaysToPurchase(db, companyId);
   const vendorLeadTime = noVendor ? 0 : Number(plan.chosen?.seller?.delay ?? 0);
   const basedOn = effectiveBasedOn(eff.min_max_based_on);

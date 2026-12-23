@@ -14,6 +14,7 @@ import { refreshReplenishment } from './models/orderpoint-auto.js';
 import { computeSnoozeEndDate, computeSnoozeInfo, snoozeWizardSpec, snoozeOrderpoint, unsnoozeOrderpoint } from './models/orderpoint-snooze.js';
 import { computeOrderpointInfo, applySuggestionChange, saveOrderpointInfo, selectOrderpointVendor, coverageTone } from './models/orderpoint-info.js';
 import { automateOrderpoint, orderOrderpoints, orderToMax, removeManualQty, hasManualQty, orderpointWarnings } from './models/orderpoint.js';
+import { companyRouteId, orderpointKind } from './models/orderpoint-route.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 const props = (n) => n?.[Object.keys(n).find((k) => k.startsWith('__reactProps$'))];
@@ -161,7 +162,8 @@ test('A edge cases: 2 companies, 2 warehouses, transfer, non-storable, UoM, manu
   assert.equal(rules.some((r) => r.location_id === wh2.lot_stock_id || r.location_id === childLoc.id), false);
   assert.equal(rules.find((r) => r.product_id === eggs.id)?.qty_to_order, 24);
   const wRule = rules.find((r) => r.product_id === widget.id);
-  assert.equal(wRule?.route_id, 'manufacture');
+  // Odoo _get_orderpoint_values: no route of its own; the Manufacture route found for the location is the effective one.
+  assert.deepEqual([wRule?.route_id, wRule?.effective_route_id], [null, companyRouteId(db, 'manufacture')]);
   db = orderOrderpoints(db, [wRule.id], at);
   assert.ok(db.records['mrp.production'].some((m) => m.product_id === widget.id && m.product_qty === 3));
   db = refreshReplenishment({ ...db, settings: { ...db.settings, current_company_id: c2.id, allowed_company_ids: [c2.id] } }, { at });
@@ -563,9 +565,14 @@ test('Item 6: findMissingAutoRules skips kit (phantom) BoM and other-company BoM
   db = addPick(db, 'outgoing', base.wh, base.cust, { id: pOther, uom_id: base.prod.uom_id }, 3, at);
   const out = refreshReplenishment(db, { at });
   const rules = search(out, 'stock.warehouse.orderpoint');
-  assert.equal(rules.find((r) => r.product_id === pKit)?.route_id, 'buy');
-  assert.equal(rules.find((r) => r.product_id === pNorm)?.route_id, 'manufacture');
-  assert.equal(rules.find((r) => r.product_id === pOther)?.route_id, 'buy');
+  const kind = (productId) => {
+    const r = rules.find((x) => x.product_id === productId);
+    return [r?.route_id, orderpointKind(out, r)];
+  };
+  assert.deepEqual(kind(pKit), [null, 'buy']);
+  assert.deepEqual(kind(pNorm), [null, 'manufacture']);
+  assert.deepEqual(kind(pOther), [null, 'buy']);
+  assert.equal(rules.find((r) => r.product_id === pNorm)?.effective_route_id, companyRouteId(out, 'manufacture'));
 });
 
 test('Item 7: computeSnoozeInfo formats month name in current language', async () => {
@@ -619,10 +626,11 @@ test('a buy-on-order product with a bill of materials gets a buy rule and is bou
   db = create(db, 'mrp.bom', { name: 'BoM Bolt', product_id: prod.id, product_qty: 1, company_id: 1, bom_line_ids: [{ product_id: db.records.product[0].id, product_qty: 1 }] }).db;
   db = addPick(db, 'outgoing', wh, cust, prod, 7, today());
   db = refreshReplenishment(db);
-  const rule = db.records['stock.warehouse.orderpoint'].find((r) => r.product_id === prod.id);
-  assert.equal(rule.route_id, 'buy');
+  const rule = read(db, 'stock.warehouse.orderpoint', db.records['stock.warehouse.orderpoint'].find((r) => r.product_id === prod.id).id);
+  // The product's own Buy route is found before the warehouse's Manufacture route (Odoo _get_rule).
+  assert.deepEqual([rule.route_id, rule.effective_route_id, orderpointKind(db, rule)], [null, companyRouteId(db, 'buy'), 'buy']);
   const made = (d) => [d.records['mrp.production']?.length ?? 0, d.records['purchase.order'].length];
   const [mos, pos] = made(db);
   assert.deepEqual(made(orderOrderpoints(db, [rule.id])), [mos, pos + 1]);
-  assert.equal(models['stock.warehouse.orderpoint'].onchange({ product_id: prod.id }, 'product_id', db).route_id, 'buy');
+  assert.equal(models['stock.warehouse.orderpoint'].onchange({ product_id: prod.id }, 'product_id', db).route_id, undefined);
 });

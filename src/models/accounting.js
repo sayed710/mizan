@@ -2928,7 +2928,7 @@ const invoiceLineField = {
     collapse_composition: { type: 'boolean', label: 'Hide Composition', hidden: true },
     collapse_prices: { type: 'boolean', label: 'Hide Prices', hidden: true },
     sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
-    procurement_route: { type: 'selection', label: 'Route', readonly: true, hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
+    procurement_route: { type: 'selection', label: 'Route', readonly: true, hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['mto_resupply', 'Resupply on Order'], ['dropship', 'Dropship']] },
     combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true },
     combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true },
     purchase_line_id: { type: 'many2one', relation: 'purchase.order.line', label: 'Purchase Order Line', optional: 'hide', domain: (line, row, db) => { const po = !line.display_type && db && read(db, 'purchase.order', line.purchase_id); return Boolean(po && (po.company_id ?? 1) === (row?.company_id ?? 1) && (!row?.parent_partner_id || sameCommercialPartner(db, po.partner_id, row.parent_partner_id))); } },

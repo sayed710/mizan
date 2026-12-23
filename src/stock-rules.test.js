@@ -10,6 +10,7 @@ import { createCompany } from './models/company.js';
 import { ensureWarehouseLocations, resupplyTransfer } from './models/warehouse.js';
 import { routeAction, replenish } from './models/routes.js';
 import { ensureWarehouseRoutes, getRule, globalRoute, routeRules } from './models/stock-rules.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 
 const run = (db, model, id, label) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id)).db;
 const mainWh = (db) => search(db, 'stock.warehouse', { includeArchived: true }).find((w) => w.code === 'WH');
@@ -279,7 +280,7 @@ function legacyDatabase() {
 test('migration 116 generates rules for existing warehouses and keeps old route supply lines', () => {
   const legacy = legacyDatabase();
   const db = migrate(legacy);
-  assert.equal(db.schema_version, 117);
+  assert.equal(db.schema_version, 118);
   const wh = mainWh(db);
   assert.equal(read(db, 'stock.route', wh.reception_route_id).name, 'Main Warehouse: Receive in 3 steps (input + quality + stock)');
   assert.equal(shape(db, wh.delivery_route_id).length, 3);
@@ -337,7 +338,7 @@ test('every existing flow produces the same documents with the generated rules a
     },
     resupply: (db) => resupplyTransfer(db, search(db, 'stock.warehouse').find((w) => w.code === 'DEP').id, mainWh(db).id, [{ product_id: 7, qty: 2 }]),
     reordering: (db) => {
-      const { db: next } = create(db, 'stock.warehouse.orderpoint', { product_id: 8, warehouse_id: mainWh(db).id, location_id: mainWh(db).lot_stock_id, product_min_qty: 500, product_max_qty: 600, trigger: 'auto', route_id: 'buy' });
+      const { db: next } = create(db, 'stock.warehouse.orderpoint', { product_id: 8, warehouse_id: mainWh(db).id, location_id: mainWh(db).lot_stock_id, product_min_qty: 500, product_max_qty: 600, trigger: 'auto', route_id: companyRouteId(db, 'buy') });
       return replenish(write(next, 'product', 8, { vendor_id: 2 }));
     },
   };

@@ -89,11 +89,14 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
   // `_find_candidate` and updates it with `_update_purchase_order_line`, which changes only
   // product_qty and price_unit. Pinned in src/product-replenish.test.js.
   const newLineDate = op.line_date ? { date_planned: op.line_date } : {};
+  // A line feeding a transfer (Odoo move_dest_ids: the buy rule reached through a make-to-order pull) is its own line:
+  // that transfer, not the line, counts the goods for the reordering rule.
+  const dest = op.move_dest_picking_id ? { move_dest_picking_id: op.move_dest_picking_id } : {};
 
   if (existingRfq) {
     const lines = [...(existingRfq.order_line ?? [])];
     const onDate = existingRfq.date_order || at;
-    const lineIdx = lines.findIndex(ownLine);
+    const lineIdx = dest.move_dest_picking_id ? -1 : lines.findIndex((l) => ownLine(l) && !l.move_dest_picking_id);
     if (lineIdx >= 0) {
       // Merge into the existing line (Odoo's `_update_purchase_order_line`): quantity and price
       // only; date_planned stays as it was, so newLineDate is deliberately not applied here.
@@ -113,7 +116,7 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
       };
     } else {
       const linePrice = priceForQty(qty, stockUnit, existingRfq.currency_id ?? null, onDate) ?? 0;
-      lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax, ...newLineDate });
+      lines.push({ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: linePrice, ...lineUnit, ...tax, ...newLineDate, ...dest });
     }
     return { db: write(next, 'purchase.order', existingRfq.id, { order_line: lines }), orderId: existingRfq.id };
   }
@@ -127,7 +130,7 @@ export function buyOrderpointOrder(db, op, prod, qty, at = today()) {
 
   const out = create(next, 'purchase.order', {
     partner_id: vendor,
-    order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax, ...newLineDate }],
+    order_line: [{ product_id: op.product_id, orderpoint_id: op.id, qty, price_unit: priceUnit, ...lineUnit, ...tax, ...newLineDate, ...dest }],
     origin: op.origin ?? 'Replenishment',
     company_id: companyId,
     ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),

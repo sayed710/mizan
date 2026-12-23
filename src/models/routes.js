@@ -7,19 +7,22 @@ import { rateAt } from './currency.js';
 import { convert, convertPrice, lineToStockQty, stockUomId, uomForLegacy, unitsCompatible } from './uom.js';
 import { lineDestination } from './putaway.js';
 import { doneQty, freeQtyAt } from './picking.js';
-import { getRule } from './stock-rule-search.js';
+import { getRule, routeRules } from './stock-rule-search.js';
 import { mainWarehouse } from './stock-location.js';
+import { resupplyChain } from './resupply.js';
 import { categoryRouteIds, customerLocationId, productRouteIds, productSupplyKind, ruleSupply } from './product-routes.js';
 export { applyLandedCost } from './landed-costs.js';
 
-const SUPPLY_ACTIONS = ['stock', 'mto_buy', 'mto_make', 'dropship'];
+const SUPPLY_ACTIONS = ['stock', 'mto_buy', 'mto_make', 'mto_resupply', 'dropship'];
+// The actions a Mizan supply line (route.supply_rule_ids) can take.
+const SUPPLY_LINE_ACTIONS = ['stock', 'mto_buy', 'mto_make', 'dropship'];
 
 /** A Mizan supply line (route.supply_rule_ids) of `route` that applies to the product and package. */
 function supplyLineAction(db, product, route, line) {
   const categoryIds = new Set();
   for (let c = read(db, 'product.category', product.categ_id); c && !categoryIds.has(c.id); c = read(db, 'product.category', c.parent_id)) categoryIds.add(c.id);
   const rule = [...(route.supply_rule_ids ?? [])].filter((r) => (!r.product_id || r.product_id === product.id) && (!r.categ_id || categoryIds.has(r.categ_id)) && (!r.package_id || r.package_id === line.package_id)).sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10))[0];
-  if (!rule || !SUPPLY_ACTIONS.includes(rule.action)) throw new Error('The selected route has no applicable rule');
+  if (!rule || !SUPPLY_LINE_ACTIONS.includes(rule.action)) throw new Error('The selected route has no applicable rule');
   return rule.action;
 }
 
@@ -41,7 +44,9 @@ export function routeSupply(db, product, line = {}, ctx = {}) {
   }
   const own = productRouteIds(product).filter((id) => !read(db, 'stock.route', id)?.global_route);
   const first = [line.route_id, pkg?.route_id, ...own, ...categoryRouteIds(db, product.categ_id)].map((id) => id && read(db, 'stock.route', id)).find((r) => r && r.active !== false);
-  if (first && (first.supply_rule_ids ?? []).length) return { action: supplyLineAction(db, product, first, line), rule: null };
+  // A resupply route's generated From Stock line predates its transit rules (resupply.js): its rules decide.
+  const ruled = first?.supplied_wh_id && routeRules(db, first.id).length > 0;
+  if (first && !ruled && (first.supply_rule_ids ?? []).length) return { action: supplyLineAction(db, product, first, line), rule: null };
   const company = ctx.company_id ?? product.company_id ?? 1;
   const customers = customerLocationId(db, company);
   if (!customers) return { action: productSupplyKind(db, product), rule: null };
@@ -58,7 +63,7 @@ export function routeSupply(db, product, line = {}, ctx = {}) {
   return ruleSupply(db, product.id, rule, values, (src) => freeQtyAt(db, product.id, { company, locationId: src }));
 }
 
-/** The supply action of a sale line (routeSupply): stock, mto_buy, mto_make or dropship. */
+/** The supply action of a sale line (routeSupply): stock, mto_buy, mto_make, mto_resupply or dropship. */
 export const routeAction = (db, product, line = {}, ctx = {}) => routeSupply(db, product, line, ctx).action;
 
 /**
@@ -81,6 +86,7 @@ export function procurementVendor(db, product, { qty = 0, uomId = null, companyI
  * - stock (default): served from stock by the delivery order;
  * - mto_buy: an RFQ to the product vendor for the ordered quantity;
  * - mto_make: a manufacturing order (with the product's BoM) for the ordered quantity;
+ * - mto_resupply: the resupply chain from the supplier warehouse through transit into the order's warehouse;
  * - dropship: an RFQ to the vendor shipped straight to the customer (no delivery from our stock).
  * Returns { db, stockLines } where stockLines still go through our warehouse.
  */
@@ -108,6 +114,14 @@ export function procure(db, order) {
       if (!vendor) throw new Error(`${p.name}: set a vendor to buy on order`);
       const key = `buy:${vendor}`;
       rfqs.set(key, [...(rfqs.get(key) ?? []), { product_id: p.id, qty: demand, price_unit: purchasePrice, tax: 14, so_line: lineIndex, ...(line.uom_id ? { uom_id: line.uom_id } : {}) }]);
+    } else if (route === 'mto_resupply') {
+      // Odoo: the make-to-order delivery rule's source is supplied by the resupply route's transit rules.
+      const { route: resupplyRoute } = routeSupply(next, p, { ...line, procurement_route: undefined }, { company_id: order.company_id, warehouse_id: order.warehouse_id });
+      if (!resupplyRoute) throw new Error('The selected route has no applicable rule');
+      // The chain belongs to the sale (Odoo: its moves carry the sale's reference), so cancelling the sale cancels it
+      // and the delivery waits for what it brings; its own moves take the supplier warehouse's stock.
+      next = resupplyChain(next, { route: resupplyRoute, product_id: p.id, qty: lineToStockQty(next, line, p), origin: order.name,
+        link: { sale_id: order.id }, move: { so_line: lineIndex, procurement_route: 'stock' } });
     } else if (route === 'mto_make') {
       const bom = search(next, 'mrp.bom').find((b) => b.product_id === p.id);
       if (!bom) throw new Error(`${p.name}: create a bill of materials to manufacture on order`);
