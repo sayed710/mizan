@@ -6581,6 +6581,7 @@ const ar = {
   'A transfer cannot be allocated from itself': 'لا يمكن تخصيص التحويل من نفسه',
   'Select an existing source transfer for the allocation': 'اختر تحويل مصدر موجوداً للتخصيص',
   'The allocated source transfer must belong to the same company': 'يجب أن يتبع تحويل المصدر المخصّص الشركة نفسها',
+  'Unassign the goods allocated from this transfer before changing its company or operation type': 'ألغِ تخصيص البضاعة المخصّصة من هذا التحويل قبل تغيير شركته أو نوع عمليته',
   'Goods can only be allocated from an incoming or internal transfer': 'لا يمكن تخصيص البضاعة إلا من تحويل وارد أو داخلي',
   'Goods cannot be allocated from a cancelled transfer': 'لا يمكن تخصيص البضاعة من تحويل ملغى',
   'The source transfer does not have this product': 'تحويل المصدر لا يحتوي على هذا المنتج',

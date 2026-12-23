@@ -19,7 +19,7 @@ import { lineForecast, pickingAvailability } from './models/picking-availability
 import { showAllocationReport } from './models/picking-type.js';
 import { autoPrintReports, autoPrintTarget } from './models/stock-print.js';
 import { allocationLabels } from './models/labels.js';
-import { allocationReport, assign, assignAll, unassign } from './models/allocation.js';
+import { allocationGuard, allocationReport, assign, assignAll, unassign } from './models/allocation.js';
 import { pendingSource } from './models/allocation-source.js';
 import { setupDom, find } from './test-support/dom.js';
 
@@ -271,6 +271,54 @@ test('a line that is split by an allocation is counted in the stock unit', () =>
   let db = write(d.db, 'stock.picking', d.id, { move_ids: [{ product_id: e.prodId, qty: 12, unit_id: dozen }] });
   db = assign(db, [r.id], d.id, e.prodId, 10);
   assert.deepEqual(pick(db, d.id).move_ids.map((l) => [l.qty, l.unit_id]), [[10, null], [2, null]]);
+});
+
+test('a partly reserved line in another unit splits into the stock unit and joins again when it is unassigned', () => {
+  const e = setupEnv();
+  const dozen = search(e.db, 'uom.uom').find((u) => u.name === 'Dozens').id;
+  const have = makeReceipt(e.db, e.wh, 5, { product_id: e.prodId });
+  const r = makeReceipt(press(have.db, 'stock.picking', have.id, 'Validate').db, e.wh, 10, { product_id: e.prodId });
+  const d = makeDelivery(r.db, e.wh, 12, { product_id: e.prodId });
+  let db = write(d.db, 'stock.picking', d.id, { move_ids: pick(d.db, d.id).move_ids.map((l) => ({ ...l, unit_id: dozen })) });
+  db = assign(db, [r.id], d.id, e.prodId, 7);
+  assert.deepEqual(pick(db, d.id).move_ids.map((l) => [l.qty, l.unit_id ?? null, heldQty(pick(db, d.id), l)]), [[5, null, 5], [7, null, 0]]);
+  db = unassign(db, [r.id], d.id, e.prodId);
+  assert.deepEqual(pick(db, d.id).move_ids.map((l) => [l.qty, heldQty(pick(db, d.id), l)]), [[12, 5]]);
+});
+
+test('allocating a second product keeps what an earlier receipt already reserved', () => {
+  const e = setupEnv();
+  const other = create(e.db, 'product', { name: 'Widget B', type: 'goods', list_price: 1 });
+  const a = makeReceipt(other.db, e.wh, 4, { product_id: e.prodId });
+  const b = makeReceipt(a.db, e.wh, 3, { product_id: other.id });
+  const d = create(b.db, 'stock.picking', {
+    picking_type: 'outgoing', picking_type_id: e.wh.out_type_id, warehouse_id: e.wh.id, location_id: e.wh.lot_stock_id, state: 'draft', move_type: 'direct',
+    move_ids: [{ product_id: e.prodId, qty: 4 }, { product_id: other.id, qty: 3 }],
+  });
+  let db = press(d.db, 'stock.picking', d.id, 'Mark as Todo').db;
+  db = press(assign(db, [a.id], d.id, e.prodId, 4), 'stock.picking', a.id, 'Validate').db;
+  const held = () => pick(db, d.id).move_ids.map((l) => [l.product_id, heldQty(pick(db, d.id), l)]);
+  assert.deepEqual(held(), [[e.prodId, 4], [other.id, 0]]);
+  db = assign(db, [b.id], d.id, other.id, 3);
+  assert.deepEqual(held(), [[e.prodId, 4], [other.id, 0]]);
+});
+
+test('a product taken off the receipt frees its deliveries, and an allocated receipt keeps its company and type', () => {
+  const e = setupEnv();
+  const r = makeReceipt(e.db, e.wh, 5, { product_id: e.prodId });
+  const d = makeDelivery(r.db, e.wh, 4, { product_id: e.prodId });
+  const db = assign(d.db, [r.id], d.id, e.prodId, 4);
+  const swapped = write(db, 'stock.picking', r.id, { move_ids: [{ product_id: e.lotProdId, qty: 5 }] });
+  assert.deepEqual(pick(swapped, d.id).move_ids.map((l) => [l.qty, l.allocated_from ?? null]), [[4, null]]);
+
+  const second = createCompany(db, { name: 'Second Co' });
+  const guard = (id, vals) => {
+    const before = pick(second.db, id);
+    return allocationGuard(second.db, before, { ...before, ...vals });
+  };
+  assert.match(guard(r.id, { company_id: second.id }), /Unassign the goods/);
+  assert.match(guard(r.id, { picking_type: 'outgoing' }), /Unassign the goods/);
+  assert.match(guard(d.id, { company_id: second.id }), /same company/);
 });
 
 test('two receipts for one delivery and lots/packages on the receipt', () => {
