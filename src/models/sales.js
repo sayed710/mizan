@@ -811,7 +811,7 @@ export const salesModels = {
                     if (allocation.qty > skip) billed.push({ product_id: allocation.product_id, remaining: allocation.qty - skip, unit_cost: allocation.value / allocation.qty });
                   }
                 }
-                const lines = p.move_ids.map((m) => {
+                const lines = p.move_ids.map((m, pickingLine) => {
                   const prod = read(d, 'product', m.product_id);
                   const company = p.company_id ?? 1;
                   const retLot = prod?.lot_valuated ? (m.lot_id ? read(d, 'stock.lot', m.lot_id) : findLotByName(d, prod.id, m.lot_name, company)) : null;
@@ -836,7 +836,7 @@ export const salesModels = {
                   const unit_cost = qty ? source.reduce((s, l) => s + Math.abs(l.value), 0) / qty
                     : po ? (value + left * (Number(read(d, 'product', m.product_id)?.cost) || 0)) / Number(m.qty) : undefined;
                   const hasOutput = Boolean(prod && productProperty(d, prod, 'property_stock_account_output_categ_id', p.company_id ?? 1));
-                  return { ...m, location_id: sign > 0 ? lineDestination(p, m) : m.location_id ?? p.location_id ?? null, package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: original ? { counterpart_role: sign > 0 ? (hasOutput ? 'output' : 'cogs') : 'input' } : {} };
+                  return { ...m, location_id: sign > 0 ? lineDestination(p, m) : m.location_id ?? p.location_id ?? null, package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: { pickingLine, ...(original ? { counterpart_role: sign > 0 ? (hasOutput ? 'output' : 'cogs') : 'input' } : {}) } };
                 });
                 return moveValued(applyLots(d, p, sign || 0), lines, sign, { date, reference: p.name, pickingId: p.id,
                   stockLine: { company_id: p.company_id } });
