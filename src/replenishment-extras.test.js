@@ -546,7 +546,7 @@ test('Item 5: ReplenishmentInfo formats numbers like lists and uses dir="ltr" fo
   await React.act(async () => root.unmount());
 });
 
-test('Item 6: findMissingAutoRules skips kit (phantom) BoM and other-company BoM, keeps normal BoM', () => {
+test('Item 6: findMissingAutoRules skips other-company BoM, keeps this company BoM', () => {
   const at = today();
   const base = makeScenario();
   let db = create(base.db, 'res.company', { name: 'Other Co', horizon_days: 365 }).db;
@@ -555,14 +555,13 @@ test('Item 6: findMissingAutoRules skips kit (phantom) BoM and other-company BoM
     const res = create(d, 'product', { name, type: 'goods', is_storable: true, company_id: 1 });
     return [res.db, res.id];
   };
-  let pKit, pNorm, pOther;
-  [db, pKit] = mkProd(db, 'Kit Prod');
+  let pPlain, pNorm, pOther;
+  [db, pPlain] = mkProd(db, 'Plain Prod');
   [db, pNorm] = mkProd(db, 'Normal BoM Prod');
   [db, pOther] = mkProd(db, 'Other Co BoM Prod');
-  db = create(db, 'mrp.bom', { name: 'Kit BoM', product_id: pKit, product_qty: 1, type: 'phantom', company_id: 1, components: [] }).db;
-  db = create(db, 'mrp.bom', { name: 'Normal BoM', product_id: pNorm, product_qty: 1, type: 'normal', company_id: 1, components: [] }).db;
-  db = create(db, 'mrp.bom', { name: 'C2 BoM', product_id: pOther, product_qty: 1, type: 'normal', company_id: c2.id, components: [] }).db;
-  db = addPick(db, 'outgoing', base.wh, base.cust, { id: pKit, uom_id: base.prod.uom_id }, 3, at);
+  db = create(db, 'mrp.bom', { name: 'Normal BoM', product_id: pNorm, product_qty: 1, company_id: 1, components: [] }).db;
+  db = create(db, 'mrp.bom', { name: 'C2 BoM', product_id: pOther, product_qty: 1, company_id: c2.id, components: [] }).db;
+  db = addPick(db, 'outgoing', base.wh, base.cust, { id: pPlain, uom_id: base.prod.uom_id }, 3, at);
   db = addPick(db, 'outgoing', base.wh, base.cust, { id: pNorm, uom_id: base.prod.uom_id }, 3, at);
   db = addPick(db, 'outgoing', base.wh, base.cust, { id: pOther, uom_id: base.prod.uom_id }, 3, at);
   const out = refreshReplenishment(db, { at });
@@ -571,10 +570,36 @@ test('Item 6: findMissingAutoRules skips kit (phantom) BoM and other-company BoM
     const r = rules.find((x) => x.product_id === productId);
     return [r?.route_id, orderpointKind(out, r)];
   };
-  assert.deepEqual(kind(pKit), [null, 'buy']);
+  assert.deepEqual(kind(pPlain), [null, 'buy']);
   assert.deepEqual(kind(pNorm), [null, 'manufacture']);
   assert.deepEqual(kind(pOther), [null, 'buy']);
   assert.equal(rules.find((r) => r.product_id === pNorm)?.effective_route_id, companyRouteId(out, 'manufacture'));
+});
+
+test('Item 6b: findMissingAutoRules ignores an older stored BoM that still carries type phantom/kit', () => {
+  const at = today();
+  const base = makeScenario();
+  let db = base.db;
+  const mkProd = (d, name) => {
+    const res = create(d, 'product', { name, type: 'goods', is_storable: true, company_id: 1 });
+    return [res.db, res.id];
+  };
+  let pPhantom, pKit, pNorm;
+  [db, pPhantom] = mkProd(db, 'Legacy Phantom Prod');
+  [db, pKit] = mkProd(db, 'Legacy Kit Prod');
+  [db, pNorm] = mkProd(db, 'Normal BoM Prod');
+  db = create(db, 'mrp.bom', { name: 'Normal BoM', product_id: pNorm, product_qty: 1, company_id: 1, components: [] }).db;
+  // mrp.bom declares no `type`; older local or imported data may still hold one, so put those records in directly.
+  for (const [name, productId, type] of [['Legacy Phantom', pPhantom, 'phantom'], ['Legacy Kit', pKit, 'kit']]) {
+    const made = create(db, 'mrp.bom', { name, product_id: productId, product_qty: 1, company_id: 1, components: [] });
+    db = { ...made.db, records: { ...made.db.records, 'mrp.bom': made.db.records['mrp.bom'].map((b) => (b.id === made.id ? { ...b, type } : b)) } };
+  }
+  for (const id of [pPhantom, pKit, pNorm]) db = addPick(db, 'outgoing', base.wh, base.cust, { id, uom_id: base.prod.uom_id }, 3, at);
+  const out = refreshReplenishment(db, { at });
+  const rules = search(out, 'stock.warehouse.orderpoint');
+  assert.equal(orderpointKind(out, rules.find((r) => r.product_id === pPhantom)), 'buy');
+  assert.equal(orderpointKind(out, rules.find((r) => r.product_id === pKit)), 'buy');
+  assert.equal(orderpointKind(out, rules.find((r) => r.product_id === pNorm)), 'manufacture');
 });
 
 test('Item 7: computeSnoozeInfo formats month name in current language', async () => {
