@@ -79,6 +79,7 @@ test('W4: a cancel may take back only what confirming recorded on the codes', ()
   const cancel = (loyalty_uses) => () => sync(db, forge(cancelOrder(db, 'sale.order', read(db, 'sale.order', sold.id)), 'sale.order', sold.id, { loyalty_uses }), { author: 'boss', isAdmin: false });
   assert.equal(read(cancel([{ programId: 1, spent: 5 }])(), 'sale.order', sold.id).state, 'cancel');
   assert.throws(cancel([]), /cannot change|does not match the codes/);
+  assert.throws(cancel([{ programId: 1, spent: 5 }, { programId: 3, earn: true }]), /cannot change|does not match the codes/);
   assert.throws(cancel([{ programId: 1, spent: 1 }]), /cannot change|does not match the codes/);
 });
 

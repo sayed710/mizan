@@ -154,7 +154,7 @@ function moneyError(db, before, r, ctx) {
   if ((before.order_line ?? []).some((l, i) => l.sale_line_key && r.order_line?.[i]?.sale_line_key !== l.sale_line_key)) return SETTLED_ERROR;
   const changed = (field, empty = null) => stable(before[field] ?? empty) !== stable(r[field] ?? empty);
   // Cancel gives the rewards back, which removes only what confirming recorded on them.
-  const loyalty = r.state === 'cancel' && before.state !== 'cancel' ? spentOnly(before.loyalty_uses) !== spentOnly(r.loyalty_uses) : changed('loyalty_uses', []);
+  const loyalty = r.state === 'cancel' && before.state !== 'cancel' ? spentOnly(before.loyalty_uses) !== stable(r.loyalty_uses ?? []) : changed('loyalty_uses', []);
   if (changed('company_id', 1) || changed('currency_id') || changed('fiscal_position_id') || changed('warehouse_id') || loyalty) return SETTLED_ERROR;
   if (stable(lineTaxSnapshots(before.order_line)) !== stable(lineTaxSnapshots((r.order_line ?? []).slice(0, before.order_line?.length ?? 0)))) return SETTLED_ERROR;
   // Reversing a payment of the order updates what the order shows as paid.
