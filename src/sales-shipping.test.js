@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search, setActiveCompany, write } from './orm.js';
+import { create, read, search, setActiveCompany, withPropertyCompany, write } from './orm.js';
 import { visibleTo } from './company-visibility.js';
 import { MIGRATIONS } from './migrations.js';
 import { models } from './models/index.js';
-import { orderWeight, shippingPrice } from './models/logistics.js';
+import { orderCarrier, orderWeight, shippingPrice } from './models/logistics.js';
 import { applyDiff, diffDb } from './sync.js';
 import { cartTotals, websiteCarriers } from './models/shop.js';
 import { seed } from './seed.js';
@@ -243,4 +243,58 @@ test('a delivery method is shared until it has a company; migration 120 clears t
     setActiveCompany(1);
     assert.ok(carrier(own.db, 'Standard Delivery') && !carrier(own.db, 'Branch Courier'));
   } finally { setActiveCompany(null); }
+});
+
+test('the Delivery Methods form keeps every logistics group beside Published', () => {
+  const fields = models['delivery.carrier'].form.groups.flat();
+  for (const f of ['is_published', 'product_id', 'company_id', 'carrier_description']) assert.ok(fields.includes(f), f);
+});
+
+test('W5: a company-currency blanket order keeps its currency for a vendor who buys in another', () => {
+  const base = seed();
+  const eur = search(base, 'res.currency').find((c) => c.name === 'EUR').id;
+  const item = buyOnOrder(write(base, 'res.partner', 2, { property_purchase_currency_id: eur }));
+  const agreement = create(item.db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, line_ids: [{ product_id: item.id, product_qty: 100, price_unit: 70 }] });
+  const made = sell(run(agreement.db, 'purchase.requisition', agreement.id, 'Confirm'), item.id);
+  const [rfq] = rfqs(confirm(made), made.id);
+  assert.deepEqual([rfq.requisition_id, rfq.currency_id ?? null, rfq.order_line[0].price_unit], [agreement.id, null, 70]);
+});
+
+test('W5: a blanket order counts only the lines going to its own RFQ', () => {
+  const item = buyOnOrder(seed(), { vendor_id: null });
+  const agreement = create(item.db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, line_ids: [{ product_id: item.id, product_qty: 100, price_unit: 70 }] });
+  // 60 units go to another vendor's price; the 45 left fit the agreement's 100.
+  const db = pricelist(run(agreement.db, 'purchase.requisition', agreement.id, 'Confirm'), item.id, { partner_id: 3, price: 50, min_qty: 50, sequence: 1 });
+  const made = create(db, 'sale.order', { partner_id: 1, order_line: [60, 45].map((qty) => ({ product_id: item.id, qty, price_unit: 300, tax: 14 })) });
+  assert.deepEqual(rfqs(confirm(made), made.id).map((r) => [r.partner_id, r.requisition_id ?? null, r.order_line[0].price_unit]),
+    [[3, null, 50], [2, agreement.id, 70]]);
+});
+
+test('W9: shipping weight is not rounded up to the product unit step', () => {
+  const base = seed();
+  const unit = (name) => search(base, 'uom.uom').find((u) => u.name === name).id;
+  const { db, id } = goods(base, { uom_id: unit('kg') });
+  assert.equal(orderWeight(db, [{ product_id: id, qty: 1004, uom_id: unit('g') }]), 1);
+});
+
+test('M11: each company keeps its own delivery method on a shared contact', () => {
+  const branch = create(seed(), 'res.company', { name: 'Branch' });
+  const own = create(branch.db, 'delivery.carrier', { name: 'Branch Courier', delivery_type: 'fixed', fixed_price: 5, company_id: branch.id });
+  const standard = carrier(own.db, 'Standard Delivery').id;
+  const main = write(own.db, 'res.partner', 1, { property_delivery_carrier_id: standard });
+  const both = withPropertyCompany(branch.id, () => write(main, 'res.partner', 1, { property_delivery_carrier_id: own.id }));
+  const defaultFor = (db, company_id) => orderCarrier(db, { partner_id: 1, company_id })?.id ?? null;
+  assert.deepEqual([defaultFor(both, 1), defaultFor(both, branch.id)], [standard, own.id]);
+  assert.equal(read(both, 'res.partner', 1).property_delivery_carrier_id, standard);
+  assert.equal(withPropertyCompany(branch.id, () => read(both, 'res.partner', 1).property_delivery_carrier_id), own.id);
+  // The rows reach the server, and clearing one company's leaves the other's.
+  const synced = applyDiff(main, diffDb(main, both), boss);
+  assert.equal(defaultFor(synced, branch.id), own.id);
+  const cleared = write(both, 'res.partner', 1, { property_delivery_carrier_id: null });
+  assert.deepEqual([defaultFor(cleared, 1), defaultFor(cleared, branch.id)], [null, own.id]);
+
+  const { domain } = models['res.partner'].fields.property_delivery_carrier_id;
+  const offered = () => search(both, 'delivery.carrier').filter((c) => domain(c, {}, both)).map((c) => c.id);
+  assert.ok(offered().includes(standard) && !offered().includes(own.id));
+  assert.ok(withPropertyCompany(branch.id, offered).includes(own.id));
 });

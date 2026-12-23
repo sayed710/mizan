@@ -1,5 +1,5 @@
 // Delivery methods, lots & serial numbers, phone calls, IoT devices.
-import { create, getActiveCompany, read, search, write } from '../orm.js';
+import { create, getActiveCompany, getPropertyCompany, read, search, write } from '../orm.js';
 import { amounts, commercialPartnerId, companyRoundingMethod, today } from './common.js';
 import { documentCurrency, round, roundCurrency } from '../money.js';
 import { rateAt, toCompany } from './currency.js';
@@ -24,7 +24,7 @@ export const getLotReceiptDate = () => lotReceiptDate;
 export const orderWeight = (db, lines = []) => round(lines.reduce((sum, line) => {
   const product = read(db, 'product', line.product_id);
   if (!product || line.is_delivery || isSectionOrNote(line) || ['service', 'combo'].includes(product.type) || !(Number(line.qty) > 0)) return sum;
-  return sum + lineToStockQty(db, line, product) * (Number(product.weight) || 0);
+  return sum + lineToStockQty(db, line, product, { round: false }) * (Number(product.weight) || 0);
 }, 0));
 
 const shippingService = (db) => search(db, 'product', { includeArchived: true }).find((p) => p.default_code === 'SHIP');
@@ -70,12 +70,28 @@ export function shippingPrice(db, carrier, order) {
   throw new Error('This carrier is priced through its API (server integration)');
 }
 
+/**
+ * A contact's default delivery method in a company. Odoo declares it company_dependent, so each company keeps its own:
+ * one `delivery_carrier_lines` row per company (a row without a company is company 1's).
+ */
+const partnerCarrierId = (partner, companyId) => (partner?.delivery_carrier_lines ?? []).find((l) => (l.company_id ?? 1) === companyId)?.carrier_id ?? null;
+const propertyCompany = (db) => getPropertyCompany() ?? db?.settings?.current_company_id ?? 1;
+
+/** A write of the per-company field becomes a change of the current company's row; the field itself is never stored. */
+function storePartnerCarrier(db, vals, before) {
+  if (!vals || !('property_delivery_carrier_id' in vals)) return vals;
+  const { property_delivery_carrier_id: carrierId, ...rest } = vals;
+  const companyId = propertyCompany(db);
+  const others = (rest.delivery_carrier_lines ?? before?.delivery_carrier_lines ?? []).filter((l) => (l.company_id ?? 1) !== companyId);
+  return { ...rest, delivery_carrier_lines: carrierId ? [...others, { company_id: companyId, carrier_id: carrierId }] : others };
+}
+
 /** The order's delivery method, else the default of its delivery address or of that contact's company. */
 export function orderCarrier(db, order) {
   if (order.carrier_id) return read(db, 'delivery.carrier', order.carrier_id) ?? null;
   const partnerId = order.partner_shipping_id ?? order.partner_id;
   for (const id of [partnerId, commercialPartnerId(db, partnerId)]) {
-    const carrier = read(db, 'delivery.carrier', read(db, 'res.partner', id)?.property_delivery_carrier_id);
+    const carrier = read(db, 'delivery.carrier', partnerCarrierId(read(db, 'res.partner', id), order.company_id ?? 1));
     if (carrier && (!carrier.company_id || carrier.company_id === (order.company_id ?? 1))) return carrier;
   }
   return null;
@@ -107,11 +123,32 @@ export function declareDeliveryFields(models) {
     const lines = models[name].fields[key];
     extend(name, { [key]: { ...lines, fields: { ...lines.fields, is_delivery: { type: 'boolean', label: 'Is a Delivery', readonly: true, hidden: true } } } });
   }
-  const { form } = models['res.partner'];
-  extend('res.partner', { property_delivery_carrier_id: { type: 'many2one', relation: 'delivery.carrier', label: 'Delivery Method', help: 'Used in sales orders.' } }, {
+  const { form, prepareCreate, prepareWrite } = models['res.partner'];
+  extend('res.partner', {
+    // Shown and edited for the current company, stored in delivery_carrier_lines only (as Supplier Currency is).
+    property_delivery_carrier_id: {
+      type: 'many2one', relation: 'delivery.carrier', label: 'Delivery Method', help: 'Used in sales orders.', editable: true,
+      compute: (r, db) => partnerCarrierId(r, propertyCompany(db)),
+      domain: (carrier, partner, db) => !carrier.company_id || carrier.company_id === propertyCompany(db),
+    },
+    delivery_carrier_lines: {
+      type: 'one2many', label: 'Delivery Method', hidden: true,
+      // Sync merges edits row by company: users changing different companies' values do not conflict.
+      mergeKey: (line) => line?.company_id ?? 1,
+      fields: {
+        company_id: { type: 'many2one', relation: 'res.company', label: 'Company' },
+        carrier_id: { type: 'many2one', relation: 'delivery.carrier', label: 'Delivery Method' },
+      },
+    },
+  }, {
     ...form,
     tabs: form.tabs.map((tab) => ({ ...tab, ...(tab.groups ? { groups: tab.groups.map((g) => (g.title === 'Sales' ? { ...g, fields: [...g.fields, 'property_delivery_carrier_id'] } : g)) } : {}) })),
   });
+  const storing = (prepare) => (db, vals, before) => {
+    const prepared = prepare?.(db, vals, before) ?? { db, vals };
+    return { ...prepared, vals: storePartnerCarrier(prepared.db, prepared.vals, before) };
+  };
+  models['res.partner'] = { ...models['res.partner'], prepareCreate: storing(prepareCreate), prepareWrite: storing(prepareWrite) };
 }
 
 /** Check the common requirements for a tracked transfer line. */

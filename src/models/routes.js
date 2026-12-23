@@ -120,17 +120,19 @@ export function supplyLines(db, order) {
 
 /**
  * The terms of a line bought for a sale (Odoo purchase_stock _prepare_purchase_order): the vendor pricelist price in its
- * currency (else the vendor's purchase currency), else the product `cost`, and the product's vendor taxes through the
+ * currency (a row without one is in the company currency; no row at all takes the vendor's purchase currency and the
+ * product `cost`), and the product's vendor taxes through the
  * vendor's fiscal position. `requisition_id` is the blanket order whose price it is, when one can still serve the
- * quantity on top of `alongside`. Without an exchange rate the line keeps the cost as a pending price, repriced when
+ * quantity on top of its own lines in `alongside` (each tagged with its RFQ's agreement). Without an exchange rate the line keeps the cost as a pending price, repriced when
  * the RFQ is sent or confirmed, so a missing rate never blocks the sale.
  */
 function buyTerms(db, product, { vendor, qty, uomId, date, companyId, cost, alongside }) {
-  const accept = (s) => !s.purchase_requisition_id || blanketCanServe(db, s.purchase_requisition_id, product.id, qty, { uomId, date, companyId, alongside });
+  const accept = (s) => !s.purchase_requisition_id || blanketCanServe(db, s.purchase_requisition_id, product.id, qty, { uomId, date, companyId,
+    alongside: alongside.filter((l) => l.product_id === product.id && l.requisition_id === s.purchase_requisition_id) });
   const seller = { partnerId: vendor, qty, uomId, date, companyId, accept };
   const info = vendorLine(db, product.id, seller);
   const own = (read(db, 'res.partner', vendor)?.purchase_currency_lines ?? []).find((l) => (l.company_id ?? 1) === companyId)?.currency_id;
-  const currencyId = info?.currency_id ?? search(db, 'res.currency').find((c) => c.name === info?.currency)?.id ?? own ?? null;
+  const currencyId = info ? info.currency_id ?? search(db, 'res.currency').find((c) => c.name === info.currency)?.id ?? null : own ?? null;
   const fiscalPositionId = fiscalPositionFor(db, vendor, companyId);
   const terms = { fiscal_position_id: fiscalPositionId, tax: productTax(db, product, 'purchase', fiscalPositionId, companyId) ?? { tax: 0 } };
   try {
@@ -166,7 +168,7 @@ export function procure(db, order, { missing = new Map(), lineDates = [], delays
   const buy = (kind, vendor, product, qty, uomId, cost, line) => {
     const companyId = order.company_id ?? 1;
     const date = line.order_by > today() ? line.order_by : today();
-    const alongside = [...rfqs.values()].flatMap((r) => r.lines).filter((l) => l.product_id === product.id);
+    const alongside = [...rfqs.values()].flatMap((r) => r.lines.map((l) => ({ ...l, requisition_id: r.head.requisition_id })));
     const { price, tax, ...head } = buyTerms(next, product, { vendor, qty, uomId, date, companyId, cost, alongside });
     const key = [kind, vendor, head.currency_id, head.requisition_id].join(':');
     const rfq = rfqs.get(key) ?? { kind, vendor, head, lines: [] };
