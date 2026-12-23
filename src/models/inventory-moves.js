@@ -9,7 +9,7 @@ import { uomForLegacy } from './uom.js';
 
 const EPS = 1e-8;
 const activeCompany = (db, companyId) => companyId ?? getActiveCompany() ?? db.settings?.current_company_id ?? 1;
-const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
+export const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
 const isAppliedCount = (p) => p.origin === 'Physical Inventory' && p.state === 'done';
 
 export const MOVE_STATUS_LABELS = {
@@ -41,11 +41,12 @@ function buildLocationLabelMap(db) {
   return { byId, labelOf: (id) => (id ? memo.get(id) ?? '' : '') };
 }
 
-function buildScrapPickingIds(db, company, locById) {
+/** Transfers that carried a done scrap, in `company` (every company when null). */
+export function buildScrapPickingIds(db, company, locById) {
   const ids = new Set();
   const pickingById = new Map((db.records['stock.picking'] ?? []).map((p) => [p.id, p]));
   for (const s of db.records['stock.scrap'] ?? []) {
-    if ((s.company_id ?? 1) !== company || s.state !== 'done') continue;
+    if ((company != null && (s.company_id ?? 1) !== company) || s.state !== 'done') continue;
     if (s.scrap_picking_id) { ids.add(s.scrap_picking_id); continue; }
     const p = s.picking_id ? pickingById.get(s.picking_id) : null;
     if (p && locById.get(p.location_dest_id)?.usage === 'inventory') ids.add(p.id);
@@ -53,7 +54,8 @@ function buildScrapPickingIds(db, company, locById) {
   return ids;
 }
 
-function moveKind(picking, fromLoc, toLoc, scrapIds) {
+/** What a transfer line did: scrap, inventory (adjustment), incoming, outgoing or internal. */
+export function moveKind(picking, fromLoc, toLoc, scrapIds) {
   if (scrapIds.has(picking.id)) return 'scrap';
   if (isAppliedCount(picking) || fromLoc?.usage === 'inventory' || toLoc?.usage === 'inventory') return 'inventory';
   if (picking.picking_type === 'incoming') return 'incoming';
