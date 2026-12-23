@@ -114,6 +114,7 @@ export function applyLots(db, picking, sign) {
   return next;
 }
 
+// The server sends its integration tokens to these URLs (server/integrations.js), so only administrators may point them.
 export const logisticsModels = {
   'marketplace.connector': {
     label: 'Marketplace Connectors',
@@ -125,6 +126,7 @@ export const logisticsModels = {
       last_count: { type: 'integer', label: 'Orders Imported Last Sync', readonly: true },
     },
     defaults: () => ({ platform: 'amazon' }),
+    guard: (db, before, r, ctx) => (ctx?.isAdmin === false && (r.feed_url || '') !== (before?.feed_url || '') ? 'Only administrators can set the orders feed URL' : null),
     kanban: { title: 'name', lines: ['platform', 'last_sync', 'last_count'] },
     list: ['name', 'platform', 'last_sync', 'last_count'],
     form: {
@@ -152,6 +154,8 @@ export const logisticsModels = {
       tracking_url: { type: 'char', label: 'Tracking URL ({ref})' },
     },
     defaults: () => ({ delivery_type: 'fixed', fixed_price: 0, free_over: 0, rules: [] }),
+    guard: (db, before, r, ctx) => (ctx?.isAdmin === false && ((r.api_url || '') !== (before?.api_url || '') || (r.delivery_type === 'api' && before?.delivery_type !== 'api'))
+      ? 'Only administrators can set up a carrier API' : null),
     kanban: { title: 'name', lines: ['delivery_type', 'fixed_price'] },
     list: ['name', 'delivery_type', 'fixed_price', 'free_over'],
     form: { title: 'name', groups: [['delivery_type', 'fixed_price', 'free_over'], ['api_url', 'tracking_url']], tabs: [{ label: 'Pricing Rules', fields: ['rules'] }] },

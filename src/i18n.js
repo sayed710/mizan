@@ -2233,6 +2233,7 @@ const ar = {
   'Weight (kg)': 'الوزن (كجم)', Tracking: 'التتبع', 'No Tracking': 'بدون تتبع', 'By Lots': 'بالدفعات', 'By Unique Serial Number': 'برقم تسلسلي فريد',
   Carrier: 'شركة الشحن', 'Tracking Reference': 'رقم التتبع', Provider: 'المزوّد', 'Fixed Price ': 'سعر ثابت', 'Based on Rules': 'حسب القواعد',
   'Free if order amount is above': 'مجاني إذا تجاوز الطلب', 'Pricing Rules': 'قواعد التسعير', 'Up to (kg)': 'حتى (كجم)', 'Rate API URL': 'رابط واجهة الأسعار',
+  'Only administrators can set up a carrier API': 'يمكن للمسؤولين فقط إعداد واجهة شركة الشحن', 'Only administrators can set the orders feed URL': 'يمكن للمسؤولين فقط تحديد رابط الطلبات',
   'Generate Token': 'إنشاء رمز', 'Device Name': 'اسم الجهاز', 'Last Value': 'آخر قيمة', 'Last Seen': 'آخر ظهور', Unit: 'الوحدة', Direction: 'الاتجاه',
   Missed: 'فائتة', 'Phone Number': 'رقم الهاتف', 'Duration (min)': 'المدة (دقائق)', 'In Stock': 'متوفر',
   WhatsApp: 'واتساب', 'AI Draft': 'صياغة بالذكاء الاصطناعي', 'Thinking…': 'جارٍ التفكير…', 'What should the AI write?': 'ماذا تريد أن يكتب الذكاء الاصطناعي؟',
