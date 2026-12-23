@@ -35,7 +35,10 @@ const shopCatalog = (db) => search(db, 'product').filter((p) => isSellable(p) &&
 /** Demo payments confirm orders as paid without a payment: only when MIZAN_DEMO_PAYMENTS=1 outside production. */
 export const demoPaymentsAllowed = (env = process.env) => env.MIZAN_DEMO_PAYMENTS === '1' && env.NODE_ENV !== 'production';
 const enabledProviders = (db) => search(db, 'payment.provider').filter((p) => p.state === 'enabled' && (p.code !== 'demo' || demoPaymentsAllowed()));
-const selectablePricelists = (db) => search(db, 'product.pricelist').filter((p) => p.selectable);
+/** Pricelists the website offers, in list order: shared ones and those of the company its orders are created for. */
+const selectablePricelists = (db) => search(db, 'product.pricelist')
+  .filter((p) => p.selectable && (!p.company_id || p.company_id === (db.settings?.current_company_id ?? 1)))
+  .sort((a, b) => (a.sequence ?? 16) - (b.sequence ?? 16) || a.id - b.id);
 export const websiteCompany = (db) => read(db, 'res.company', 1) ?? search(db, 'res.company')[0];
 
 /** Public website content: only published pages and sellable products (no internal fields). */

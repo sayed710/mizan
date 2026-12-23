@@ -148,6 +148,15 @@ export function effectivePickingType(db, picking) {
   return id ? (read(db, 'stock.picking.type', id) ?? null) : null;
 }
 
+/** Whether Show Allocation is active for an operation type (ON by default for a warehouse's Receipts type only). */
+export function showAllocationReport(db, type) {
+  if (!type || !['incoming', 'internal'].includes(type.code)) return false;
+  if (type.auto_show_allocation_report !== undefined && type.auto_show_allocation_report !== null) {
+    return Boolean(type.auto_show_allocation_report);
+  }
+  return (db?.records?.['stock.warehouse'] ?? []).some((w) => w.in_type_id === type.id);
+}
+
 /** Next unused transfer reference for `prefix`, keeping existing counters and never reusing an existing name. */
 export function nextPickingName(db, prefix) {
   const all = db.records['stock.picking'] ?? [];

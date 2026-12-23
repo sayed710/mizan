@@ -10,6 +10,7 @@ import { locationWarehouseId, nextPickingName } from './stock-location.js';
 import { lineDestination, placePickingLines } from './putaway.js';
 import { towardsFinal } from './rule-steps.js';
 import { releasePlaces } from './picking.js';
+import { handoffAllocatedToSteps } from './allocation.js';
 import { addDays, today } from './common.js';
 
 const MAX_STEPS = 20;
@@ -206,7 +207,13 @@ export function validateThenPush(db, picking, run, { release, date, push = true,
   const validated = read(out.db, 'stock.picking', picking.id);
   if (validated?.state !== 'done') return out;
   const when = { date: validated.date_done ?? date ?? today(), release };
-  if (push) return { ...out, db: pushDoneLines(out.db, validated, validated.move_ids ?? [], when).db };
+  if (push) {
+    const pushed = pushDoneLines(out.db, validated, validated.move_ids ?? [], when);
+    const nextDb = ['incoming', 'internal'].includes(validated.picking_type)
+      ? handoffAllocatedToSteps(pushed.db, validated, pushed.ids, { reservedAtDest: pushed.ids.length > 0 })
+      : pushed.db;
+    return { ...out, db: nextDb };
+  }
   plannedPush?.(plannedPushes(out.db, validated, validated.move_ids ?? [], when));
   return out;
 }
