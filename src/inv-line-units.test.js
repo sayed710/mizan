@@ -479,3 +479,16 @@ test('UI grid renders unit_id stock placeholder, converts qty on unit switch, an
   assert.equal(readyUnitSelect, undefined);
   assert.ok(find(rootEl, (n) => n.tagName === 'SPAN' && n.textContent === 'Units'));
 });
+
+test('an incompatible unit stays on its own line only and is read in the stock unit', async () => {
+  const { display } = await import('./ui.jsx');
+  const e = makeUnitsEnv();
+  const made = create(e.db, 'stock.picking', { picking_type: 'incoming', state: 'draft', warehouse_id: mainWh(e.db).id, move_ids: [{ product_id: e.prodId, qty: 12, unit_id: e.dozens.id }] });
+  const withRecord = (vals) => ({ ...made.db, records: { ...made.db.records, 'stock.picking': made.db.records['stock.picking'].map((p) => (p.id === made.id ? { ...p, ...vals } : p)) } });
+  const odd = { product_id: e.prodId, qty: 5, unit_id: e.kg.id };
+  const legacy = withRecord({ move_ids: [odd] });
+  assert.throws(() => write(legacy, 'stock.picking', made.id, { move_ids: [odd, odd] }), /same category/);
+  const { fields } = models['stock.picking'].fields.move_ids;
+  assert.equal(display(legacy, fields.unit_id, e.kg.id, odd), 'Units');
+  assert.equal(display(legacy, fields.qty, 1, { product_id: e.prodId, unit_id: e.dozens.id }), display(legacy, { type: 'float', digits: 5 }, 1 / 12));
+});

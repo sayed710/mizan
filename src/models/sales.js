@@ -26,7 +26,7 @@ import { canValidatePicking, createChecks } from './qualityplus.js';
 import { applicablePrograms, applyCode, computeRewardLines, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
 import { dueDate } from './terms.js';
 import { convert, convertPrice, uomForLegacy } from './uom.js';
-import { keepShownQuantities, lineUnitError, lineUnitFits, shownQty, stockUnit, storedQty } from './line-unit.js';
+import { keepShownQuantities, lineUnitError, lineUnitFits, lineUnitId, shownQty, stockUnit, storedQty } from './line-unit.js';
 import { rateAt } from './currency.js';
 import { fiscalPositionFor, isSectionOrNote, productTax, replaceTaxSnapshot, taxSnapshot } from './taxes.js';
 import { commitmentWarning, leadDaysError, orderExpectedDate, productSaleDelay, saleProcurementDates, transferDate } from './sale-lead-time.js';
@@ -733,13 +733,14 @@ export const salesModels = {
         },
         fields: {
           product_id: { type: 'many2one', relation: 'product', label: 'Product' },
-          qty: { type: 'float', label: 'Demand', shownValue: (v, line, db) => shownQty(db, line, v), typedValue: (v, line, db) => storedQty(db, line, v) },
-          quantity: { type: 'float', label: 'Quantity', shownValue: (v, line, db) => shownQty(db, line, v), typedValue: (v, line, db) => storedQty(db, line, v) },
+          qty: { type: 'float', label: 'Demand', digits: [2, 5], shownValue: (v, line, db) => shownQty(db, line, v), typedValue: (v, line, db) => storedQty(db, line, v) },
+          quantity: { type: 'float', label: 'Quantity', digits: [2, 5], shownValue: (v, line, db) => shownQty(db, line, v), typedValue: (v, line, db) => storedQty(db, line, v) },
           unit_id: {
             type: 'many2one',
             relation: 'uom.uom',
             label: 'Unit',
             domain: (u, line, db) => u.active !== false && lineUnitFits(db, line?.product_id, u.id),
+            shownValue: (_unit, line, db) => lineUnitId(db, line),
             emptyRecord: (line, db) => stockUnit(db, line?.product_id),
             readonly: (line) => Boolean(line?.parent_state && line.parent_state !== 'draft'),
           },
