@@ -4,6 +4,7 @@ import { parentPropertyDefinitions, prunePropertyValues } from './properties.js'
 import { moveDate, recordLockDate } from './models/finance.js';
 import { addDays, today } from './models/common.js';
 import { accountCode, accountCompanyIds, activeDbCompanyId, codeForUniqueness, explicitAccountCode, hasNonEmptyCodeMap, rootCompanyId } from './models/account-company.js';
+import { isRewardLine } from './models/loyalty.js';
 
 const ACCOUNT_CODE_NUMBER_REGEX = /^(.*?)(\d*)(\D*?)$/;
 
@@ -56,7 +57,9 @@ export function duplicateValues(model, rec, db = null) {
     .filter(([k]) => k !== def.form?.statusbar && !excluded.has(k))
     .map(([k, v]) => {
       if (def.fields[k]?.type === 'one2many' && Array.isArray(v)) {
-        return [k, v.map((line) => editable(def.fields[k].fields ?? {}, line, line))];
+        // Odoo sale_loyalty: a copied order gets no reward lines, which would discount it without using the code again.
+        const rows = model === 'sale.order' && k === 'order_line' ? v.filter((line) => !isRewardLine(line)) : v;
+        return [k, rows.map((line) => editable(def.fields[k].fields ?? {}, line, line))];
       }
       if (def.fields[k]?.type === 'properties' && v && typeof v === 'object') {
         const cloned = structuredClone(v);

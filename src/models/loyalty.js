@@ -14,6 +14,10 @@ const orderCurrency = (db, order) => (db.records['res.currency'] ?? []).find((c)
 const rewardLine = (program, line) => (program?.id != null ? { ...line, is_reward: true, program_id: program.id } : line);
 const giftLine = (program, amount) => rewardLine(program, { product_id: null, name: 'Discount: Gift Card', qty: 1, price_unit: -amount, discount: 0, tax: 0 });
 
+/** A promotion, coupon, reward or gift card line, lines from before the is_reward marker included. */
+export const isRewardLine = (line) => Boolean(line?.is_reward
+  || (line && !line.product_id && Number(line.price_unit) < 0 && String(line.name ?? '').startsWith('Discount: ')));
+
 /** The tax snapshot of a discount line: the discounted line's, without its fixed taxes. */
 const TAX_KEYS = /^(tax(_|$)|group_tax_id$|invoice_legal_notes$|(invoice|refund)_repartition_line_ids$)/;
 function discountTaxes(line, specs, kept) {

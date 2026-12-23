@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { create, emptyDb, read, write } from './orm.js';
 import { amounts } from './models/common.js';
 import { seed } from './seed.js';
+import { duplicateValues } from './duplicate.js';
 import { computeRewardLines, discountLines } from './models/loyalty.js';
 
 const vat14 = { tax_id: 1, tax_ids: [1], tax: 14, tax_type: 'percent', tax_name: 'VAT 14%' };
@@ -62,4 +63,11 @@ test('W3: one gift card never pays two orders beyond its balance', () => {
   db = press(press(b.db, 'Apply Coupon', a.id, 'GIFT150'), 'Apply Coupon', b.id, 'GIFT150');
   db = press(db, 'Confirm', a.id);
   assert.throws(() => press(db, 'Confirm', b.id), /Gift card balance has changed/);
+});
+
+test('W4: duplicating an order copies no reward lines, also ones made before the marker', () => {
+  const lines = [line(100), line(-10, vat14, { product_id: null, is_reward: true }), line(-5, {}, { product_id: null, name: 'Discount: Gift Card' }), line(-3, {}, { product_id: null, name: 'Manual rebate' })];
+  const made = order(seed(), lines);
+  const copy = duplicateValues('sale.order', read(made.db, 'sale.order', made.id), made.db);
+  assert.deepEqual(copy.order_line.map((l) => l.price_unit), [100, -3]);
 });
