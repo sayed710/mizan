@@ -23,7 +23,7 @@ import { reserveAllocated } from './allocation.js';
 import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { isLocationDescendantOrSelf, lineDestination } from './putaway.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
-import { applyOrderCode, applyPromotions, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
+import { applyOrderCode, applyPromotions, consumeOrderCodes, restoreOrderCodes, rewardOrderError } from './loyalty.js';
 import { dueDate } from './terms.js';
 import { convert, convertPrice, uomForLegacy } from './uom.js';
 import { keepShownQuantities, lineUnitError, lineUnitFits, lineUnitId, shownQty, stockUnit, storedQty } from './line-unit.js';
@@ -1183,7 +1183,9 @@ export const salesModels = {
       return { ...(key === 'partner_id' && p ? { pricelist_id: p.pricelist_id ?? null, payment_term_id: p.property_payment_term_id ?? null, partner_invoice_id: p.id, partner_shipping_id: p.id } : {}), ...(p || key === 'company_id' ? { fiscal_position_id } : {}), ...(r.order_line ? { order_line } : {}) };
     },
     prepareCreate: (db, vals) => ({ db, vals: vals?.picking_policy ? vals : { ...vals, picking_policy: companyPolicy(db, vals?.company_id) } }),
-    guard: (db, before, r) => {
+    guard: (db, before, r, ctx) => {
+      const rewardError = rewardOrderError(db, before, r, ctx);
+      if (rewardError) return rewardError;
       // A line's Lead Time is a whole number of days, zero or more (checked when it changes; nested lines included).
       const leadBefore = new Map((before?.order_line ?? []).map((l, i) => [l.id ?? l.sale_line_key ?? i, l.customer_lead]));
       const badLead = (r.order_line ?? []).find((l, i) => leadBefore.get(l.id ?? l.sale_line_key ?? i) !== l.customer_lead && leadDaysError(l.customer_lead));

@@ -6,6 +6,7 @@ import { amounts } from './models/common.js';
 import { seed } from './seed.js';
 import { duplicateValues } from './duplicate.js';
 import { cancelOrder } from './models/sales.js';
+import { applyDiff, diffDb } from './sync.js';
 import { computeRewardLines, discountLines, generateCoupons } from './models/loyalty.js';
 
 const vat14 = { tax_id: 1, tax_ids: [1], tax: 14, tax_type: 'percent', tax_name: 'VAT 14%' };
@@ -157,4 +158,40 @@ test('M5: a program or card of another company is unknown; one without a company
   assert.throws(() => press(made.db, 'Apply Coupon', made.id, 'OTHER'), /Unknown promotion code/);
   assert.throws(() => press(made.db, 'Apply Coupon', made.id, 'GIFT2'), /Unknown promotion code/);
   assert.deepEqual(prices(press(made.db, 'Apply Coupon', made.id, 'ALL'), made.id), [100, -5]);
+});
+
+test('server: two offline clients cannot spend one gift card twice, nor skip the debit', () => {
+  const gift = program(seed(), { program_type: 'gift_card' });
+  const held = card(gift.db, gift.id, 'GIFT150', 150);
+  const a = order(held.db, [line(100, {})]);
+  const b = order(a.db, [line(100, {})]);
+  const base = press(press(b.db, 'Apply Coupon', a.id, 'GIFT150'), 'Apply Coupon', b.id, 'GIFT150');
+  const server = applyDiff(base, diffDb(base, press(base, 'Confirm', a.id)));
+  assert.equal(read(server, 'loyalty.card', held.id).points, 50);
+  const offline = diffDb(base, press(base, 'Confirm', b.id));
+  assert.throws(() => applyDiff(server, offline), /changed by someone else|Gift card balance has changed/);
+  // Forged: the order is confirmed but the card write is left out of the change.
+  const { 'loyalty.card': _cards, ...upserts } = offline.upserts;
+  assert.throws(() => applyDiff(server, { ...offline, upserts }), /Gift card balance has changed/);
+  assert.throws(() => applyDiff(base, { ...offline, upserts }), /Gift card balance has changed/);
+  // Forged: the debit is kept out of the order's codes.
+  const stripped = { ...offline, upserts: { ...upserts, 'sale.order': upserts['sale.order'].map((o) => ({ ...o, loyalty_uses: [] })) } };
+  assert.throws(() => applyDiff(base, stripped), /does not match the codes/);
+});
+
+test('server: a used coupon and an exhausted program are refused, an honest confirm and cancel pass', () => {
+  const coupons = program(seed(), { program_type: 'coupons', reward_ids: [{ reward_type: 'discount', discount_mode: 'percent', discount: 10, discount_applicability: 'order' }] });
+  const held = card(coupons.db, coupons.id, 'ONCE', 1);
+  const limited = promo(held.db, 'Limited', { discount: 5 }, { trigger: 'with_code', code: 'LIM', limit_usage: true, max_usage: 1 });
+  const a = order(limited.db, [line(100)]);
+  const b = order(a.db, [line(100)]);
+  for (const [code, message] of [['ONCE', /already been used/], ['LIM', /usage limit/]]) {
+    const base = press(press(b.db, 'Apply Coupon', a.id, code), 'Apply Coupon', b.id, code);
+    const server = applyDiff(base, diffDb(base, press(base, 'Confirm', a.id)));
+    const offline = diffDb(base, press(base, 'Confirm', b.id));
+    const { 'loyalty.card': _cards, 'loyalty.program': _programs, ...upserts } = offline.upserts;
+    assert.throws(() => applyDiff(server, { ...offline, upserts }), message);
+    const cancelled = applyDiff(server, diffDb(server, cancelOrder(server, 'sale.order', read(server, 'sale.order', a.id))));
+    assert.equal(read(cancelled, 'sale.order', a.id).state, 'cancel');
+  }
 });

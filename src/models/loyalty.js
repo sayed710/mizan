@@ -344,7 +344,9 @@ export function applyOrderCode(db, order, code) {
   if (uses.some((use) => use.code === code)) throw new Error('This code is already applied to this order');
   const applied = applyCode(db, order, code, { channel: 'sale' });
   const gift = read(db, 'loyalty.program', applied.programId)?.program_type === 'gift_card';
-  const state = rewardState(db, order, { uses, added: [{ code, programId: applied.programId, cardCode: applied.card?.code, gift, marked: true }] });
+  // No cardCode key without a card: sync refuses undefined members in stored JSON.
+  const use = { code, programId: applied.programId, ...(applied.card ? { cardCode: applied.card.code } : {}), gift, marked: true };
+  const state = rewardState(db, order, { uses, added: [use] });
   if (!state.uses.some((use) => use.code === code)) {
     throw new Error(applied.lines.length > linesOf(order).length ? 'A better global discount is already applied' : 'There is nothing to discount');
   }
@@ -486,6 +488,64 @@ export function restoreOrderCodes(db, order) {
   }
   const uses = (order.loyalty_uses ?? []).filter((use) => !use.earn).map(({ consumed_card_id, consumed_points, consumed_state, consumed_usage, earned, ...use }) => use);
   return (order.loyalty_uses?.length && stored(next, order)) ? write(next, 'sale.order', order.id, { loyalty_uses: uses }) : next;
+}
+
+const isConfirmed = (order) => order?.state === 'sale' || order?.state === 'done';
+
+/**
+ * Server check when sales orders are confirmed (sync replays guards, not the Confirm button): every reward line is backed
+ * by a code recorded on its order, and the cards and limited programs cover all the orders the change confirms, so two
+ * offline clients cannot spend one card twice. Compared with the records before the change; returns an error or null.
+ */
+export function rewardOrderError(db, before, order, ctx) {
+  const original = ctx?.originalDb;
+  if (!original || !isConfirmed(order) || isConfirmed(before)) return null;
+  const uses = order.loyalty_uses ?? [];
+  const rewards = (order.order_line ?? []).filter((line) => line.is_reward);
+  const cardId = (use) => (use.cardCode ? cardFor(db, use.cardCode)?.id ?? null : null);
+  const backs = (use, line) => use.programId === line.program_id && cardId(use) === (line.coupon_id ?? null);
+  const paidBy = (use) => -amounts(rewards.filter((line) => backs(use, line))).total;
+  if (rewards.some((line) => !uses.some((use) => backs(use, line))) || uses.some((use) => use.gift && paidBy(use) > numeric(use.spent) + 0.005)) {
+    return 'A reward line does not match the codes applied to this order';
+  }
+  if (uses.some((use) => !inCompanyOf(read(db, 'loyalty.program', use.programId), order))) return 'Unknown promotion code or coupon/gift card code';
+
+  const previous = new Map((original.records['sale.order'] ?? []).map((item) => [item.id, item]));
+  const changed = (db.records['sale.order'] ?? []).filter((item) => previous.get(item.id) !== item);
+  const spending = changed.filter((item) => isConfirmed(item) && !isConfirmed(previous.get(item.id))).flatMap((item) => item.loyalty_uses ?? []);
+  // Orders the same change cancels give back what their confirmation took.
+  const restored = changed.filter((item) => !isConfirmed(item) && isConfirmed(previous.get(item.id))).flatMap((item) => previous.get(item.id).loyalty_uses ?? []);
+  const sum = (rows, value) => rows.reduce((total, row) => total + numeric(value(row)), 0);
+
+  for (const use of uses) {
+    const card = use.cardCode && cardFor(original, use.cardCode);
+    if (card) {
+      const type = read(original, 'loyalty.program', card.program_id)?.program_type;
+      const staged = read(db, 'loyalty.card', card.id);
+      const back = restored.filter((item) => item.consumed_card_id === card.id);
+      const mine = spending.filter((item) => item.cardCode === card.code);
+      if (type === 'gift_card' || type === 'loyalty') {
+        // Loyalty points may also arrive with the same change: earned by its orders or paid at the point of sale.
+        const earned = type !== 'loyalty' ? 0 : sum(spending.filter((item) => item.cardCode === card.code || item.consumed_card_id === card.id), (item) => item.earned)
+          + sum((db.records['pos.order'] ?? []).filter((item) => item.partner_id === card.partner_id && item.state === 'paid'
+            && read(original, 'pos.order', item.id)?.state !== 'paid'), (item) => item.loyalty_points_earned);
+        const left = numeric(card.points) + sum(back, (item) => item.consumed_points) + earned - sum(mine, (item) => item.spent);
+        if (left < -0.005 || numeric(staged?.points) > left + 0.005) {
+          return type === 'loyalty' ? 'Insufficient loyalty points' : 'Gift card balance has changed; remove the gift card line and apply the code again';
+        }
+      } else if (mine.length > 1 || (card.state !== 'active' && !back.length) || (staged && staged.state !== 'used')) {
+        return 'This code has already been used';
+      }
+    }
+    const program = !use.gift && read(original, 'loyalty.program', use.programId);
+    const limited = program && read(db, 'loyalty.program', use.programId);
+    if (limited?.limit_usage) {
+      const count = numeric(program.usage_count) + spending.filter((item) => item.programId === use.programId && !item.gift).length
+        - sum(restored.filter((item) => item.programId === use.programId), (item) => item.consumed_usage);
+      if (count > numeric(limited.max_usage) || numeric(limited.usage_count) < count) return 'This program has reached its usage limit';
+    }
+  }
+  return null;
 }
 
 /** Spend gift-card balance as currency, returning the amount actually applied. */

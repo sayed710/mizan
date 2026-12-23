@@ -1268,6 +1268,7 @@ const ar = {
   'No promotion applies to this order': 'لا يوجد عرض ترويجي ينطبق على هذا الطلب',
   'A better global discount is already applied': 'يوجد بالفعل خصم أفضل على الطلب بالكامل',
   'There is nothing to discount': 'لا يوجد ما يمكن خصمه',
+  'A reward line does not match the codes applied to this order': 'بند المكافأة لا يطابق الرموز المطبّقة على هذا الطلب',
   'Enter a valid ISO date (YYYY-MM-DD)': 'أدخل تاريخاً صالحاً بصيغة ISO (YYYY-MM-DD)',
   'Signature request not found': 'طلب التوقيع غير موجود',
   'Folder not found': 'المجلد غير موجود',
