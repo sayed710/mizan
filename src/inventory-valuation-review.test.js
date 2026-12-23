@@ -282,7 +282,7 @@ test('16: a location that is not an inventory loss never changes the counterpart
   const loc = create(account.db, 'stock.location', { name: 'Old losses', usage: 'inventory', company_id: 1, valuation_account_id: account.id });
   const turned = write(loc.db, 'stock.location', loc.id, { usage: 'internal' });
   assert.equal(read(turned, 'stock.location', loc.id).valuation_account_id, null);
-  assert.throws(() => write(turned, 'stock.location', loc.id, { valuation_account_id: account.id }), /Only inventory loss locations/);
+  assert.throws(() => write(turned, 'stock.location', loc.id, { valuation_account_id: account.id }), /Only inventory loss and production locations/);
   // A record stored with both, by an older version.
   const stale = { ...turned, records: { ...turned.records, 'stock.location': turned.records['stock.location'].map((l) => (l.id === loc.id ? { ...l, valuation_account_id: account.id } : l)) } };
   const p = goods(stale);

@@ -1,6 +1,6 @@
 // Warehouse routes reuse transfer validation and boundary valuation.
 import { create, getActiveCompany, read, search, write } from '../orm.js';
-import { salesModels } from './sales.js';
+import { overReturnError, salesModels } from './sales.js';
 import { arrivedWith, releasePlaces, reserveArrivals, reservePicking, validatePicking } from './picking.js';
 import { canValidatePicking } from './qualityplus.js';
 import { locationStock, routeAction } from './routes.js';
@@ -215,8 +215,11 @@ export function validateWarehousePicking(db, picking, options = {}) {
   if (r.picking_type === 'internal') {
     const quality = canValidatePicking(db, r);
     if (!quality.ok) throw new Error(`${quality.pending} quality check(s) still to do before validating`);
+    // Only a return is capped: by what its original transfer has left to return.
+    const over = overReturnError(db, r);
+    if (over) throw new Error(over);
   }
-  if ((r.move_ids ?? []).some((l) => !Number.isFinite(Number(l.quantity ?? l.qty)) || Number(l.quantity ?? l.qty) > Number(l.qty))) throw new Error('Done quantities must be finite and cannot exceed demand');
+  if ((r.move_ids ?? []).some((l) => !Number.isFinite(Number(l.quantity ?? l.qty)) || Number(l.quantity ?? l.qty) < 0)) throw new Error('Done quantities must be valid numbers and cannot be negative');
   const suffix = successors(db, r.id);
   const before = new Set(search(db, 'stock.picking').map((p) => p.id));
   const baseValidate = salesModels['stock.picking'].form.buttons.find((b) => b.label === 'Validate');

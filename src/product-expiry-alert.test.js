@@ -107,19 +107,20 @@ test('a lot that cannot be saved is reported and the other lots are still remind
   const { db: base, product, due } = stocked();
   const other = create(base, 'stock.lot', { name: 'OTHER', product_id: product, expiration_date: addDays(today(), 2) });
   let db = create(other.db, 'stock.quant', { product_id: product, location_id: wh(other.db).lot_stock_id, lot_id: other.id, quantity: 3, company_id: 1 }).db;
-  // A legacy DUE lot whose saved quantity breaks the lot rules: writing it fails.
-  db = { ...db, records: { ...db.records, 'stock.lot': db.records['stock.lot'].map((l) => (l.id === due.id ? { ...l, qty: -1 } : l)) } };
+  // A legacy DUE lot whose saved cost breaks the lot rules: writing it fails.
+  db = { ...db, records: { ...db.records, 'stock.lot': db.records['stock.lot'].map((l) => (l.id === due.id ? { ...l, cost: -1 } : l)) } };
   const failures = [];
   const next = runScheduledJobs(withoutAccounting(db), today(), { onError: (job, e) => failures.push([job, e.message]) });
-  assert.deepEqual(failures, [['remindLotAlert', 'Lot quantity must be nonnegative']]);
+  assert.deepEqual(failures, [['remindLotAlert', 'Cost must be a nonnegative number']]);
   assert.deepEqual(alerts(next).map((a) => a.res_id), [other.id]);
   assert.ok(!read(next, 'stock.lot', due.id).product_expiry_reminded);
 });
 
 test('products get a Responsible, defaulting to the user who creates them', () => {
   const db = seed();
-  const groups = models.product.form.groups.find((g) => g.includes('weight'));
-  assert.equal(groups[groups.indexOf('weight') - 1], 'responsible_id');
+  const logistics = models.product.form.tabs.find((t) => t.label === 'Inventory').groups.find((g) => g.title === 'Logistics');
+  assert.equal(logistics.fields[0], 'responsible_id');
+  assert.ok(!models.product.form.groups.flat().includes('responsible_id'), 'shown once');
   assert.equal(models.product.fields.responsible_id.relation, 'hr.employee');
   assert.equal(models.product.fields.responsible_id.hideWhen({ type: 'combo' }), true);
   assert.equal(models.product.fields.responsible_id.hideWhen({ type: 'goods' }), false);

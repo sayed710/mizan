@@ -31,7 +31,7 @@ function makeScenario({ leadDays = 3, horizonDays = 365 } = {}) {
   let db = write(seed(), 'res.company', 1, { horizon_days: horizonDays, days_to_purchase: 0 });
   db = create(db, 'res.partner', { name: 'Acme Vendor', supplier_rank: 1, company_id: 1 }).db;
   const vendor = db.records['res.partner'].at(-1);
-  db = create(db, 'product', { name: 'Bolt M8', type: 'goods', is_storable: true, list_price: 10, standard_price: 4, company_id: 1 }).db;
+  db = create(db, 'product', { name: 'Bolt M8', type: 'goods', is_storable: true, list_price: 10, cost: 4, company_id: 1 }).db;
   const prod = db.records.product.at(-1);
   db = create(db, 'product.supplierinfo', { product_id: prod.id, partner_id: vendor.id, min_qty: 1, price: 4, delay: leadDays, company_id: 1 }).db;
   const seller = db.records['product.supplierinfo'].at(-1);

@@ -65,6 +65,19 @@ test('goods moved between places carry their Incoming Date; an emptied quant tak
 /** The database as saved before the Incoming Date: the product's quants have none. */
 const undated = (db, product) => ({ ...db, records: { ...db.records, 'stock.quant': db.records['stock.quant'].map((r) => (r.product_id === product ? { ...r, in_date: undefined } : r)) } });
 
+test('a short transfer from an emptied place does not carry the date its goods had: what arrives is new', () => {
+  const { db, w, product, shelf } = setup();
+  let next = receive(db, product, shelf, 4);
+  next = write(next, 'stock.quant', at(next, product, shelf).id, { in_date: OLD });
+  const out = create(next, 'stock.picking', { picking_type: 'outgoing', state: 'ready', location_id: shelf, move_ids: [{ product_id: product, qty: 4 }] });
+  next = validate(out.db, out.id);
+  assert.deepEqual([at(next, product, shelf).quantity, at(next, product, shelf).in_date], [0, OLD]);
+  const short = create(next, 'stock.picking', { picking_type: 'internal', state: 'ready', location_id: shelf, location_dest_id: w.lot_stock_id, move_ids: [{ product_id: product, qty: 2, quantity: 2 }] });
+  next = validate(short.db, short.id);
+  assert.deepEqual([at(next, product, shelf).quantity, at(next, product, w.lot_stock_id).quantity], [-2, 2]);
+  assert.ok(at(next, product, w.lot_stock_id).in_date > OLD);
+});
+
 test('stock saved before the Incoming Date stays undated when goods join it, move or are unpacked; leaving keeps a date', () => {
   const { db, w, product, shelf } = setup();
   let next = receive(db, product, w.lot_stock_id, 3);
