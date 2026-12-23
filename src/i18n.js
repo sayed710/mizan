@@ -1150,6 +1150,8 @@ const ar = {
   'This quotation has expired': 'انتهت صلاحية عرض السعر هذا',
   'Select an active quotation template': 'اختر قالب عرض سعر نشطاً',
   'This quotation template belongs to another company': 'قالب عرض السعر هذا يخص شركة أخرى',
+  'This product is on a quotation template that is shared or belongs to another company': 'هذا المنتج مُدرج في قالب عرض سعر مشترك أو يخص شركة أخرى',
+  'This quotation has no line or option that a template can keep': 'لا يحتوي عرض السعر على بند أو خيار يمكن حفظه في قالب',
   'Template products must be shared or belong to the template company': 'يجب أن تكون منتجات القالب مشتركة أو تابعة لشركة القالب',
   'The template replaces the quotation lines and optional products.': 'القالب يستبدل بنود عرض السعر والمنتجات الاختيارية.',
   'Only draft or sent quotations can be saved as a template': 'يمكن حفظ عروض الأسعار المسودة أو المرسلة فقط كقالب',

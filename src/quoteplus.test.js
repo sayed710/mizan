@@ -10,7 +10,7 @@ import { addDays, amounts, today } from './models/common.js';
 import { ecommerceModels } from './models/ecommerce.js';
 import { isBalanced } from './models/ledger.js';
 import { changeFormValue, newDefaults } from './views/formDefaults.js';
-import { addOption, applyTemplate, expireQuotes, payQuote, prepaymentAmount, quotePlusModels, signQuote } from './models/quoteplus.js';
+import { addOption, applyTemplate, expireQuotes, payQuote, prepaymentAmount, quotePlusModels, saveAsTemplate, signQuote } from './models/quoteplus.js';
 
 const definition = quotePlusModels['sale.order'];
 const isExpired = (db, id) => definition.fields.is_expired.compute(read(db, 'sale.order', id));
@@ -365,9 +365,29 @@ test('a new template takes the validity and acceptance of its company, also when
 test('a quotation with only optional products can be saved as a template', () => {
   const q = quote({ order_line: [], option_ids: [{ product_id: 6, qty: 1, price_unit: 5 }] });
   const record = read(q.db, 'sale.order', q.id);
-  assert.equal(action('Save as Template').when(record), true);
-  assert.equal(action('Save as Template').when({ ...record, option_ids: [] }), false);
+  assert.equal(action('Save as Template').when(record, q.db), true);
+  assert.equal(action('Save as Template').when({ ...record, option_ids: [] }, q.db), false);
   const saved = action('Save as Template').run(q.db, record);
   const template = read(saved.db, 'sale.order.template', read(saved.db, 'sale.order', q.id).sale_order_template_id);
   assert.deepEqual(template.option_ids.map((l) => l.product_id), [6]);
+});
+
+test('a quotation with nothing a template can keep is not saved as an empty template', () => {
+  const q = quote({ order_line: [], option_ids: [{ product_id: 6, qty: 1, price_unit: 5 }] });
+  const db = forged(q.db, 'product', 6, { type: 'combo' });
+  assert.equal(action('Save as Template').when(read(db, 'sale.order', q.id), db), false);
+  assert.throws(() => saveAsTemplate(db, q.id), /no line or option that a template can keep/);
+});
+
+test('a product on a template cannot move to a company that template cannot use', () => {
+  const branch = accountingCompany(seed());
+  const refused = /on a quotation template/;
+  for (const [company_id, field] of [[1, 'line_ids'], [null, 'option_ids']]) {
+    const t = create(branch.db, 'sale.order.template', { name: 'Held', company_id, [field]: [{ product_id: 6, qty: 1 }] });
+    assert.throws(() => write(t.db, 'product', 6, { company_id: branch.id }), refused);
+    assert.throws(() => applyDiff(t.db, diffDb(t.db, forged(t.db, 'product', 6, { company_id: branch.id })), { isAdmin: true }), refused);
+  }
+  const own = create(branch.db, 'sale.order.template', { name: 'Own', company_id: branch.id, line_ids: [{ product_id: 6, qty: 1 }] });
+  const moved = write(own.db, 'product', 6, { company_id: branch.id });
+  assert.equal(read(write(moved, 'product', 6, { company_id: null }), 'product', 6).company_id, null);
 });

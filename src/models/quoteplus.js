@@ -120,18 +120,26 @@ export function applyTemplate(db, orderId, templateId) {
 // Everything choosing a template can set on a quotation.
 const TEMPLATE_SETS = ['pricelist_id', 'order_line', 'option_ids', 'note', 'require_signature', 'require_payment', 'prepayment_percent', 'validity_date', 'signed_by', 'signed_on', 'signature', 'expiry_checked_date', 'expiry_notified_for'];
 
+// What a template can take from a quotation: down payments, combo items, re-invoiced expenses and reward discounts
+// belong to that order only.
+function templateContent(db, r) {
+  const reusable = (l) => !l.down_payment_key && !l.is_downpayment && !l.combo_parent_key && !l.expense_id
+    && (l.display_type || !['combo', undefined].includes(read(db, 'product', l.product_id)?.type));
+  return { lines: (r.order_line ?? []).filter(reusable), options: (r.option_ids ?? []).filter(reusable) };
+}
+const hasTemplateContent = (db, r) => Object.values(templateContent(db, r)).some((kept) => kept.length);
+
 /** Make a reusable template from a quotation and link the quotation to it, leaving its own values alone. */
 export function saveAsTemplate(db, orderId) {
   const r = read(db, 'sale.order', orderId);
   if (!r || !editable(r)) throw new Error('Only draft or sent quotations can be saved as a template');
-  // Down payments, combo items, re-invoiced expenses and reward discounts belong to this order only.
-  const reusable = (l) => !l.down_payment_key && !l.is_downpayment && !l.combo_parent_key && !l.expense_id
-    && (l.display_type || !['combo', undefined].includes(read(db, 'product', l.product_id)?.type));
+  if (!hasTemplateContent(db, r)) throw new Error('This quotation has no line or option that a template can keep');
+  const { lines, options } = templateContent(db, r);
   const toLine = (l) => ({ product_id: l.product_id, uom_id: l.uom_id ?? null, name: l.name ?? '', qty: l.qty, discount: l.discount ?? 0 });
   const made = create(db, 'sale.order.template', {
     name: `${t('Template from')} ${r.name}`, company_id: r.company_id ?? 1, number_of_days: 0, note: r.note ?? '',
-    line_ids: (r.order_line ?? []).filter(reusable).map((l) => (l.display_type ? { display_type: l.display_type, name: l.name ?? '' } : toLine(l))),
-    option_ids: (r.option_ids ?? []).filter(reusable).map(toLine),
+    line_ids: lines.map((l) => (l.display_type ? { display_type: l.display_type, name: l.name ?? '' } : toLine(l))),
+    option_ids: options.map(toLine),
     require_signature: !!r.require_signature, require_payment: !!r.require_payment, prepayment_percent: percent(r),
   });
   // Writing a new template id reloads it, except for the values named in the same write.
@@ -312,7 +320,7 @@ export const quotePlusModels = {
             if (!id) throw new Error('Choose a quotation template');
             return { db: applyTemplate(db, r.id, Number(id)) };
           } },
-        { label: 'Save as Template', when: (r) => editable(r) && !!(r.order_line?.length || r.option_ids?.length),
+        { label: 'Save as Template', when: (r, db) => editable(r) && Boolean(db) && hasTemplateContent(db, r),
           run: (db, r) => {
             const saved = saveAsTemplate(db, r.id);
             return { db: saved.db, go: `#/sales/quote-templates/${saved.id}` };

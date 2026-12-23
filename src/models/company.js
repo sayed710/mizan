@@ -297,6 +297,14 @@ function sharedLinkError(db, fields, before, r) {
   return null;
 }
 
+/** A product cannot move to a company while a quotation template of another one, or a shared one, holds it. */
+function templateProductMoveError(db, before, r) {
+  if (!before || shared(r.company_id) || before.company_id === r.company_id) return null;
+  const held = (db.records['sale.order.template'] ?? []).some((template) => template.company_id !== r.company_id
+    && [...(template.line_ids ?? []), ...(template.option_ids ?? [])].some((line) => line.product_id === r.id));
+  return held ? 'This product is on a quotation template that is shared or belongs to another company' : null;
+}
+
 /** Add company fields and consistency checks while preserving model behavior. */
 export function withCompany(models) {
   return Object.fromEntries(Object.entries(models).map(([name, model]) => {
@@ -308,7 +316,8 @@ export function withCompany(models) {
       fields: { ...model.fields, ...link, company_id: { ...companyField, ...model.fields.company_id, ...(sharedScoped.has(name) ? {} : { default: currentCompany }) } },
       defaults: sharedScoped.has(name) ? model.defaults : (id, db) => ({ ...model.defaults?.(id, db), company_id: db ? currentCompany(db) : 1 }),
       guard: (db, before, r, ctx, vals) => model.guard?.(db, before, r, ctx, vals) ?? checkCompany(db, model.fields, r, r.company_id)
-        ?? (OPTIONAL_COMPANY_MODELS.has(name) && shared(r.company_id) ? sharedLinkError(db, model.fields, before, r) : null),
+        ?? (OPTIONAL_COMPANY_MODELS.has(name) && shared(r.company_id) ? sharedLinkError(db, model.fields, before, r) : null)
+        ?? (name === 'product' ? templateProductMoveError(db, before, r) : null),
     }];
   }));
 }
