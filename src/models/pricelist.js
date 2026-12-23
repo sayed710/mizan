@@ -19,8 +19,8 @@ const isPlainDiscount = (rule) => ruleType(rule) === 'discount' && num(rule.perc
   && !['price_round', 'price_surcharge', 'price_min_margin', 'price_max_margin'].some((key) => num(rule[key]));
 
 /**
- * The rule that applies: variant, product, category (nearest first), all products; then the highest minimum
- * quantity, then the newest.
+ * The rule that applies, as Odoo orders them: variant, product, category, all products; then the highest minimum
+ * quantity; then the nearest category; then the newest.
  */
 function findRule(db, items, productId, qty, day) {
   const templateId = readStoredField(db, 'product', productId, 'variant_of');
@@ -124,13 +124,23 @@ function basePricelistLoop(db, pricelist) {
   return walk(pricelist, [pricelist.name]);
 }
 
-function pricelistGuard(db, _before, after) {
+const foreignTo = (base, pricelist) => !!base.company_id && base.company_id !== pricelist.company_id;
+
+function pricelistGuard(db, before, after) {
   for (const rule of after.items ?? []) {
     if (rule.product_id && rule.categ_id) return 'A price rule applies to a product or to a category, not both';
     if (rule.date_start && rule.date_end && rule.date_end < rule.date_start) return 'The end date of a price rule cannot be before its start date';
     if (num(rule.price_round) < 0) return 'The rounding method must be strictly positive.';
     if (num(rule.price_max_margin) && num(rule.price_min_margin) > num(rule.price_max_margin)) return 'The minimum margin should be lower than the maximum margin.';
     if (rule.base === 'pricelist' && ruleType(rule) !== 'fixed' && !rule.base_pricelist_id) return 'A price rule based on another pricelist needs that pricelist';
+    if (!basedOnPricelist(rule)) continue;
+    const base = read(db, 'product.pricelist', rule.base_pricelist_id);
+    if (!base) return 'A price rule based on another pricelist needs that pricelist';
+    if (foreignTo(base, after)) return 'A price rule cannot be based on a pricelist of another company';
+  }
+  if (before && before.company_id !== after.company_id && (db.records['product.pricelist'] ?? [])
+    .some((p) => p.id !== after.id && foreignTo(after, p) && (p.items ?? []).some((rule) => basedOnPricelist(rule) && rule.base_pricelist_id === after.id))) {
+    return 'A price rule cannot be based on a pricelist of another company';
   }
   // Deleting a pricelist that a rule is based on is refused by the ORM's reference check.
   const loop = basePricelistLoop(db, after);

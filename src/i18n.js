@@ -2222,7 +2222,7 @@ const ar = {
   'The end date of a price rule cannot be before its start date': 'لا يمكن أن يسبق تاريخُ انتهاء قاعدة السعر تاريخَ بدئها',
   'The rounding method must be strictly positive.': 'يجب أن تكون قيمة التقريب أكبر من صفر.',
   'The minimum margin should be lower than the maximum margin.': 'يجب أن يكون الحد الأدنى للهامش أقل من الحد الأقصى.',
-  'A price rule based on another pricelist needs that pricelist': 'قاعدة السعر المبنية على قائمة أسعار أخرى تتطلب تحديد تلك القائمة',
+  'A price rule cannot be based on a pricelist of another company': 'لا يمكن أن تعتمد قاعدة السعر على قائمة أسعار شركة أخرى', 'A price rule based on another pricelist needs that pricelist': 'قاعدة السعر المبنية على قائمة أسعار أخرى تتطلب تحديد تلك القائمة',
   gantt: 'مخطط جانت',
   'Add Company': 'إضافة شركة',
   Theme: 'المظهر', Light: 'فاتح', Dark: 'داكن', Auto: 'تلقائي', 'Unit of Measure': 'وحدة القياس', 'Stock Unit Filled In': 'وحدة المخزون مُعبّأة تلقائياً', Units: 'وحدات', Hours: 'ساعات',

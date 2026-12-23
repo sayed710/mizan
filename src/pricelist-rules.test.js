@@ -177,3 +177,27 @@ test('the rule editor leaves out what does not apply and describes each rule', (
     assert.match(translate(text, 'ar'), /[؀-ۿ]/);
   }
 });
+
+test('a rule needs an existing base pricelist of its own company or a shared one, and keeps it', () => {
+  const needs = /needs that pricelist/;
+  const foreign = /pricelist of another company/;
+  const db = seed();
+  const on = (id) => [rule({ base: 'pricelist', base_pricelist_id: id })];
+  assert.throws(() => pricelist(db, on(999)), needs);
+  const theirs = create(db, PRICELIST, { name: 'Theirs', items: [], company_id: 2 });
+  assert.throws(() => pricelist(theirs.db, on(theirs.id)), foreign);
+  assert.throws(() => create(theirs.db, PRICELIST, { name: 'Ours', items: on(theirs.id), company_id: 1 }), foreign);
+  create(theirs.db, PRICELIST, { name: 'Also theirs', items: on(theirs.id), company_id: 2 });
+  // A shared base cannot be moved to a company away from the lists that use it, a forged change included.
+  const shared = pricelist(db, []);
+  const used = pricelist(shared.db, on(shared.id), 'Used');
+  assert.throws(() => write(used.db, PRICELIST, shared.id, { company_id: 2 }), foreign);
+  const forged = { ...used.db, records: { ...used.db.records, [PRICELIST]: used.db.records[PRICELIST].map((p) => (p.id === shared.id ? { ...p, company_id: 2 } : p)) } };
+  assert.throws(() => applyDiff(used.db, diffDb(used.db, forged), { isAdmin: true }), foreign);
+});
+
+test('an order line takes the price valid on the order date', () => {
+  const { db, id } = pricelist(base(), [rule({ compute_price: 'fixed', fixed_price: 40, date_start: '2026-03-01', date_end: '2026-03-31' })]);
+  const priceOn = (date_order) => models['sale.order'].fields.order_line.onchange({ product_id: 1, qty: 1 }, 'product_id', db, { pricelist_id: id, date_order }).price_unit;
+  assert.deepEqual(['2026-02-10', '2026-03-10'].map(priceOn), [100, 40]);
+});
