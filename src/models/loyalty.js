@@ -320,8 +320,14 @@ export function consumeOrderCodes(db, order) {
   const uses = (order.loyalty_uses ?? []).map((use) => {
     const card = cardsOf(next).find((c) => c.code === use.cardCode);
     const before = numeric(read(next, 'loyalty.program', use.programId)?.usage_count);
-    next = use.gift ? giftCardPay(next, use.cardCode, use.spent).db
-      : confirmProgramUsage(next, use.programId, { cardCode: use.cardCode, pointsSpent: use.spent, partnerId: order.partner_id });
+    if (use.gift) {
+      // The card may have been spent elsewhere since the line was added: it never discounts more than it pays.
+      const paid = giftCardPay(next, use.cardCode, use.spent);
+      if (paid.used < numeric(use.spent) - 0.005) throw new Error('Gift card balance has changed; remove the gift card line and apply the code again');
+      next = paid.db;
+    } else {
+      next = confirmProgramUsage(next, use.programId, { cardCode: use.cardCode, pointsSpent: use.spent, partnerId: order.partner_id });
+    }
     return { ...use, consumed_card_id: card?.id ?? null, consumed_points: card ? numeric(card.points) - numeric(read(next, 'loyalty.card', card.id).points) : 0,
       consumed_state: card?.state ?? null, consumed_usage: numeric(read(next, 'loyalty.program', use.programId)?.usage_count) - before };
   });

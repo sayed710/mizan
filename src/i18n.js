@@ -888,6 +888,7 @@ const ar = {
   'Insufficient loyalty points': 'نقاط الولاء غير كافية',
   'A customer is required to create a loyalty card': 'يلزم عميل لإنشاء بطاقة ولاء',
   'Insufficient gift card balance': 'رصيد بطاقة الهدايا غير كافٍ',
+  'Gift card balance has changed; remove the gift card line and apply the code again': 'تغيّر رصيد بطاقة الهدايا؛ احذف بند بطاقة الهدايا ثم طبّق الرمز من جديد',
   'This code is not a gift card': 'هذا الرمز ليس بطاقة هدايا',
   'Payment amount cannot be negative': 'لا يمكن أن يكون مبلغ الدفعة سالباً',
   'How many coupons would you like to generate?': 'كم قسيمة تريد توليدها؟',

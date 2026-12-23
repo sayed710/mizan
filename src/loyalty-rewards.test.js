@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { create, emptyDb, read, write } from './orm.js';
 import { amounts } from './models/common.js';
+import { seed } from './seed.js';
 import { computeRewardLines, discountLines } from './models/loyalty.js';
 
 const vat14 = { tax_id: 1, tax_ids: [1], tax: 14, tax_type: 'percent', tax_name: 'VAT 14%' };
@@ -42,4 +43,23 @@ test('W1: fixed taxes are not discounted and delivery is left out', () => {
   assert.equal(added.length, 1);
   assert.deepEqual(added[0].tax_ids, [1]);
   assert.equal(totals(added).total, -11.4);
+});
+
+const { models } = await import('./models/index.js');
+const press = (db, label, id, answer) => {
+  globalThis.prompt = () => answer;
+  try { return models['sale.order'].form.buttons.find((b) => b.label === label).run(db, read(db, 'sale.order', id)).db; } finally { delete globalThis.prompt; }
+};
+const program = (db, values) => create(db, 'loyalty.program', { name: 'P', rule_ids: [], reward_ids: [], ...values });
+const order = (db, order_line, values = {}) => create(db, 'sale.order', { partner_id: 3, order_line, ...values });
+const card = (db, program_id, code, points) => create(db, 'loyalty.card', { program_id, code, points }).db;
+
+test('W3: one gift card never pays two orders beyond its balance', () => {
+  const gift = program(seed(), { program_type: 'gift_card' });
+  let db = card(gift.db, gift.id, 'GIFT150', 150);
+  const a = order(db, [line(100, {})]);
+  const b = order(a.db, [line(100, {})]);
+  db = press(press(b.db, 'Apply Coupon', a.id, 'GIFT150'), 'Apply Coupon', b.id, 'GIFT150');
+  db = press(db, 'Confirm', a.id);
+  assert.throws(() => press(db, 'Confirm', b.id), /Gift card balance has changed/);
 });
