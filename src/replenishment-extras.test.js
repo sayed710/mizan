@@ -9,6 +9,7 @@ import { apps, findLeaf, models, readOnlyForApps, writableModelsForApps } from '
 import { today, addDays } from './models/common.js';
 import { setupDom } from './test-support/dom.js';
 import { ensureMainWarehouse } from './models/warehouse.js';
+import { lineToStockQty } from './models/uom.js';
 import { setActor } from './models/actor.js';
 import { refreshReplenishment } from './models/orderpoint-auto.js';
 import { computeSnoozeEndDate, computeSnoozeInfo, snoozeWizardSpec, snoozeOrderpoint, unsnoozeOrderpoint } from './models/orderpoint-snooze.js';
@@ -41,7 +42,8 @@ function makeScenario({ leadDays = 3, horizonDays = 365 } = {}) {
   const wh = db.records['stock.warehouse'].find((w) => (w.company_id ?? 1) === 1 && w.active !== false);
   return { db, c1: read(db, 'res.company', 1), wh, vendor, seller, prod, cust };
 }
-function addPick(db, type, wh, partner, prod, qty, date, extra = {}) {
+// Like the app's order transfers, a move holds its quantity in the product's stock unit: `uom_id` only says what unit `qty` is given in.
+function addPick(db, type, wh, partner, prod, qty, date, { uom_id: uomId, ...extra } = {}) {
   const loc = (u) => db.records['stock.location'].find((l) => l.usage === u)?.id ?? null;
   const isOut = type === 'outgoing';
   return create(db, 'stock.picking', {
@@ -49,7 +51,7 @@ function addPick(db, type, wh, partner, prod, qty, date, extra = {}) {
     location_id: extra.location_id ?? (isOut ? wh.lot_stock_id : loc('supplier')),
     location_dest_id: extra.location_dest_id ?? (isOut ? loc('customer') : wh.lot_stock_id),
     partner_id: partner?.id ?? null, company_id: wh.company_id ?? 1, scheduled_date: date, state: extra.state ?? 'ready',
-    move_ids: [{ product_id: prod.id, qty, uom_id: extra.uom_id ?? prod.uom_id, date }], ...extra,
+    move_ids: [{ product_id: prod.id, qty: uomId ? lineToStockQty(db, { qty, uom_id: uomId }, prod) : qty, date }], ...extra,
   }).db;
 }
 const addRfq = (db, wh, vendor, prod, qty, date, state = 'draft') => create(db, 'purchase.order', {
@@ -138,7 +140,7 @@ test('A edge cases: 2 companies, 2 warehouses, transfer, non-storable, UoM, manu
   db = addPick(addPick(db, 'outgoing', base.wh, base.cust, cons, 4, at), 'outgoing', base.wh, base.cust, svc, 4, at);
   db = create(db, 'stock.warehouse', { name: 'WH2', code: 'WH2', company_id: 1 }).db;
   const wh2 = db.records['stock.warehouse'].at(-1);
-  db = create(db, 'stock.location', { name: 'Bin A', usage: 'internal', location_id: wh2.lot_stock_id, company_id: 1 }).db;
+  db = create(db, 'stock.location', { name: 'Bin A', usage: 'internal', parent_id: wh2.lot_stock_id, company_id: 1 }).db;
   const childLoc = db.records['stock.location'].at(-1);
   db = addPick(db, 'internal', base.wh, null, base.prod, 5, at, { location_id: base.wh.lot_stock_id, location_dest_id: childLoc.id });
   db = create(db, 'res.company', { name: 'Company 2', horizon_days: 365 }).db;
@@ -544,7 +546,7 @@ test('Item 5: ReplenishmentInfo formats numbers like lists and uses dir="ltr" fo
   await React.act(async () => root.unmount());
 });
 
-test('Item 6: findMissingAutoRules skips kit (phantom) BoM and other-company BoM, keeps normal BoM', () => {
+test('Item 6: findMissingAutoRules skips other-company BoM, keeps this company BoM', () => {
   const at = today();
   const base = makeScenario();
   let db = create(base.db, 'res.company', { name: 'Other Co', horizon_days: 365 }).db;
@@ -553,14 +555,13 @@ test('Item 6: findMissingAutoRules skips kit (phantom) BoM and other-company BoM
     const res = create(d, 'product', { name, type: 'goods', is_storable: true, company_id: 1 });
     return [res.db, res.id];
   };
-  let pKit, pNorm, pOther;
-  [db, pKit] = mkProd(db, 'Kit Prod');
+  let pPlain, pNorm, pOther;
+  [db, pPlain] = mkProd(db, 'Plain Prod');
   [db, pNorm] = mkProd(db, 'Normal BoM Prod');
   [db, pOther] = mkProd(db, 'Other Co BoM Prod');
-  db = create(db, 'mrp.bom', { name: 'Kit BoM', product_id: pKit, product_qty: 1, type: 'phantom', company_id: 1, components: [] }).db;
-  db = create(db, 'mrp.bom', { name: 'Normal BoM', product_id: pNorm, product_qty: 1, type: 'normal', company_id: 1, components: [] }).db;
-  db = create(db, 'mrp.bom', { name: 'C2 BoM', product_id: pOther, product_qty: 1, type: 'normal', company_id: c2.id, components: [] }).db;
-  db = addPick(db, 'outgoing', base.wh, base.cust, { id: pKit, uom_id: base.prod.uom_id }, 3, at);
+  db = create(db, 'mrp.bom', { name: 'Normal BoM', product_id: pNorm, product_qty: 1, company_id: 1, components: [] }).db;
+  db = create(db, 'mrp.bom', { name: 'C2 BoM', product_id: pOther, product_qty: 1, company_id: c2.id, components: [] }).db;
+  db = addPick(db, 'outgoing', base.wh, base.cust, { id: pPlain, uom_id: base.prod.uom_id }, 3, at);
   db = addPick(db, 'outgoing', base.wh, base.cust, { id: pNorm, uom_id: base.prod.uom_id }, 3, at);
   db = addPick(db, 'outgoing', base.wh, base.cust, { id: pOther, uom_id: base.prod.uom_id }, 3, at);
   const out = refreshReplenishment(db, { at });
@@ -569,10 +570,36 @@ test('Item 6: findMissingAutoRules skips kit (phantom) BoM and other-company BoM
     const r = rules.find((x) => x.product_id === productId);
     return [r?.route_id, orderpointKind(out, r)];
   };
-  assert.deepEqual(kind(pKit), [null, 'buy']);
+  assert.deepEqual(kind(pPlain), [null, 'buy']);
   assert.deepEqual(kind(pNorm), [null, 'manufacture']);
   assert.deepEqual(kind(pOther), [null, 'buy']);
   assert.equal(rules.find((r) => r.product_id === pNorm)?.effective_route_id, companyRouteId(out, 'manufacture'));
+});
+
+test('Item 6b: findMissingAutoRules ignores an older stored BoM that still carries type phantom/kit', () => {
+  const at = today();
+  const base = makeScenario();
+  let db = base.db;
+  const mkProd = (d, name) => {
+    const res = create(d, 'product', { name, type: 'goods', is_storable: true, company_id: 1 });
+    return [res.db, res.id];
+  };
+  let pPhantom, pKit, pNorm;
+  [db, pPhantom] = mkProd(db, 'Legacy Phantom Prod');
+  [db, pKit] = mkProd(db, 'Legacy Kit Prod');
+  [db, pNorm] = mkProd(db, 'Normal BoM Prod');
+  db = create(db, 'mrp.bom', { name: 'Normal BoM', product_id: pNorm, product_qty: 1, company_id: 1, components: [] }).db;
+  // mrp.bom declares no `type`; older local or imported data may still hold one, so put those records in directly.
+  for (const [name, productId, type] of [['Legacy Phantom', pPhantom, 'phantom'], ['Legacy Kit', pKit, 'kit']]) {
+    const made = create(db, 'mrp.bom', { name, product_id: productId, product_qty: 1, company_id: 1, components: [] });
+    db = { ...made.db, records: { ...made.db.records, 'mrp.bom': made.db.records['mrp.bom'].map((b) => (b.id === made.id ? { ...b, type } : b)) } };
+  }
+  for (const id of [pPhantom, pKit, pNorm]) db = addPick(db, 'outgoing', base.wh, base.cust, { id, uom_id: base.prod.uom_id }, 3, at);
+  const out = refreshReplenishment(db, { at });
+  const rules = search(out, 'stock.warehouse.orderpoint');
+  assert.equal(orderpointKind(out, rules.find((r) => r.product_id === pPhantom)), 'buy');
+  assert.equal(orderpointKind(out, rules.find((r) => r.product_id === pKit)), 'buy');
+  assert.equal(orderpointKind(out, rules.find((r) => r.product_id === pNorm)), 'manufacture');
 });
 
 test('Item 7: computeSnoozeInfo formats month name in current language', async () => {
@@ -623,7 +650,7 @@ test('a custom snooze must end after today', () => {
 test('a buy-on-order product with a bill of materials gets a buy rule and is bought', () => {
   const { db: base, wh, prod, cust } = makeScenario();
   let db = write(base, 'product', prod.id, { route: 'mto_buy' });
-  db = create(db, 'mrp.bom', { name: 'BoM Bolt', product_id: prod.id, product_qty: 1, company_id: 1, bom_line_ids: [{ product_id: db.records.product[0].id, product_qty: 1 }] }).db;
+  db = create(db, 'mrp.bom', { name: 'BoM Bolt', product_id: prod.id, product_qty: 1, company_id: 1, components: [{ product_id: db.records.product[0].id, qty: 1 }] }).db;
   db = addPick(db, 'outgoing', wh, cust, prod, 7, today());
   db = refreshReplenishment(db);
   const rule = read(db, 'stock.warehouse.orderpoint', db.records['stock.warehouse.orderpoint'].find((r) => r.product_id === prod.id).id);

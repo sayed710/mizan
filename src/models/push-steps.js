@@ -38,6 +38,9 @@ function pushValues(db, picking, line, destId) {
   };
 }
 
+/** Whether a push rule takes this done line on from where it was put. */
+export const hasPushRule = (db, picking, line) => Boolean(pushRuleFor(db, picking, line, lineDestination(picking, line)));
+
 const pushRuleFor = (db, picking, line, destId) => (destId ? getPushRule(db, line.product_id, destId, pushValues(db, picking, line, destId)) : null);
 
 /**
@@ -190,40 +193,37 @@ export function plannedPushes(db, picking, lines, { date = today(), release } = 
   });
 }
 
-/** Report to `options.plannedPush` what pushing the done transfer of `out` would add (a repeated validation). */
-export function reportPlannedPush(picking, out, options, release) {
-  if (typeof options?.plannedPush !== 'function' || picking.return_of) return out;
-  const validated = read(out.db, 'stock.picking', picking.id);
-  if (validated?.state !== 'done') return out;
-  options.plannedPush(plannedPushes(out.db, validated, validated.move_ids ?? [], { date: validated.date_done ?? options.date ?? today(), release }));
-  return out;
-}
-
 /**
  * Validate a transfer outside a warehouse route (a receipt or delivery made by hand) with `run`, then push its done
- * lines on as Odoo does for any done move. `release` is warehouse.js releaseStep.
+ * lines on as Odoo does for any done move. `release` is warehouse.js releaseStep. With `push` false (the server repeating
+ * a client's validation) the steps are not made: `plannedPush` gets what pushing would add.
  */
-export function validateThenPush(db, picking, run, { release, date } = {}) {
+export function validateThenPush(db, picking, run, { release, date, push = true, plannedPush } = {}) {
   if (picking.return_of) return run(db, picking);
   const sent = withTransparentPushes(db, picking);
   const start = sent === picking ? db : write(db, 'stock.picking', picking.id, { location_dest_id: sent.location_dest_id, move_ids: sent.move_ids });
   const out = run(start, sent === picking ? picking : read(start, 'stock.picking', picking.id));
   const validated = read(out.db, 'stock.picking', picking.id);
   if (validated?.state !== 'done') return out;
-  return { ...out, db: pushDoneLines(out.db, validated, validated.move_ids ?? [], { date: validated.date_done ?? date ?? today(), release }).db };
+  const when = { date: validated.date_done ?? date ?? today(), release };
+  if (push) return { ...out, db: pushDoneLines(out.db, validated, validated.move_ids ?? [], when).db };
+  plannedPush?.(plannedPushes(out.db, validated, validated.move_ids ?? [], when));
+  return out;
 }
 
 /**
  * The pushed transfer a later step now waits for: the one that brings goods the step asks for to where it starts, or
  * carries them on towards it (its goods are needed there: the pack step of a resupply whose ship step then brings them
- * to transit). None when no pushed transfer does: the step is then released from the step before, as it was planned.
+ * to transit), for the same order line where both name one. None when no pushed transfer does: the step is then
+ * released from the step before, as it was planned.
  */
 export function pushedFeeding(db, ids, step) {
   const reaches = (at) => within(db, step.location_id, at) || within(db, at, step.location_id);
+  const same = (a, b) => a == null || b == null || a === b;
   return ids.find((id) => {
     const p = read(db, 'stock.picking', id);
     if (!p || !(reaches(p.location_dest_id) || reaches(p.forecasted_location_id))) return false;
-    return (p.move_ids ?? []).some((l) => (step.move_ids ?? []).some((m) => m.product_id === l.product_id));
+    return (p.move_ids ?? []).some((l) => (step.move_ids ?? []).some((m) => m.product_id === l.product_id && same(m.so_line, l.so_line) && same(m.po_line, l.po_line)));
   }) ?? null;
 }
 

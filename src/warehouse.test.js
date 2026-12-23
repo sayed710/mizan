@@ -7,8 +7,9 @@ import { locationStock } from './models/routes.js';
 import { seed } from './seed.js';
 import { warehouseModels, ensureMainWarehouse, ensureWarehouseLocations, planTransfers, createOrderTransfers, validateWarehousePicking, resupplyTransfer, warehouseQty } from './models/warehouse.js';
 
-// The orchestrator installs these definitions in production; keep registration local to this test process.
-Object.assign(models, warehouseModels);
+// These tests drive warehouse.js's own definitions. Later modules extend them and declare fields the shared transfer code
+// writes (package history, operation types), so keep those declarations: the ORM refuses undeclared fields.
+for (const [name, def] of Object.entries(warehouseModels)) models[name] = { ...def, fields: { ...models[name].fields, ...def.fields } };
 const line = (qty) => [{ product_id: 7, qty }];
 const whId = (db) => search(db, 'stock.warehouse').find((w) => w.code === 'WH').id;
 const transfers = (db, origin) => search(db, 'stock.picking').filter((p) => p.origin === origin);

@@ -248,14 +248,15 @@ test('a unit-bearing line rounds to its unit step even in the stock unit', async
 
 test('the next step of a routed receipt starts with no done quantity and validates after its demand is cut', async () => {
   const { warehouseModels, ensureMainWarehouse, createOrderTransfers } = await import('./models/warehouse.js');
-  Object.assign(models, warehouseModels);
   let db = ensureMainWarehouse(seed());
   const wh = search(db, 'stock.warehouse').find((w) => w.code === 'WH').id;
   db = write(db, 'stock.warehouse', wh, { reception_steps: 'two_steps' });
   const validate = (d, id) => warehouseModels['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(d, read(d, 'stock.picking', id)).db;
   db = createOrderTransfers(db, { type: 'incoming', warehouse_id: wh, origin: 'Routed done', lines: [{ product_id: 7, qty: 10 }] });
-  const [input, stock] = search(db, 'stock.picking').filter((p) => p.origin === 'Routed done');
+  const input = search(db, 'stock.picking').find((p) => p.origin === 'Routed done');
   db = validate(db, input.id);
+  // The Storage step is pushed when the receipt is validated.
+  const stock = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === input.id);
   assert.equal(read(db, 'stock.picking', input.id).move_ids[0].quantity, 10);
   const next = read(db, 'stock.picking', stock.id);
   assert.equal(next.move_ids[0].qty, 10);

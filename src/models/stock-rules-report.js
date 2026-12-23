@@ -42,10 +42,11 @@ export function reportRoutes(db, product, warehouseIds, soRouteIds = [], company
  * Where a rule takes goods from and to (Odoo _get_rule_loc): a pull rule ends in its operation type's destination, a
  * Buy rule starts at the vendors (purchase_stock), a Manufacture rule at production (mrp). As in Odoo 20's report
  * (`rule.location_dest_id if rule.action != "pull" else rule.picking_type_id.default_location_dest_id`), the rule's
- * location_dest_from_rule setting is not read here, even where the moves themselves follow it (rule-steps.js).
+ * location_dest_from_rule setting is not read here, even where the moves themselves follow it (rule-steps.js). A rule of
+ * no company takes the vendors and production of `companyId`, the company it is read for.
  */
-export function ruleEnds(db, rule) {
-  const company = rule.company_id ?? 1;
+export function ruleEnds(db, rule, companyId = companyOf(db)) {
+  const company = rule.company_id ?? companyId;
   const type = rule.picking_type_id ? read(db, 'stock.picking.type', rule.picking_type_id) : null;
   const destination = rule.action === 'pull' ? (type?.default_location_dest_id ?? rule.location_dest_id) : rule.location_dest_id;
   const production = (db.records['stock.location'] ?? []).find((l) => l.usage === 'production' && (l.company_id ?? 1) === company && l.active !== false)?.id;
@@ -125,7 +126,7 @@ export function stockRulesReport(db, productId, { warehouseIds = [], soRouteIds 
   // Odoo: the routes' rules of no warehouse or a chosen one, among those its multi-company rule lets the report read
   // (a rule of no company or of the report's company), so a shared route never draws another company's rules.
   const relevant = (rule) => (!rule.warehouse_id || warehouseIds.includes(rule.warehouse_id)) && (rule.company_id == null || rule.company_id === companyId);
-  const ends = routes.flatMap((route) => routeRules(db, route.id).filter(relevant).map((rule) => ({ rule, route, ...ruleEnds(db, rule) })))
+  const ends = routes.flatMap((route) => routeRules(db, route.id).filter(relevant).map((rule) => ({ rule, route, ...ruleEnds(db, rule, companyId) })))
     .filter((e) => e.source && e.destination);
   const ids = sortLocations(db, ends, warehouseIds);
   // Odoo searches the product's reordering rules whatever their warehouse; its multi-company rule keeps them to the
@@ -133,7 +134,7 @@ export function stockRulesReport(db, productId, { warehouseIds = [], soRouteIds 
   const opCompany = (op) => op.company_id ?? (op.warehouse_id ? read(db, 'stock.warehouse', op.warehouse_id)?.company_id : null) ?? 1;
   const orderpoints = (db.records['stock.warehouse.orderpoint'] ?? []).filter((op) => op.product_id === product.id && op.active !== false && opCompany(op) === companyId);
   for (const op of orderpoints) if (op.location_id && !ids.includes(op.location_id)) ids.push(op.location_id);
-  const putaways = (db.records['stock.putaway.rule'] ?? []).filter((p) => p.product_id === product.id && p.active !== false);
+  const putaways = (db.records['stock.putaway.rule'] ?? []).filter((p) => p.product_id === product.id && p.active !== false && (p.company_id ?? 1) === companyId);
   const locations = ids.map((id) => ({
     id, name: locationCompleteName(db, read(db, 'stock.location', id)),
     putaways: putaways.filter((p) => p.location_in_id === id).map((p) => ({ id: p.id, location: locationCompleteName(db, read(db, 'stock.location', p.location_out_id)) })),

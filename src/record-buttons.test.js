@@ -200,7 +200,7 @@ test('engagement on a live post is recorded by account and never lowers a counte
 });
 
 test('email opens on a processed marketing activity are recorded by activity number', () => {
-  const campaign = create(seed(), 'marketing.campaign', { name: 'Welcome', steps: [{ name: 'Hello', activity_type: 'email' }, { name: 'Follow up', activity_type: 'email', parent: 0, trigger: 'mail_open' }] });
+  const campaign = create(seed(), 'marketing.campaign', { name: 'Welcome', steps: [{ action: 'email', detail: 'Hello' }, { action: 'email', detail: 'Follow up', parent: 0, trigger: 'mail_open' }] });
   const participant = create(campaign.db, 'marketing.participant', { campaign_id: campaign.id, name: 'Lina', email: 'lina@example.com', traces: [{ step: 0, state: 'processed' }] });
   const out = press(participant.db, 'marketing.participant', participant.id, 'Record Email Event', [1, 'open']).db;
   assert.deepEqual(read(out, 'marketing.participant', participant.id).traces[0].events, ['open']);

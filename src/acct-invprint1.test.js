@@ -13,7 +13,7 @@ register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
 const { setupDom, find } = await import('./test-support/dom.js');
 const { seed } = await import('./seed.js');
-const { create, read, search, write, aggregate } = await import('./orm.js');
+const { create, read, search, write, aggregate, updateSettings } = await import('./orm.js');
 const { initStore, commit } = await import('./store.js');
 const { models } = await import('./registry.js');
 const { applyDiff, diffDb } = await import('./sync.js');
@@ -658,13 +658,7 @@ test('INVPRINT1-5: invoice_pdf_report_file stored on Send, reused across re-send
     let db = seed();
     const { partner } = findFixtures(db, 1);
     db = write(db, 'res.partner', partner.id, { email: 'customer@example.com' });
-    db = write(db, 'res.company', 1, {
-      mail_host: '127.0.0.1',
-      mail_port: port,
-      mail_user: 'mailer@example.com',
-      mail_from: 'mailer@example.com',
-      display_invoice_amount_total_words: false,
-    });
+    db = write(db, 'res.company', 1, { display_invoice_amount_total_words: false });
     const invRes = createOutInvoice(db, { companyId: 1 });
     db = postMove(invRes.db, invRes.id);
     const inv = read(db, 'account.move', invRes.id);
@@ -1294,10 +1288,7 @@ test('INVPRINT1-10 (Findings 4 & 11): company tax rows reconcile with booked/dra
   const c1 = read(db, 'res.company', 1);
   const compCur = read(db, 'res.currency', c1.currency_id);
   const foreignCur = search(db, 'res.currency').find((c) => c.id !== compCur.id && c.id !== db.settings?.base_currency_id && c.active !== false);
-  db = write(db, 'res.company', 1, {
-    display_invoice_tax_company_currency: true,
-    invoice_cash_rounding_enabled: true,
-  });
+  db = updateSettings(write(db, 'res.company', 1, { display_invoice_tax_company_currency: true }), { invoice_cash_rounding_enabled: true });
 
   const { partner, saleJournal, revAcc, saleTax } = findFixtures(db, 1);
   const taxAccId = saleTax?.invoice_repartition_line_ids?.find((r) => r.repartition_type === 'tax')?.account_id
@@ -2071,10 +2062,7 @@ test('INVPRINT1-19 (Qodo 7): payment registration or company/bank IBAN change wh
 });
 
 test('INVPRINT1-20 (Qodo 8): biggest_tax cash rounding aligns document and company tax columns when largest displayed tax is split over two accounts', async () => {
-  let db = write(seed(), 'res.company', 1, {
-    display_invoice_tax_company_currency: true,
-    invoice_cash_rounding_enabled: true,
-  });
+  let db = updateSettings(write(seed(), 'res.company', 1, { display_invoice_tax_company_currency: true }), { invoice_cash_rounding_enabled: true });
   const { foreignCur, partner, saleJournal, revAcc } = foreignFixtures(db);
   const liabilities = search(db, 'account.account').filter((a) => a.account_type === 'liability_current' && accountInCompany(a, 1));
   assert.ok(liabilities.length >= 2, 'seed has at least two tax liability accounts');

@@ -1,6 +1,7 @@
 import { addDays, isFieldEdited, isoDate, today, validDate } from './common.js';
 import { currencyUnits, documentCurrency, roundCurrency } from '../money.js';
 import { companyCurrency } from './currency.js';
+import { countryIdFor } from './country.js';
 import { t } from '../i18n.js';
 import { read } from '../orm.js';
 
@@ -250,7 +251,10 @@ function defaultDiscountTaxComputation(db, companyId) {
   const targetCompany = companyId
     ? read(db, 'res.company', companyId)
     : read(db, 'res.company', db.settings?.current_company_id || 1);
-  const code = targetCompany?.country_code;
+  // Odoo reads company.country_code (related to country_id.code); here the company's country comes from country_id or
+  // the free-text country, as everywhere else.
+  const countryId = targetCompany?.country_id || countryIdFor(db, targetCompany?.country);
+  const code = countryId ? read(db, 'res.country', countryId)?.code : null;
   return code === 'BE' ? 'mixed' : code === 'NL' ? 'excluded' : 'included';
 }
 

@@ -2,6 +2,7 @@
 import { create, getActiveCompany, read, setActiveCompany, write } from '../orm.js';
 import { currentActor, employeeFor } from './actor.js';
 import { today } from './common.js';
+import { reversesFlow } from './return-chain.js';
 import { effectivePickingType } from './stock-location.js';
 import {
   buildReturnSpec, createReturnDraft, doneQty, heldQty, partlyHeld, reservePicking, shouldAutoReserve, typedDone,
@@ -223,20 +224,20 @@ function pickingCorrectionGuard(db, before, r, ctx) {
   return null;
 }
 
-const isReturnOfDelivery = (db, r) => {
-  if (!r?.return_of) return false;
-  const orig = db ? read(db, 'stock.picking', r.return_of) : null;
-  return orig ? orig.picking_type === 'outgoing' : r.picking_type === 'incoming';
-};
+const EXCHANGE_TYPE = { incoming: 'outgoing', outgoing: 'incoming' };
 
-/** A return of a receipt (goods sent back to the vendor), whose exchange is received again (Odoo action_exchange). */
-const isReturnOfReceipt = (db, r) => {
-  if (!r?.return_of || r.picking_type !== 'outgoing') return false;
-  return read(db, 'stock.picking', r.return_of)?.picking_type === 'incoming';
+/**
+ * The way the exchange of a return goes (Odoo action_exchange): the way the returned transfer went, a delivery again for a
+ * customer return, a receipt again for a return to the vendor. Null when there is nothing to exchange: another transfer,
+ * or a return of a return, which already brings the goods back the way they first went (return-chain.js).
+ */
+const exchangeType = (db, r) => {
+  const type = r?.return_of ? EXCHANGE_TYPE[r.picking_type] : null;
+  const orig = type && db ? read(db, 'stock.picking', r.return_of) : null;
+  if (!orig) return type === 'outgoing' ? type : null;
+  return orig.picking_type === type && reversesFlow(db, r) ? type : null;
 };
-const exchangeable = (db, r) => isReturnOfDelivery(db, r) || isReturnOfReceipt(db, r);
-/** The way an exchange goes: the way the returned transfer went, a delivery again or a receipt again. */
-const exchangeType = (db, r) => (isReturnOfReceipt(db, r) ? 'incoming' : 'outgoing');
+const exchangeable = (db, r) => exchangeType(db, r) != null;
 
 const hasLiveExchange = (db, back, except = null) => (db.records['stock.picking'] ?? []).some((p) => p.exchange_of === back.id && p.id !== except && p.state !== 'cancel');
 

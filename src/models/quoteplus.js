@@ -176,6 +176,8 @@ export const quotePlusModels = {
         ...productLines('Optional Products', 'list_price'),
         fields: {
           ...productLines('Optional Products', 'list_price').fields, ...lineFields,
+          // Part of the tax snapshot pricing writes; carried onto the order line when the option is added.
+          invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true },
           is_present: { type: 'boolean', label: 'Added to Order', readonly: true, compute: (l, r) => r ? present(l, r) : !!l.is_present },
         },
       },

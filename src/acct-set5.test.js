@@ -138,7 +138,7 @@ test('SET5-3: mandatory analytic plans respect the move company setting while re
   assert.equal(read(syncedEntry, 'account.move', unallocEntry.id).state, 'posted');
 
   // Multi-company: validation follows the move's own company setting, not current_company_id.
-  const branch = createCompany(db, { name: 'Enabled Branch', code: 'ENB' });
+  const branch = createCompany(db, { name: 'Enabled Branch' });
   db = write(branch.db, 'res.company', branch.id, { group_analytic_accounting: true });
   const branchInc = create(db, 'account.account', { code: '400100', name: 'Branch Sales', account_type: 'income', company_id: branch.id }); db = branchInc.db;
   const branchExp = create(db, 'account.account', { code: '600100', name: 'Branch Expense', account_type: 'expense', company_id: branch.id }); db = branchExp.db;

@@ -301,7 +301,7 @@ test('3: BankReconcile and eligiblePayments include posted payments from another
   const bnk1 = search(db, 'account.journal').find((j) => j.type === 'bank' && j.code === 'BNK1');
   const bnk2Res = makeBankJournal(db, { name: 'Bank Two', code: 'BNK2', company_id: 1 });
   const bnk2 = read(bnk2Res.db, 'account.journal', bnk2Res.id);
-  const co2 = createCompany(bnk2Res.db, { name: 'Company 2', currency: 'USD', coa: 'us' });
+  const co2 = createCompany(bnk2Res.db, { name: 'Company 2' });
   const bnkCo2Res = makeBankJournal(co2.db, { name: 'Bank Co2', code: 'BNKC2', company_id: co2.id });
   const bnkCo2 = read(bnkCo2Res.db, 'account.journal', bnkCo2Res.id);
   db = bnkCo2Res.db;
@@ -372,7 +372,7 @@ test('3: BankReconcile and eligiblePayments include posted payments from another
 
 test('4: company-2 online link/account rejects journal without company_id with translated error while company 1 accepts it', async () => {
   let db = seed();
-  const co2 = createCompany(db, { name: 'Co Two', currency: 'USD', coa: 'us' });
+  const co2 = createCompany(db, { name: 'Co Two' });
   db = co2.db;
 
   const sharedBank = makeBankJournal(db, { name: 'Companyless Bank', code: 'NOCOMP', company_id: null });

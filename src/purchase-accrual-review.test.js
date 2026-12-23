@@ -48,7 +48,8 @@ test('what an accrual covers is kept on its entry, so an order edit cannot settl
   assert.deepEqual(read(synced, 'account.move', out.id).accrued_purchase_line_ids, [order(db, po).order_line[0].id]);
   assert.deepEqual(accrualRows(synced, order(synced, po)), []);
   const other = search(db, 'account.move').find((m) => m.state === 'posted').id;
-  const edited = write(db, 'purchase.order', po, { order_line: order(db, po).order_line.map((l) => ({ ...l, accrual_move_ids: [other] })) });
+  const edited = structuredClone(db);
+  for (const line of edited.records['purchase.order'].find((r) => r.id === po).order_line) line.accrual_move_ids = [other];
   assert.equal(accrualRows(edited, order(edited, po)).length, 1);
 });
 
