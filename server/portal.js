@@ -1,7 +1,7 @@
 // Token-only customer documents; no internal database or staff print route is exposed.
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { postNote, read, search, write } from '../src/orm.js';
-import { today } from '../src/models/common.js';
+import { commercialPartnerId, today } from '../src/models/common.js';
 import * as quotePlus from '../src/models/quoteplus.js';
 import { residual } from '../src/models/accounting.js';
 import { canSettleInvoiceProvider, createInvoiceCheckout, PAYMENT_ADAPTERS } from '../src/models/paymentAdapter.js';
@@ -39,11 +39,12 @@ const editable = (r) => ['draft', 'sent'].includes(r.state) && !r.is_expired && 
 const assertEditable = (r) => { if (!editable(r)) refuse('This quotation is closed or expired'); };
 /** Odoo _has_to_be_signed: only an open quotation that asks for online signature and has none. */
 const signaturePending = (r) => editable(r) && Boolean(r.require_signature) && !r.signature;
+const soundPrepayment = (r, amount) => amount >= 0 && amount <= Number(r.amount_total);
 /** The prepayment the customer still has to make; 0 when none is asked, it is covered or there is nothing to charge. */
 function paymentDue(db, r) {
   if (!editable(r) || !r.require_payment || r.payment_state === 'paid') return 0;
   const amount = quotePlus.prepaymentAmount(r, db);
-  return amount > 0 && amount <= Number(r.amount_total) && !(Number(r.amount_paid) >= amount) ? amount : 0;
+  return soundPrepayment(r, amount) && !(Number(r.amount_paid) >= amount) ? amount : 0;
 }
 
 /** Adapter contract: signQuote(db, orderId, { name, signature }) -> db. */
@@ -73,6 +74,8 @@ export function portalPayQuote(db, r, env = process.env) {
   if (r.require_signature && !r.signature) refuse('Sign the quotation before paying');
   if (r.payment_state === 'paid') refuse('This quotation is already paid');
   const amount = paymentDue(db, r);
+  // Not the customer's doing: logged for the staff, and the customer is asked to contact them.
+  if (!soundPrepayment(r, quotePlus.prepaymentAmount(r, db))) throw new Error('The prepayment is not between zero and the order total');
   if (!amount) refuse('There is nothing to pay on this quotation');
   const booked = quotePlus.payQuote(db, r.id, amount, { journal: 'BNK1' });
   // A deposit is not full payment: the status stays pending until the whole total is in.
@@ -105,11 +108,16 @@ function offeredInvoiceProviders(db, invoice, env) {
 /** Append a `message` query parameter to `back` using `?` or `&` as appropriate. */
 const redirectWithMessage = (back, message) => `${back}${back.includes('?') ? '&' : '?'}message=${encodeURIComponent(message)}`;
 
+/** Whether a linked document is of the order's company and customer, or of its invoice or delivery contact. */
+function sameCustomer(db, order, doc) {
+  const parties = [order.partner_id, order.partner_invoice_id, order.partner_shipping_id].filter(Boolean).map((id) => commercialPartnerId(db, id));
+  return (doc.company_id ?? 1) === (order.company_id ?? 1) && parties.includes(commercialPartnerId(db, doc.partner_id));
+}
 const invoicesOf = (db, order) => (['sale', 'cancel'].includes(order.state)
-  ? search(db, INVOICE).filter((m) => m.sale_id === order.id && m.state === 'posted' && m.partner_id && ['out_invoice', 'out_refund'].includes(m.move_type))
+  ? search(db, INVOICE).filter((m) => m.sale_id === order.id && m.state === 'posted' && m.partner_id && ['out_invoice', 'out_refund'].includes(m.move_type) && sameCustomer(db, order, m))
   : []);
 /** Odoo sale_stock: the order's outgoing transfers, cancelled ones included. */
-const deliveriesOf = (db, order) => search(db, 'stock.picking').filter((p) => p.sale_id === order.id && p.picking_type === 'outgoing');
+const deliveriesOf = (db, order) => search(db, 'stock.picking').filter((p) => p.sale_id === order.id && p.picking_type === 'outgoing' && sameCustomer(db, order, p));
 
 /** What the customer's page may offer and link to now. */
 function viewOf(db, model, r, url, query, env, urlFor) {

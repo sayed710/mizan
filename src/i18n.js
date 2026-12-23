@@ -402,7 +402,7 @@ const ar = {
   'Sales orders': 'أوامر البيع',
   'Your quotation has been updated': 'تم تحديث عرض السعر',
   'This quotation does not require a signature': 'عرض السعر هذا لا يتطلب توقيعاً',
-  'There is nothing to pay on this quotation': 'لا يوجد مبلغ مستحق على عرض السعر هذا',
+  'The prepayment is not between zero and the order total': 'الدفعة المقدمة ليست بين صفر وإجمالي الطلب', 'There is nothing to pay on this quotation': 'لا يوجد مبلغ مستحق على عرض السعر هذا',
   'This quotation can no longer be declined': 'لم يعد من الممكن رفض عرض السعر هذا',
   'Tell us why you are declining, in 1000 characters at most': 'اذكر سبب الرفض بحد أقصى 1000 حرف',
   'Your request could not be completed. Please contact us.': 'تعذّر إتمام طلبك. يرجى التواصل معنا.',

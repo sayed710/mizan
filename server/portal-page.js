@@ -3,8 +3,8 @@ import { translate } from '../src/i18n.js';
 import { read } from '../src/orm.js';
 import { companyRoundingMethod } from '../src/models/common.js';
 import { preparePrintInvoiceLines, prepareOrderPrintLines } from '../src/models/invoicePrint.js';
-import { lineUnitId, shownQty } from '../src/models/line-unit.js';
-import { computeLineTaxes, taxLabel } from '../src/models/taxes.js';
+import { deliverySlip } from '../src/models/stock-print.js';
+import { computeLineTaxes, lineTaxDisplay } from '../src/models/taxes.js';
 import { residual } from '../src/models/accounting.js';
 import { models } from '../src/models/index.js';
 import { documentCurrency, formatCurrency } from '../src/money.js';
@@ -38,7 +38,7 @@ function lineTable(db, isOrder, r, currency, tr, ltr) {
     .filter((row) => row.visible)
     .map((row) => (row.isSection || row.isSubsection || row.isNote ? row : { ...row, ...computeLineTaxes(row.line, { currency, roundingMethod, side }) }));
   const priced = rows.filter((row) => row.taxes);
-  const names = (row) => row.taxes.filter((t) => t.tax_name || Number(t.tax)).map(taxLabel).join(', ');
+  const names = (row) => lineTaxDisplay(db, row.line);
   const taxed = priced.flatMap((row) => row.taxes.filter((t) => t.amount));
   // Section subtotals are untaxed, so a page that shows one stays untaxed throughout.
   const included = taxed.length > 0 && taxed.every((t) => t.tax_include) && !rows.some((row) => row.showSubtotal);
@@ -118,16 +118,12 @@ export function documentPage(db, model, r, view) {
 const deliveryState = (picking) => (picking.state === 'done' ? 'Shipped' : picking.state === 'cancel' ? 'Cancelled' : 'Preparation');
 const deliveryDate = (picking) => String((picking.state === 'done' ? picking.date_done : picking.scheduled_date) ?? '').slice(0, 10);
 
-/** The delivery slip behind the order's link: what was asked for and what left. */
+/** The delivery slip behind the order's link: what was asked for, backorders included, and what left. */
 export function deliveryPage(db, order, picking, back) {
   const lang = langOf(db, order.partner_id);
   const tr = translator(lang);
   const ltr = isolator(lang);
-  const rows = (picking.move_ids ?? []).map((line) => {
-    const unit = read(db, 'uom.uom', lineUnitId(db, line))?.name;
-    const delivered = picking.state === 'done' ? shownQty(db, line, line.quantity ?? line.qty) : 0;
-    return `<tr><td>${escape(read(db, 'product', line.product_id)?.name)}</td><td>${ltr(shownQty(db, line, line.qty))}</td><td>${ltr(delivered)}</td><td>${unit ? tr(unit) : ''}</td></tr>`;
-  }).join('');
+  const rows = deliverySlip(db, picking).rows.map((row) => `<tr><td>${escape(read(db, 'product', row.product_id)?.name)}</td><td>${ltr(row.ordered)}</td><td>${ltr(picking.state === 'done' ? row.delivered : 0)}</td><td>${row.uom ? tr(row.uom) : ''}</td></tr>`).join('');
   return page(`${translate('Delivery', lang)} ${picking.name}`, `<nav class="no-print"><a href="${escape(back)}">${tr('Back to the order')}</a></nav><h1>${tr('Delivery')} ${ltr(picking.name)}</h1><p>${ltr(order.name)}</p><p>${tr('Status')}: ${tr(deliveryState(picking))}</p><p>${tr('Date')}: ${ltr(deliveryDate(picking))}</p>
     <div class="scroll"><table><thead><tr>${['Product', 'Ordered', 'Delivered', 'Unit'].map((h) => `<th scope="col">${tr(h)}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>`, lang);
 }

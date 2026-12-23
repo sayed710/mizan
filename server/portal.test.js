@@ -300,7 +300,7 @@ test('declining with a reason cancels the quotation and keeps the reason as plai
   const note = f.db().messages.find((m) => m.model === 'sale.order' && m.res_id === f.id && m.body.includes('declined by'));
   assert.ok(note.body.endsWith(reason));
   const html = await (await f.get(f.url)).text();
-  assert.doesNotMatch(html, /<script>|Sign and accept|Decline this quotation/);
+  assert.doesNotMatch(html, /<script|Sign and accept|Decline this quotation/i);
   const cancelled = f.db();
   await f.post('decline', { reason: 'again' });
   await f.post('sign', { name: 'Sara', signature: 'Sara' });
@@ -420,4 +420,60 @@ test('lifecycle: sign, then the order page links to its delivery and its posted 
   const other = create(f.db(), 'stock.picking', { picking_type: 'outgoing', partner_id: 2, move_ids: [] });
   f.set(other.db);
   assert.equal((await f.get(delivery.replace(`/delivery/${picking.id}`, `/delivery/${other.id}`))).status, 404);
+});
+
+test('an order link shows no invoice or transfer of an unrelated customer or another company', async (t) => {
+  const f = await fixture(t);
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  const linked = (name, vals) => {
+    const made = create(f.db(), 'account.move', { partner_id: 1, move_type: 'out_invoice', sale_id: f.id, name, invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, tax: 0 }] });
+    f.set(force(made.db, 'account.move', made.id, { state: 'posted', ...vals }));
+  };
+  linked('INV/OWN');
+  linked('INV/STRANGER', { partner_id: 2 });
+  linked('INV/ELSEWHERE', { company_id: 2 });
+  const child = create(f.db(), 'res.partner', { name: 'Billing desk', parent_id: 1, type: 'invoice' });
+  f.set(child.db);
+  linked('INV/CHILD', { partner_id: child.id });
+  const picking = search(f.db(), 'stock.picking').find((p) => p.sale_id === f.id);
+  f.set(force(f.db(), 'stock.picking', picking.id, { partner_id: 2 }));
+  const html = await (await f.get(f.url)).text();
+  assert.match(html, /INV\/OWN/);
+  assert.match(html, /INV\/CHILD/);
+  assert.doesNotMatch(html, /INV\/STRANGER|INV\/ELSEWHERE/);
+  assert.ok(!html.includes(picking.name));
+  assert.equal((await f.get(f.url.replace('?', `/delivery/${picking.id}?`))).status, 404);
+});
+
+test('a partly shipped delivery shows what was ordered, its backorder included', async (t) => {
+  const f = await fixture(t);
+  f.set(write(f.db(), 'sale.order', f.id, { order_line: [{ product_id: 1, qty: 10, price_unit: 100, tax: 0 }] }));
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  const picking = search(f.db(), 'stock.picking').find((p) => p.sale_id === f.id);
+  const shipped = { ...picking, state: 'done', move_ids: picking.move_ids.map((l) => ({ ...l, qty: 4, quantity: 4 })) };
+  const backorder = create(force(f.db(), 'stock.picking', picking.id, shipped), 'stock.picking', { picking_type: 'outgoing', partner_id: 1, sale_id: f.id, backorder_id: picking.id, move_ids: picking.move_ids.map((l) => ({ ...l, qty: 6, quantity: null })) });
+  f.set(backorder.db);
+  const slip = await (await f.get(f.url.replace('?', `/delivery/${picking.id}?`))).text();
+  assert.match(slip, /<td>10<\/td><td>4<\/td>/);
+});
+
+test('taxes are named as on the printed invoice', async (t) => {
+  const f = await fixture(t);
+  f.set(write(f.db(), 'sale.order', f.id, { order_line: [{ product_id: 1, qty: 1, price_unit: 100, tax: 14, tax_name: 'S14 internal', tax_invoice_label: 'VAT 14%' }] }));
+  const html = await (await f.get(f.url)).text();
+  assert.match(html, /VAT 14%/);
+  assert.doesNotMatch(html, /S14 internal/);
+});
+
+test('signing confirms a quotation whose prepayment is already covered, and waits for one that is not', async (t) => {
+  const f = await fixture(t);
+  const ask = (vals) => f.set(force(f.db(), 'sale.order', f.id, { require_payment: true, prepayment_percent: 50, ...vals }));
+  ask({ amount_paid: 10 });
+  const open = f.db();
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  assert.equal(read(f.db(), 'sale.order', f.id).state, 'draft');
+  f.set(open);
+  ask({ amount_paid: 50 });
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  assert.equal(read(f.db(), 'sale.order', f.id).state, 'sale');
 });
