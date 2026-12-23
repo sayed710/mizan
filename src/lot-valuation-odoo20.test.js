@@ -485,7 +485,7 @@ test('Production of a lot valued product and consumption of a lot valued compone
   // Consume from C2 (cost 30 * 4 = 120)
   const moRec = read(db, 'mrp.production', mo.id);
   db = write(db, 'mrp.production', mo.id, {
-    move_raw: moRec.move_raw.map((m) => ({ ...m, lot_id: lotC2.id, lot_name: 'C2', consumed: 4 })),
+    move_raw: moRec.move_raw.map((m) => ({ ...m, lot_name: 'C2', consumed: 4 })),
   });
   db = generateWorkorders(db, mo.id);
   const wo = search(db, 'mrp.workorder').find((w) => w.production_id === mo.id);
