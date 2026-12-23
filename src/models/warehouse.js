@@ -16,6 +16,7 @@ import { packageRouteIds } from './stock-rule-search.js';
 import { productSupplyKind } from './product-routes.js';
 import { addDays, today } from './common.js';
 import { hasPushRule, plannedPushes, pushDoneLines, pushedFeeding, takesLine, validateThenPush, withTransparentPushes } from './push-steps.js';
+import { handoffAllocatedToSteps, reserveAllocated } from './allocation.js';
 
 export { mainWarehouse };
 
@@ -400,14 +401,29 @@ export function validateWarehousePicking(db, picking, options = {}) {
         ...(r.orderpoint_id ? { orderpoint_id: r.orderpoint_id } : {}) }, bo.id);
     }
   }
+  // Allocated deliveries that can take at this transfer's destination reserve first before next steps/arrivals.
+  let reservedAtDest = false;
+  if (['incoming', 'internal'].includes(r.picking_type)) {
+    const alloc = reserveAllocated(next, validated, done);
+    next = alloc.db;
+    reservedAtDest = alloc.reservedAtDest;
+  }
+  const releasedSteps = [];
   // The waiting steps get their share of `lines`: released from this step, or (`relink`) waiting for the pushed step that
   // brings the goods to them. A step that gets nothing is cancelled.
   const settle = (current, steps, lines, relink) => {
-    if (steps.length === 1) return relink ? forward(current, steps[0], lines) : releaseStep(current, steps[0], lines);
+    if (steps.length === 1) {
+      if (!relink) releasedSteps.push(steps[0].id);
+      return relink ? forward(current, steps[0], lines) : releaseStep(current, steps[0], lines);
+    }
     const shares = shareDone(lines, steps);
     const packs = shares.flatMap((share) => [...new Set(share.map((l) => l.result_package_id).filter(Boolean))]);
     const sharedPacks = new Set(packs.filter((id, i) => packs.indexOf(id) !== i));
-    return steps.reduce((acc, step, i) => (!shares[i].length ? cancelStep(acc, step) : relink ? forward(acc, step, shares[i], sharedPacks) : releaseStep(acc, step, shares[i], sharedPacks)), current);
+    return steps.reduce((acc, step, i) => {
+      if (!shares[i].length) return cancelStep(acc, step);
+      if (!relink) releasedSteps.push(step.id);
+      return relink ? forward(acc, step, shares[i], sharedPacks) : releaseStep(acc, step, shares[i], sharedPacks);
+    }, current);
   };
   const untaken = done.filter((line) => !taken(line));
   const rest = mayPush ? untaken : [];
@@ -428,6 +444,9 @@ export function validateWarehousePicking(db, picking, options = {}) {
     ({ db: next, ids: pushed } = pushDoneLines(next, validated, rest, { date: pushDate, release: releaseStep }));
     const others = waitingFor(next, r.id).filter((step) => !pushed.includes(step.id) && !takers.some((t) => t.id === step.id));
     if (others.length) next = settle(next, others, rest, true);
+  }
+  if (['incoming', 'internal'].includes(r.picking_type)) {
+    next = handoffAllocatedToSteps(next, validated, [...new Set([...releasedSteps, ...pushed])], { reservedAtDest });
   }
   return ['incoming', 'internal'].includes(r.picking_type) ? reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, done)) : next;
 }

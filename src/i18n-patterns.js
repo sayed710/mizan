@@ -5,6 +5,16 @@
 
 const patterns = {
   'Delay on {1}': 'المهلة في {1}',
+  '{1} % discount on sales price': 'خصم {1} % على سعر البيع',
+  '{1} % surcharge on sales price': 'زيادة {1} % على سعر البيع',
+  '{1} % discount on product cost': 'خصم {1} % على تكلفة المنتج',
+  '{1} % surcharge on product cost': 'زيادة {1} % على تكلفة المنتج',
+  '{1} % discount on {2}': 'خصم {1} % على {2}',
+  '{1} % surcharge on {2}': 'زيادة {1} % على {2}',
+  '+ {1} extra fee': '+ رسم إضافي {1}',
+  '- {1} rebate': '- تخفيض {1}',
+  'Fixed price {1}': 'سعر ثابت {1}',
+  'Recursive pricelist rules detected: {1}': 'قواعد قوائم أسعار متكررة: {1}',
   'The account code can only contain alphanumeric characters, dots, and dashes. (account code: {1})': 'يمكن أن يحتوي رمز الحساب على أحرف وأرقام ونقاط وشرطات فقط. (رمز الحساب: {1})',
   'Check number {1} is already used on this journal': 'رقم الشيك {1} مستخدم بالفعل في دفتر اليومية',
   'Unknown model {1} in the backup': 'نموذج غير معروف {1} في النسخة الاحتياطية',
@@ -45,6 +55,7 @@ const patterns = {
   'Confirmation SMS sent to {1}': 'أُرسلت رسالة التأكيد النصية إلى {1}',
   'Delivery confirmation {1}': 'تأكيد التسليم {1}',
   'Journal {1} belongs to another company': 'دفتر اليومية {1} يتبع شركة أخرى',
+  '{1} does not belong to the company of this sales team': '{1} لا يتبع شركة فريق المبيعات هذا',
   // Purchase accrual entries (Odoo 20 account.accrued.orders.wizard)
   '{1} entry as of {2}': 'قيد {1*} في {2}',
   '{1} - {2}; {3} {4} Billed, {5} {6} Received at {7} each': '{1} - {2}؛ المفوتر {3} {4*}، المستلم {5} {6*} بسعر {7} للوحدة',

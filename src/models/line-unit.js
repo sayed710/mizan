@@ -29,10 +29,13 @@ export const shownQty = (db, line, value) => convertQty(db, line, value, true);
 /** A quantity in the line's own unit, as it is stored. */
 export const storedQty = (db, line, value) => convertQty(db, line, value, false);
 
-/** As in Odoo, another unit or product keeps the numbers the line shows, and another product starts in its stock unit. */
+/**
+ * As in Odoo, another unit or product keeps the numbers the line shows, and another product starts in its stock unit; it
+ * also has nothing to do with the transfer the first product was allocated from.
+ */
 export function keepShownQuantities(line, key, db, _record, { previous } = {}) {
   if (!previous || (key !== 'unit_id' && key !== 'product_id')) return line;
-  const next = key === 'product_id' && line.unit_id ? { ...line, unit_id: null } : line;
+  const next = key === 'product_id' && (line.unit_id || line.allocated_from) ? { ...line, unit_id: null, ...(line.allocated_from ? { allocated_from: null } : {}) } : line;
   const changed = ['qty', 'quantity'].filter((f) => previous[f] != null && previous[f] !== '');
   return { ...next, ...Object.fromEntries(changed.map((f) => [f, storedQty(db, next, shownQty(db, previous, previous[f]))])) };
 }
