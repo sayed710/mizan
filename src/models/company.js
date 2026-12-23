@@ -765,6 +765,11 @@ function companyGuard(db, before, r, ctx) {
   }
   if (r.partner_id && !record(db, 'res.partner', r.partner_id)) return 'Select an existing company contact';
   if (r.partner_id && (db.records['res.company'] ?? []).some((c) => c.id !== r.id && c.partner_id === r.partner_id)) return 'Each company needs its own contact';
+  // Whether a partner's stock is valued depends on the company's contact (consignment.js), so it stays while that stock is there.
+  if (before && (before.partner_id ?? null) !== (r.partner_id ?? null)
+    && (db.records['stock.quant'] ?? []).some((q) => q.owner_id && [before.partner_id, r.partner_id].includes(q.owner_id) && (q.company_id ?? 1) === r.id && Math.abs(Number(q.quantity) || 0) > 1e-9)) {
+    return 'The company contact cannot change while it owns stock, or the new contact does';
+  }
   // Guard account_opening_move_id: once set, cannot change or be cleared (except back to same id).
   if (before?.account_opening_move_id && r.account_opening_move_id !== before.account_opening_move_id) {
     return 'The opening entry cannot be changed or cleared';

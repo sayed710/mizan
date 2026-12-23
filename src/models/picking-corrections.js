@@ -38,12 +38,18 @@ const splitMovedLine = ({ auto_qty: _a, result_package_id: pack, ...l }, qty) =>
 
 const sameDemand = (a, b) => a.product_id === b.product_id && (a.so_line ?? null) === (b.so_line ?? null) && (a.po_line ?? null) === (b.po_line ?? null);
 
-/** Divide a later step's lines: the moved quantities come first from lines of the same lot, then from lines without one. */
+/**
+ * Divide a later step's lines: the moved quantities come first from lines of the same lot, then from lines without one, and
+ * among those from lines of the same owner, then from lines without one: never from another partner's (consignment.js).
+ * Goods without an owner take a line that names one only when no other line is left.
+ */
 export function splitStepMoves(stepMoves, movedLines) {
   const taken = stepMoves.map(() => 0);
   const left = movedLines.map((want) => {
     let qty = Number(want.qty) || 0;
-    const fits = want.lot_name ? [(m) => m.lot_name === want.lot_name, (m) => !m.lot_name] : [() => true];
+    const lots = want.lot_name ? [(m) => m.lot_name === want.lot_name, (m) => !m.lot_name] : [() => true];
+    const owners = want.owner_id ? [(m) => m.owner_id === want.owner_id, (m) => !m.owner_id] : [(m) => !m.owner_id, () => true];
+    const fits = lots.flatMap((lot) => owners.map((owner) => (m) => lot(m) && owner(m)));
     for (const fit of fits) {
       for (const [i, m] of stepMoves.entries()) {
         if (!sameDemand(m, want) || !fit(m)) continue;

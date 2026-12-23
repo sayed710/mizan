@@ -5,7 +5,8 @@ import { create, read, search, write } from './orm.js';
 import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { applyInventoryFeatureSettings, inventoryFeature } from './models/inventory-features.js';
-import { stockQuantity, valuationReport } from './models/valuation.js';
+import { adjustQuantity, countProduct, stockQuantity, valuationReport } from './models/valuation.js';
+import { splitStepMoves } from './models/picking-corrections.js';
 import { applyInventory, setInventoryQuantity } from './models/quant.js';
 import { correctDoneQuantities } from './models/picking-correct-done.js';
 import { returnPicking } from './models/picking.js';
@@ -426,4 +427,63 @@ test("stock taken from one owner frees only the reservations on that owner's goo
   const after = run(scrap.db, 'stock.scrap', scrap.id, 'Validate');
   assert.deepEqual(read(after, 'stock.picking', ownHolder), before, 'the other owner keeps its reservation');
   assert.notDeepEqual(read(after, 'stock.picking', vendorHolder), read(ours.db, 'stock.picking', vendorHolder));
+});
+
+test('consigned goods returned and shipped to the customer again still cost nothing on the invoice', () => {
+  const own = (qty) => ({ product_id: 1, qty, so_line: 0, owner_id: 7 });
+  const db = { records: {
+    'res.company': [{ id: 1, anglo_saxon_accounting: true, currency_id: 1, account_cogs_id: 10, account_stock_output_id: 11, partner_id: 1 }],
+    'res.partner': [{ id: 1, name: 'Us' }, { id: 7, name: 'Consignor' }],
+    'res.currency': [{ id: 1, rounding: 0.01 }],
+    'account.account': [{ id: 10, company_id: 1 }, { id: 11, company_id: 1 }],
+    product: [{ id: 1, type: 'goods', cost: 25, valuation: 'real_time' }],
+    'sale.order': [{ id: 1, order_line: [{ product_id: 1, sale_line_key: 'one' }] }],
+    'stock.picking': [
+      { id: 1, sale_id: 1, state: 'done', picking_type: 'outgoing', move_ids: [{ product_id: 1, qty: 4, so_line: 0 }, own(2)] },
+      { id: 2, sale_id: 1, state: 'done', picking_type: 'incoming', return_of: 1, move_ids: [own(2)] },
+      { id: 3, sale_id: 1, state: 'done', picking_type: 'outgoing', return_of: 2, move_ids: [own(2)] },
+    ],
+    'stock.valuation.layer': [{ id: 1, company_id: 1, product_id: 1, picking_id: 1, so_line: 0, kind: 'out', quantity: -4, value: -40 }],
+    'account.move': [],
+  } };
+  const cost = (d) => cogsLinesFor(d, { id: 5, company_id: 1, sale_id: 1, move_type: 'out_invoice', invoice_line_ids: [{ line_id: 'line', product_id: 1, sale_line_key: 'one', qty: 6 }] })[0].debit;
+  assert.equal(cost(db), 40, 'four units of the company cost 10 each, the consignor\'s two nothing');
+});
+
+test('splitting a later step takes each owner\'s goods from that owner\'s line, never from another partner\'s', () => {
+  const line = (owner_id, qty) => ({ product_id: 1, lot_name: 'L1', qty, ...(owner_id ? { owner_id } : {}) });
+  const pairs = (lines) => lines.map((l) => [l.owner_id ?? null, l.qty]);
+  const step = [line(7, 3), line(8, 3), line(null, 2)];
+  let out = splitStepMoves(step, [line(8, 3)]);
+  assert.deepEqual([pairs(out.stepMoved), pairs(out.stepKept), out.left], [[[8, 3]], [[7, 3], [null, 2]], []]);
+  out = splitStepMoves(step, [line(null, 2)]);
+  assert.deepEqual([pairs(out.stepMoved), pairs(out.stepKept)], [[[null, 2]], [[7, 3], [8, 3]]]);
+  // An owner's goods beyond its own line take a line that names nobody, then nothing.
+  out = splitStepMoves(step, [line(8, 6)]);
+  assert.deepEqual([pairs(out.stepMoved), pairs(out.stepKept), pairs(out.left)], [[[8, 3], [null, 2]], [[7, 3]], [[8, 1]]]);
+});
+
+test('a product total with a partner\'s stock in it is counted per location, not updated or scanned', () => {
+  const { db: base, vendor, product } = setup();
+  let db = receipt(base, product, 5).db;
+  assert.equal(read(adjustQuantity(db, product, 4), 'product', product).qty_available, 4);
+  db = receipt(db, product, 10, vendor).db;
+  assert.throws(() => adjustQuantity(db, product, 3), /Count this product per location in Physical Inventory/);
+  assert.throws(() => countProduct(db, { productId: product, counted: 3, observed: 15, company: 1 }), /Count this product per location in Physical Inventory/);
+});
+
+test('the company contact stays while the old or the new contact owns stock, on a synced diff too', () => {
+  const { db: base, vendor, product } = setup();
+  const other = create(base, 'res.partner', { name: 'New contact' });
+  const contact = read(base, 'res.company', 1).partner_id;
+  assert.equal(read(write(other.db, 'res.company', 1, { partner_id: other.id }), 'res.company', 1).partner_id, other.id, 'free without owned stock');
+  const swap = (db, partner_id) => ({ ...db, records: { ...db.records, 'res.company': db.records['res.company'].map((c) => (c.id === 1 ? { ...c, partner_id } : c)) } });
+  for (const [owner, to] of [[vendor, vendor], [contact, other.id]]) {
+    const db = receipt(other.db, product, 3, owner).db;
+    assert.throws(() => write(db, 'res.company', 1, { partner_id: to }), /company contact cannot change/);
+    assert.throws(() => applyDiff(db, diffDb(db, swap(db, to)), { isAdmin: true, login: 'admin', author: 'Admin' }), /company contact cannot change/);
+  }
+  // A third partner's stock stays that partner's either way.
+  const third = receipt(other.db, product, 3, vendor).db;
+  assert.equal(read(write(third, 'res.company', 1, { partner_id: other.id }), 'res.company', 1).partner_id, other.id);
 });

@@ -1305,6 +1305,9 @@ export function startCount(db, { productIds, date = today() } = {}) {
 export function adjustQuantity(db, productId, newQty, { date = today(), reference } = {}) {
   // A product total does not say which lot it counts.
   if (product(db, productId).lot_valuated) throw new Error('Count lots and serial numbers in Physical Inventory');
+  // Nor whose goods it counts, when a partner owns some of them.
+  const company = companyOf(db);
+  if ((db.records['stock.quant'] ?? []).some((q) => q.product_id === productId && (q.company_id ?? 1) === company && q.owner_id && Math.abs(Number(q.quantity) || 0) > 1e-9)) throw new Error('Count this product per location in Physical Inventory');
   const started = startCount(db, { productIds: [productId], date });
   const count = read(started.db, 'stock.inventory.count', started.id);
   const counted = write(started.db, 'stock.inventory.count', started.id, {

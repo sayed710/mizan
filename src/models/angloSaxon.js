@@ -62,8 +62,9 @@ function layerTotals(db, line, move, link) {
     if (picking.state !== 'done' || (picking.company_id ?? 1) !== company) continue;
     const original = picking.return_of && read(db, 'stock.picking', picking.return_of);
     if ((picking.sale_id ?? original?.sale_id) !== link.order.id) continue;
-    const isDelivery = !picking.return_of && picking.picking_type === 'outgoing';
-    const isReturn = Boolean(picking.return_of && original?.picking_type === 'outgoing' && picking.picking_type === 'incoming');
+    // As above: a return of a customer return ships to the customer again.
+    const isDelivery = toCustomer(db, picking);
+    const isReturn = Boolean(original && fromCustomer(db, picking));
     if (!isDelivery && !isReturn) continue;
     for (const move of picking.move_ids ?? []) {
       if (move.product_id !== line.product_id || (move.so_line != null && move.so_line !== link.index) || !consigned(db, lineOwner(picking, move), company)) continue;
@@ -71,7 +72,7 @@ function layerTotals(db, line, move, link) {
       if (move.so_line == null) { legacy = true; legacyQty += moved; } else indexedQty += moved;
       qty += moved;
       const at = chunks.findIndex((chunk) => chunk.picking > picking.id);
-      chunks.splice(at < 0 ? chunks.length : at, 0, { qty: moved, value: 0, account: null, picking: picking.id, source: picking.return_of ?? null, shared: move.so_line == null });
+      chunks.splice(at < 0 ? chunks.length : at, 0, { qty: moved, value: 0, account: null, picking: picking.id, source: isReturn ? picking.return_of : null, shared: move.so_line == null });
     }
   }
   return { qty, value, expensedQty, legacyQty, indexedQty, legacy, outputAccount, accounts, chunks };
