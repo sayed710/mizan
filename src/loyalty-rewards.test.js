@@ -7,7 +7,8 @@ import { seed } from './seed.js';
 import { duplicateValues } from './duplicate.js';
 import { cancelOrder } from './models/sales.js';
 import { applyDiff, diffDb } from './sync.js';
-import { computeRewardLines, discountLines, generateCoupons } from './models/loyalty.js';
+import { computeRewardLines, discountLines, generateCoupons, rewardOrderError } from './models/loyalty.js';
+import { applyLoyaltyToOrder } from './models/posplus.js';
 
 const vat14 = { tax_id: 1, tax_ids: [1], tax: 14, tax_type: 'percent', tax_name: 'VAT 14%' };
 const zero = { tax_id: 2, tax_ids: [2], tax: 0, tax_type: 'percent', tax_name: 'VAT 0%' };
@@ -194,4 +195,101 @@ test('server: a used coupon and an exhausted program are refused, an honest conf
     const cancelled = applyDiff(server, diffDb(server, cancelOrder(server, 'sale.order', read(server, 'sale.order', a.id))));
     assert.equal(read(cancelled, 'sale.order', a.id).state, 'cancel');
   }
+});
+
+const sync = (base, next, options) => applyDiff(base, diffDb(base, next), options);
+const forge = (base, next, change) => {
+  const d = diffDb(base, next);
+  return applyDiff(base, { ...d, upserts: { ...d.upserts, 'sale.order': d.upserts['sale.order'].map(change) } });
+};
+const rewards = (change) => (o) => ({ ...o, order_line: o.order_line.map((l) => (l.is_reward ? change(l) : l)) });
+
+test('server: confirming by sync accepts only the rewards the programs give', () => {
+  const ten = promo(seed(), 'Ten', { discount: 10 });
+  const gifts = program(ten.db, { name: 'Gifts', program_type: 'gift_card' });
+  const gift = card(gifts.db, gifts.id, 'GIFT500', 500);
+  const free = program(gift.db, { program_type: 'buy_x_get_y', rule_ids: [{ product_id: 1, minimum_qty: 2 }], reward_ids: [{ reward_type: 'product', reward_product_id: 1 }] });
+  const made = order(free.db, [line(100, vat14, { qty: 2 }), line(50, zero)]);
+  let client = press(press(made.db, 'Apply Coupon', made.id, 'GIFT500'), 'Promotions', made.id);
+  client = press(client, 'Confirm', made.id);
+  // Applied and confirmed offline, sent as one change.
+  assert.equal(read(sync(made.db, client), 'sale.order', made.id).state, 'sale');
+
+  const mismatch = /does not match the codes|Unknown promotion code/;
+  assert.throws(() => forge(made.db, client, rewards((l) => (l.program_id === ten.id ? { ...l, price_unit: l.price_unit * 5 } : l))), mismatch);
+  assert.throws(() => forge(made.db, client, rewards((l) => (l.product_id === 1 ? { ...l, qty: 40 } : l))), mismatch);
+  assert.throws(() => forge(made.db, client, rewards((l) => (l.program_id === ten.id && l.tax === 0 ? { ...l, ...vat14, price_unit: l.price_unit / 1.14 } : l))), mismatch);
+  const fake = (o) => ({ ...o, order_line: [...o.order_line, line(-200, zero, { product_id: null, is_reward: true, program_id: 999 })], loyalty_uses: [...o.loyalty_uses, { programId: 999, auto: true, marked: true }] });
+  assert.throws(() => forge(made.db, client, fake), mismatch);
+  const twice = (o) => ({ ...o, order_line: [...o.order_line, ...o.order_line.filter((l) => l.program_id === ten.id)] });
+  assert.throws(() => forge(made.db, client, twice), mismatch);
+  assert.equal(read(sync(made.db, client, { isAdmin: true }), 'sale.order', made.id).state, 'sale');
+
+  // Once confirmed, reward lines may not grow or move; administrators correct them.
+  const server = sync(made.db, client);
+  const edit = (change) => write(server, 'sale.order', made.id, change(read(server, 'sale.order', made.id)));
+  const bigger = edit(rewards((l) => ({ ...l, price_unit: l.price_unit * 2 })));
+  assert.throws(() => sync(server, bigger), mismatch);
+  assert.doesNotThrow(() => sync(server, bigger, { isAdmin: true }));
+  // The record lock does not watch taxes; this check does.
+  assert.throws(() => sync(server, edit(rewards((l) => ({ ...l, ...vat14 })))), mismatch);
+  assert.doesNotThrow(() => sync(server, edit((o) => ({ order_line: o.order_line.map((l) => (l.is_reward ? { ...l, qty_invoiced: 1 } : l)) }))));
+});
+
+test('server: a loyalty reward, a coupon made offline and a second order on one gift card pass', () => {
+  const points = program(seed(), { program_type: 'loyalty', reward_ids: [{ reward_type: 'discount', discount_mode: 'percent', discount: 50, discount_applicability: 'order', required_points: 20 }] });
+  const held = card(points.db, points.id, 'LOY', 100);
+  const coupons = program(held.db, { program_type: 'coupons', reward_ids: [{ reward_type: 'discount', discount_mode: 'percent', discount: 10, discount_applicability: 'specific', discount_product_id: 1 }] });
+  const gifts = program(coupons.db, { program_type: 'gift_card' });
+  const gift = card(gifts.db, gifts.id, 'GIFT150', 150);
+  const a = order(gift.db, [line(100, {})]);
+  const b = order(a.db, [line(100, {})]);
+  let client = generateCoupons(b.db, coupons.id, { count: 1, codeFn: () => 'NEW1' });
+  client = press(press(client, 'Apply Coupon', a.id, 'LOY'), 'Apply Coupon', a.id, 'NEW1');
+  client = press(press(client, 'Apply Coupon', a.id, 'GIFT150'), 'Confirm', a.id);
+  client = press(press(client, 'Apply Coupon', b.id, 'GIFT150'), 'Confirm', b.id);
+  const server = sync(b.db, client);
+  assert.equal(read(server, 'loyalty.card', held.id).points, 80);
+  assert.equal(read(server, 'loyalty.card', gift.id).points, 5);
+});
+
+test('W1: lines booked differently keep their own discount line, and a split cent stays one cent', () => {
+  const booked = (factor_percent) => ({ ...vat14, invoice_repartition_line_ids: [{ repartition_type: 'tax', factor_percent, account_id: null, tag_ids: [] }] });
+  assert.equal(discountLines([line(100, booked(100)), line(100, booked(50))], { percent: 10 }).length, 2);
+  assert.equal(discountLines([line(100, booked(100)), line(100, booked(100))], { percent: 10 }).length, 1);
+  const cent = discountLines([line(100), line(114, zero)], { amount: 0.01 });
+  assert.equal(cent.length, 1);
+  assert.equal(amounts(cent, null, { roundingMethod: 'round_per_line' }).total, -0.01);
+});
+
+test('W5: a recompute drops reward lines from before the marker unless a code of that time backs them', () => {
+  const ten = promo(seed(), 'Ten', { discount: 10 });
+  const old = line(-5, {}, { product_id: null, name: 'Discount: Ten' });
+  const bare = order(ten.db, [line(100), old]);
+  assert.deepEqual(prices(press(bare.db, 'Promotions', bare.id), bare.id), [100, -10]);
+  const past = promo(ten.db, 'Old', { discount: 5 }, { trigger: 'with_code', code: 'OLD' });
+  const coded = order(past.db, [line(100), old], { loyalty_uses: [{ code: 'OLD', programId: past.id, spent: 0 }] });
+  assert.deepEqual(prices(press(coded.db, 'Promotions', coded.id), coded.id).slice(0, 2), [100, -5]);
+});
+
+test('POS: codes follow the company of the bill, and points count only for their own program', () => {
+  const code = promo(seed(), 'Two', { discount: 10 }, { trigger: 'with_code', code: 'TWO', company_id: 2 });
+  const config = create(code.db, 'pos.config', { name: 'Shop 2', company_id: 2, loyalty_enabled: true });
+  const bill = create(config.db, 'pos.order', { config_id: config.id, company_id: null, lines: [line(100)] });
+  const applied = applyLoyaltyToOrder(bill.db, bill.id, 'TWO');
+  assert.equal(read(applied, 'pos.order', bill.id).lines.length, 2);
+
+  const earning = program(seed(), { program_type: 'loyalty' });
+  const other = program(earning.db, { program_type: 'loyalty', reward_ids: [{ reward_type: 'discount', discount_mode: 'percent', discount: 50, discount_applicability: 'order', required_points: 20 }] });
+  const held = create(other.db, 'loyalty.card', { program_id: other.id, code: 'B', points: 10, partner_id: 3 });
+  const made = order(held.db, [line(100)]);
+  // Claims 20 points on a card holding 10, topped up by a bill that earned in the other program.
+  const spend = (programId) => {
+    const sale = write(made.db, 'sale.order', made.id, { state: 'sale', order_line: [line(100), ...discountLines([line(100)], { percent: 50 }).map((l) => ({ ...l, is_reward: true, program_id: other.id, coupon_id: held.id }))], loyalty_uses: [{ programId: other.id, cardCode: 'B', spent: 20, marked: true }] });
+    const debited = write(sale, 'loyalty.card', held.id, { points: 0 });
+    const paid = create(debited, 'pos.order', { partner_id: 3, state: 'paid', lines: [line(100)], loyalty_points_earned: 10, loyalty_uses: [{ programId, earned: 10 }] });
+    return rewardOrderError(paid.db, read(made.db, 'sale.order', made.id), read(paid.db, 'sale.order', made.id), { originalDb: made.db, isAdmin: false });
+  };
+  assert.equal(spend(earning.id), 'Insufficient loyalty points');
+  assert.equal(spend(other.id), null);
 });

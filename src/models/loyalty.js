@@ -1,7 +1,7 @@
 import { create, read, write } from '../orm.js';
-import { amounts, today } from './common.js';
+import { addDays, amounts, today } from './common.js';
 import { computeLineTaxes, isSectionOrNote, replaceTaxSnapshot, resolveLineTaxes, taxRowsFactor, taxSnapshot } from './taxes.js';
-import { findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
+import { allocateCents, findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
 
 const numeric = (value) => Number(value) || 0;
 const linesOf = (order, lines) => lines ?? order?.order_line ?? order?.lines ?? [];
@@ -29,6 +29,12 @@ function discountTaxes(line, specs, kept) {
   return replaceTaxSnapshot({ ...taxSnapshot(null), ...one, tax_ids: kept.map((t) => t.tax_id).filter((id) => id != null), ...(one ? {} : { tax_breakdown: kept }) });
 }
 
+/** What a tax snapshot says, without its defaults: equal for the same tax however the line stored it. */
+const taxSig = (tax) => Object.entries(tax)
+  .filter(([key, value]) => (key === 'tax_is_base_affected' ? value === false
+    : value && !(Array.isArray(value) && !value.length) && !(key === 'tax_sequence' && value === 1)))
+  .sort(([a], [b]) => a.localeCompare(b));
+
 /**
  * Discount lines for `lines`, one per combination of taxes and carrying those taxes: `percent` of the lines, or a fixed
  * tax-included `amount` shared out in proportion (never more than the lines are worth). Fixed taxes are not discounted.
@@ -43,24 +49,35 @@ export function discountLines(lines = [], { percent = null, amount = null, name 
     const kept = specs.filter((t) => t.tax_type !== 'fixed');
     // `price` is in price_unit terms (included taxes inside), `total` is what the customer pays.
     let price = untaxed;
-    total += untaxed;
+    let paid = untaxed;
     for (const tax of taxes.filter((t) => t.tax_type !== 'fixed')) {
       const value = tax.amount * taxRowsFactor(tax);
-      total += value;
+      paid += value;
       if (tax.tax_include) price += value;
     }
-    const key = JSON.stringify(kept.map((t) => [t.tax_id, t.tax, t.tax_type, t.tax_include, t.tax_name]));
-    const group = groups.get(key) ?? { price: 0, snapshot: discountTaxes(line, specs, kept), names: kept.map((t) => t.tax_name).filter(Boolean) };
-    groups.set(key, { ...group, price: group.price + price });
+    total += paid;
+    // Lines share a discount line only when everything its snapshot takes from them is the same.
+    const key = JSON.stringify([kept.map(taxSig), line.tax_account_id ?? null, line.tax_tag_ids ?? null]);
+    const group = groups.get(key) ?? { price: 0, total: 0, snapshot: discountTaxes(line, specs, kept), names: kept.map((t) => t.tax_name).filter(Boolean) };
+    groups.set(key, { ...group, price: group.price + price, total: group.total + paid });
   }
   if (!(total > 0)) return [];
   const factor = Math.min(1, Math.max(0, percent != null ? numeric(percent) / 100 : numeric(amount) / total));
-  const used = [...groups.values()].filter((group) => roundCurrency(group.price * factor, currency));
+  const list = [...groups.values()];
+  let parts = list.map((group) => roundCurrency(group.price * factor, currency) && group.price * factor);
+  if (percent == null && factor > 0 && factor < 1) {
+    // A fixed amount is shared in whole currency units, so per-line rounding cannot add one.
+    let value = roundCurrency(Math.max(0, numeric(amount)), currency);
+    if (value > numeric(amount) + 1e-9) value = roundCurrency(value - Number(currency?.rounding ?? 0.01), currency);
+    const shares = allocateCents(value, list.map((group) => Math.max(0, group.total)), currency);
+    parts = list.map((group, index) => shares[index] && group.price * shares[index] / group.total);
+  }
+  const used = list.map((group, index) => ({ ...group, part: parts[index] })).filter((group) => group.part);
   return used.map((group) => ({
     product_id: null,
     name: used.length > 1 && group.names.length ? `${name} - On products with the following taxes: ${group.names.join(', ')}` : name,
     qty: 1,
-    price_unit: -round(group.price * factor, 6),
+    price_unit: -round(group.part, 6),
     discount: 0,
     ...group.snapshot,
   }));
@@ -289,7 +306,10 @@ const isGlobal = (reward) => reward.reward_type === 'discount' && (reward.discou
  */
 export function rewardState(db, order, { uses = liveUses(db, order), added = [], date = today(), channel = 'sale' } = {}) {
   const currency = orderCurrency(db, order);
-  const base = linesOf(order).filter((line) => !line.is_reward);
+  // Reward lines from before the marker are kept only when a code of that time backs them, so a recompute never stacks on them.
+  const recompute = added.length || uses.some((use) => use.marked);
+  const backed = (line) => uses.some((use) => !use.marked && Boolean(use.gift) === (line.name === 'Discount: Gift Card'));
+  const base = linesOf(order).filter((line) => !line.is_reward && (!recompute || !isRewardLine(line) || backed(line)));
   const found = [...uses.filter((use) => use.marked), ...added].flatMap((use) => {
     const program = read(db, 'loyalty.program', use.programId);
     const card = use.cardCode ? cardFor(db, use.cardCode) : null;
@@ -492,30 +512,125 @@ export function restoreOrderCodes(db, order) {
 
 const isConfirmed = (order) => order?.state === 'sale' || order?.state === 'done';
 
+const rewardsOf = (order) => (order?.order_line ?? []).filter((line) => line.is_reward);
+const rewardKey = (line) => JSON.stringify([line.program_id, line.coupon_id ?? null, line.product_id ?? null, numeric(line.qty), numeric(line.price_unit), numeric(line.discount), resolveLineTaxes(line).map(taxSig)]);
+const MISMATCH = 'A reward line does not match the codes applied to this order';
+const UNKNOWN = 'Unknown promotion code or coupon/gift card code';
+
+/** Whether `order` only keeps reward lines `before` already had. */
+function keepsRewards(before, order) {
+  const held = rewardsOf(before).map(rewardKey);
+  return rewardsOf(order).every((line) => {
+    const at = held.indexOf(rewardKey(line));
+    if (at >= 0) held.splice(at, 1);
+    return at >= 0;
+  });
+}
+
+/**
+ * Recompute the rewards from the order's goods and authorised uses: every submitted reward line must be one of them and
+ * no larger (within a cent). A confirmed order keeps the uses it was confirmed with. `restored` are the orders the change
+ * takes out of confirmation. Returns an error or null.
+ */
+function forgedRewardError(db, original, before, order, restored) {
+  const confirmed = isConfirmed(before);
+  const uses = (confirmed ? before : order).loyalty_uses ?? [];
+  // Programs and cards as they stood before the confirmations; ones this change adds are taken as submitted.
+  const held = [...restored, ...(confirmed ? [before] : [])].reduce(restoreOrderCodes, original);
+  const merged = (model, asNew = (record) => record) => {
+    const known = held.records[model] ?? [];
+    const ids = new Set(known.map((record) => record.id));
+    return [...known, ...(db.records[model] ?? []).filter((record) => !ids.has(record.id)).map(asNew)];
+  };
+  const programs = merged('loyalty.program');
+  const typeOf = (card) => programs.find((program) => program.id === card.program_id)?.program_type;
+  // A card pays no more than the use recorded (checked against its balance when confirming).
+  const cards = merged('loyalty.card', (card) => ({ ...card, state: 'active' })).map((card) => {
+    const use = uses.find((item) => item.cardCode === card.code);
+    if (!use) return card;
+    const spent = numeric(use.spent);
+    return { ...card, points: ['gift_card', 'loyalty'].includes(typeOf(card)) ? spent : Math.min(numeric(card.points), spent) };
+  });
+  const basis = { ...held, records: { ...held.records, 'loyalty.program': programs, 'loyalty.card': cards } };
+
+  const authorised = new Map();
+  for (const use of uses) {
+    const program = read(basis, 'loyalty.program', use.programId);
+    const card = use.cardCode ? cardFor(basis, use.cardCode) : null;
+    if (!program || (use.cardCode && card?.program_id !== program.id) || (use.gift && (!card || program.program_type !== 'gift_card'))) return UNKNOWN;
+    if (card && !use.gift && card.partner_id != null && order.partner_id != null && card.partner_id !== order.partner_id) return 'This code belongs to another customer';
+    // Without a card: an automatic promotion, or the program's own code.
+    const allowed = card || (use.auto ? program.trigger !== 'with_code' && ['promotion', 'buy_x_get_y'].includes(program.program_type)
+      : Boolean(use.code) && String(program.code ?? '') === String(use.code));
+    if (allowed) authorised.set(JSON.stringify([use.programId, use.cardCode, use.auto, use.code]), use);
+  }
+
+  if (!rewardsOf(order).length) return null;
+
+  // ponytail: an offline confirmation syncs within a week; an older one is checked as of today.
+  const on = order.date_confirmed;
+  const date = confirmed ? before.date_confirmed ?? today() : on && on <= today() && on >= addDays(today(), -7) ? on : today();
+  let left;
+  try {
+    left = rewardsOf({ order_line: rewardState(basis, order, { uses: [...authorised.values()], date }).lines });
+  } catch (error) {
+    return error.message;
+  }
+  const tolerance = Number(orderCurrency(basis, order)?.rounding ?? 0.01) + 1e-9;
+  const same = (a, b) => (a ?? null) === (b ?? null);
+  const taxes = (line) => JSON.stringify(resolveLineTaxes(line).map(taxSig));
+  for (const line of rewardsOf(order)) {
+    const sent = computeLineTaxes(line);
+    const at = left.findIndex((other) => {
+      const want = computeLineTaxes(other);
+      return same(other.program_id, line.program_id) && same(other.coupon_id, line.coupon_id) && same(other.product_id, line.product_id)
+        && numeric(line.qty) >= 0 && numeric(line.qty) <= numeric(other.qty)
+        && sent.total >= want.total - tolerance && sent.untaxed >= want.untaxed - tolerance
+        && ((!sent.total && !want.total) || taxes(line) === taxes(other));
+    });
+    if (at < 0) return MISMATCH;
+    left = left.toSpliced(at, 1);
+  }
+  return null;
+}
+
 /**
  * Server check when sales orders are confirmed (sync replays guards, not the Confirm button): every reward line is backed
  * by a code recorded on its order, and the cards and limited programs cover all the orders the change confirms, so two
- * offline clients cannot spend one card twice. Compared with the records before the change; returns an error or null.
+ * offline clients cannot spend one card twice. Unless an administrator saves them, reward lines added or changed (on
+ * confirming or later) must also be what the programs give. Compared with the records before the change; returns an error
+ * or null.
  */
 export function rewardOrderError(db, before, order, ctx) {
   const original = ctx?.originalDb;
-  if (!original || !isConfirmed(order) || isConfirmed(before)) return null;
+  if (!original || !isConfirmed(order)) return null;
+  if (isConfirmed(before)) return ctx.isAdmin || keepsRewards(before, order) ? null : forgedRewardError(db, original, before, order, []);
   const uses = order.loyalty_uses ?? [];
   const rewards = (order.order_line ?? []).filter((line) => line.is_reward);
   const cardId = (use) => (use.cardCode ? cardFor(db, use.cardCode)?.id ?? null : null);
   const backs = (use, line) => use.programId === line.program_id && cardId(use) === (line.coupon_id ?? null);
   const paidBy = (use) => -amounts(rewards.filter((line) => backs(use, line))).total;
   if (rewards.some((line) => !uses.some((use) => backs(use, line))) || uses.some((use) => use.gift && paidBy(use) > numeric(use.spent) + 0.005)) {
-    return 'A reward line does not match the codes applied to this order';
+    return MISMATCH;
   }
-  if (uses.some((use) => !inCompanyOf(read(db, 'loyalty.program', use.programId), order))) return 'Unknown promotion code or coupon/gift card code';
+  if (uses.some((use) => !inCompanyOf(read(db, 'loyalty.program', use.programId), order))) return UNKNOWN;
 
   const previous = new Map((original.records['sale.order'] ?? []).map((item) => [item.id, item]));
   const changed = (db.records['sale.order'] ?? []).filter((item) => previous.get(item.id) !== item);
   const spending = changed.filter((item) => isConfirmed(item) && !isConfirmed(previous.get(item.id))).flatMap((item) => item.loyalty_uses ?? []);
   // Orders the same change cancels give back what their confirmation took.
-  const restored = changed.filter((item) => !isConfirmed(item) && isConfirmed(previous.get(item.id))).flatMap((item) => previous.get(item.id).loyalty_uses ?? []);
+  const cancelled = changed.filter((item) => !isConfirmed(item) && isConfirmed(previous.get(item.id))).map((item) => previous.get(item.id));
+  const restored = cancelled.flatMap((item) => item.loyalty_uses ?? []);
   const sum = (rows, value) => rows.reduce((total, row) => total + numeric(value(row)), 0);
+
+  // Points paid at the point of sale count for the card's own program; a sale recorded without them per program counts
+  // only when there is a single loyalty program.
+  const onlyProgram = programsOf(original).filter((program) => program.program_type === 'loyalty').length === 1;
+  const posEarned = (item, programId) => {
+    const rows = item.loyalty_uses ?? [];
+    if (rows.some((use) => use.earned != null)) return sum(rows.filter((use) => use.programId === programId), (use) => use.earned);
+    return onlyProgram ? item.loyalty_points_earned : 0;
+  };
 
   for (const use of uses) {
     const card = use.cardCode && cardFor(original, use.cardCode);
@@ -526,9 +641,9 @@ export function rewardOrderError(db, before, order, ctx) {
       const mine = spending.filter((item) => item.cardCode === card.code);
       if (type === 'gift_card' || type === 'loyalty') {
         // Loyalty points may also arrive with the same change: earned by its orders or paid at the point of sale.
-        const earned = type !== 'loyalty' ? 0 : sum(spending.filter((item) => item.cardCode === card.code || item.consumed_card_id === card.id), (item) => item.earned)
+        const earned = type !== 'loyalty' ? 0 : sum(spending.filter((item) => item.programId === card.program_id && (item.cardCode === card.code || item.consumed_card_id === card.id)), (item) => item.earned)
           + sum((db.records['pos.order'] ?? []).filter((item) => item.partner_id === card.partner_id && item.state === 'paid'
-            && read(original, 'pos.order', item.id)?.state !== 'paid'), (item) => item.loyalty_points_earned);
+            && read(original, 'pos.order', item.id)?.state !== 'paid'), (item) => posEarned(item, card.program_id));
         const left = numeric(card.points) + sum(back, (item) => item.consumed_points) + earned - sum(mine, (item) => item.spent);
         if (left < -0.005 || numeric(staged?.points) > left + 0.005) {
           return type === 'loyalty' ? 'Insufficient loyalty points' : 'Gift card balance has changed; remove the gift card line and apply the code again';
@@ -545,7 +660,7 @@ export function rewardOrderError(db, before, order, ctx) {
       if (count > numeric(limited.max_usage) || numeric(limited.usage_count) < count) return 'This program has reached its usage limit';
     }
   }
-  return null;
+  return ctx.isAdmin ? null : forgedRewardError(db, original, before, order, cancelled);
 }
 
 /** Spend gift-card balance as currency, returning the amount actually applied. */
@@ -657,7 +772,8 @@ export const loyaltyModels = {
     },
     defaults: () => ({ partner_id: null, points: 1, expiration_date: null, state: 'active' }),
     guard: (db, before, after) => {
-      if ((db.records['loyalty.card'] ?? []).some((card) => card.id !== before?.id && card.code === after.code)) return 'Card code must be unique';
+      // Sync checks a new card against records that already hold it.
+      if ((db.records['loyalty.card'] ?? []).some((card) => card.id !== (before?.id ?? after.id) && card.code === after.code)) return 'Card code must be unique';
       return null;
     },
     kanban: { title: 'code', lines: ['program_id', 'partner_id', 'points', 'expiration_date'], badge: 'state' },
