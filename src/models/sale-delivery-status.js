@@ -1,0 +1,58 @@
+// The delivery side of a sales order (Odoo sale_stock sale.order): Delivery Status and Effective Date.
+import { read } from '../orm.js';
+import { reversesFlow, toCustomer } from './return-chain.js';
+import { isSectionOrNote } from './taxes.js';
+
+const EPS = 1e-6;
+const DELIVERY_STATUS = [['pending', 'Not Delivered'], ['started', 'Started'], ['partial', 'Partially Delivered'], ['full', 'Fully Delivered'], ['cancel', 'Cancelled']];
+
+const pickingsOf = (db, order) => (order?.id == null ? [] : (db.records['stock.picking'] ?? []).filter((p) => p.sale_id === order.id));
+
+/** Lines whose delivered quantity comes from stock moves (Odoo qty_delivered_method `stock_move`). */
+const movesStock = (db, l) => !isSectionOrNote(l) && !l.is_downpayment && !l.expense_id && read(db, 'product', l.product_id)?.type === 'goods';
+
+/**
+ * Odoo 20 sale_stock _compute_delivery_status: null without transfers; cancelled when every transfer is and nothing was
+ * delivered; full when no transfer is open and each line has its ordered quantity; else by what was done so far.
+ */
+export function deliveryStatus(order, db) {
+  const pickings = pickingsOf(db, order);
+  if (!pickings.length) return null;
+  const lines = (order.order_line ?? []).filter((l) => movesStock(db, l));
+  const delivered = (l) => Number(l.qty_delivered) || 0;
+  const none = lines.every((l) => Math.abs(delivered(l)) <= EPS);
+  if (none && pickings.every((p) => p.state === 'cancel')) return 'cancel';
+  if (pickings.every((p) => ['done', 'cancel'].includes(p.state)) && lines.every((l) => delivered(l) >= (Number(l.qty) || 0) - EPS)) return 'full';
+  if (!pickings.some((p) => p.state === 'done')) return 'pending';
+  return none ? 'started' : 'partial';
+}
+
+/** Whether a transfer hands goods to the customer; a resupply leg into transit or stock does not. */
+function reachesCustomer(db, p) {
+  if (!toCustomer(db, p) && !(p.picking_type === 'dropship' && !reversesFlow(db, p))) return false;
+  const usage = p.location_dest_id ? read(db, 'stock.location', p.location_dest_id)?.usage : null;
+  return !['internal', 'transit'].includes(usage);
+}
+
+/** Odoo effective_date: the day the first delivery to the customer was done. */
+export const effectiveDate = (order, db) => pickingsOf(db, order)
+  .filter((p) => p.state === 'done' && p.date_done && reachesCustomer(db, p))
+  .map((p) => p.date_done).sort()[0] ?? null;
+
+const insertAfter = (list, name, items) => {
+  const at = list.indexOf(name);
+  return at >= 0 ? [...list.slice(0, at + 1), ...items, ...list.slice(at + 1)] : [...list, ...items];
+};
+
+export function extendSaleOrderForDelivery(base) {
+  const [left = [], right = [], ...rest] = base.form.groups;
+  return {
+    ...base,
+    fields: {
+      ...base.fields,
+      delivery_status: { type: 'selection', label: 'Delivery Status', readonly: true, options: DELIVERY_STATUS, compute: deliveryStatus, hideWhen: (r, db) => !deliveryStatus(r, db), badge: { pending: 'info', started: 'info', partial: 'warning', full: 'success', cancel: 'danger' } },
+      effective_date: { type: 'date', label: 'Effective Date', readonly: true, compute: effectiveDate, hideWhen: (r, db) => !effectiveDate(r, db), help: 'Completion date of the first delivery order.' },
+    },
+    form: { ...base.form, groups: [left, insertAfter(right, 'expected_date', ['effective_date', 'delivery_status']), ...rest] },
+  };
+}

@@ -2290,7 +2290,7 @@ const ar = {
   'Days after end of month': 'أيام بعد نهاية الشهر', 'Cash Discount Gain': 'أرباح خصم السداد', 'Cash Discount Loss': 'خسائر خصم السداد',
   Deferrals: 'التأجيلات', 'Deferred Revenue': 'إيرادات مؤجلة', 'Deferred Expense': 'مصروفات مؤجلة', 'Recognition Board': 'جدول الاعتراف',
   'Post Due Entries': 'ترحيل القيود المستحقة', Compute: 'احسب', Months: 'الأشهر', 'Prepaid Expenses': 'مصروفات مدفوعة مقدمًا',
-  'Invoice Address': 'عنوان الفاتورة', 'Delivery Address': 'عنوان التسليم', 'Promised Delivery': 'موعد التسليم الموعود', 'Invoice Status': 'حالة الفوترة',
+  'Invoice Address': 'عنوان الفاتورة', 'Delivery Address': 'عنوان التسليم', 'Promised Delivery': 'موعد التسليم الموعود', 'Delivery Status': 'حالة التسليم', 'Not Delivered': 'لم يتم التسليم', 'Partially Delivered': 'تم التسليم جزئياً', 'Fully Delivered': 'تم التسليم بالكامل', 'Completion date of the first delivery order.': 'تاريخ اكتمال أول أمر تسليم.', 'Invoice Status': 'حالة الفوترة',
   'Nothing to Invoice': 'لا شيء للفوترة', 'Fully Invoiced': 'مفوتر بالكامل', 'Billing Status': 'حالة الفواتير', Delivered: 'تم التسليم',
   Payments: 'المدفوعات',
   'Can be Sold': 'قابل للبيع', 'Can be Purchased': 'قابل للشراء', 'Available in POS': 'متاح في نقطة البيع', 'Can be Expensed': 'قابل للصرف كمصروف',
