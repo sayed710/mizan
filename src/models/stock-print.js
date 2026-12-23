@@ -4,7 +4,8 @@ import { inventoryFeature } from './inventory-features.js';
 import { lineDestination } from './putaway.js';
 import { locationCompleteName } from './location-fields.js';
 import { lineNote } from './product-inventory-info.js';
-import { effectivePickingType, transferWarehouse } from './stock-location.js';
+import { effectivePickingType, showAllocationReport, transferWarehouse } from './stock-location.js';
+import { hasAllocatedGoods } from './allocation.js';
 import { stockUomId } from './uom.js';
 import { resolvePrintPackageNames } from './package-move.js';
 import { packageSubtreeIds, packageSubtreeQuants, plannedPackageChain } from './package-tree.js';
@@ -14,7 +15,7 @@ const EPS = 1e-8;
 const TITLES = { outgoing: 'Delivery Note', incoming: 'Goods Receipt Note', internal: 'Internal Move' };
 const OPERATIONS = { outgoing: 'Delivery', incoming: 'Receipt', internal: 'Internal Transfer', dropship: 'Dropship' };
 const DOCUMENTS = {
-  'stock.picking': ['slip', 'operations', 'return', 'packages'],
+  'stock.picking': ['slip', 'operations', 'return', 'packages', 'allocation_labels'],
   'stock.picking.batch': ['batch'],
   'stock.quant.package': ['package'],
 };
@@ -278,13 +279,13 @@ export function safeLabelsNext(value) {
   return typeof value === 'string' && /^#\/labels\/[a-z.]+\?/.test(value) ? value : null;
 }
 
-const STOCK_PRINTS = ['slip', 'return', 'packages'];
+const STOCK_PRINTS = ['slip', 'return', 'packages', 'operations', 'allocation_labels'];
 const hasLot = (picking) => (picking.move_ids ?? []).some((l) => l.product_id && (l.lot_id || l.lot_name));
 
 /**
  * What a validated transfer prints by itself, in Odoo's order: delivery slip, return slip, product labels, lot labels
- * (when lots are on and the transfer moved some), package contents (when packages are on and it moved some).
- * Odoo's reception report and its labels are left out: Mizan has no reception report.
+ * (when lots are on and the transfer moved some), package contents (when packages are on and it moved some), and
+ * reception report / allocation labels when Show Allocation is on and goods are allocated to it.
  */
 export function autoPrintReports(db, picking, type = effectivePickingType(db, picking)) {
   if (!picking || !type) return [];
@@ -294,6 +295,10 @@ export function autoPrintReports(db, picking, type = effectivePickingType(db, pi
   if (type.auto_print_product_labels && (picking.move_ids ?? []).some((l) => l.product_id)) out.push('product_labels');
   if (type.auto_print_lot_labels && inventoryFeature(db, 'group_stock_production_lot') && hasLot(picking)) out.push('lot_labels');
   if (type.auto_print_packages && inventoryFeature(db, 'group_stock_tracking_lot') && pickingPackagesForPrint(db, picking).length) out.push('packages');
+  if (showAllocationReport(db, type) && (type.auto_print_reception_report || type.auto_print_reception_report_labels) && hasAllocatedGoods(db, picking)) {
+    if (type.auto_print_reception_report) out.push('operations');
+    if (type.auto_print_reception_report_labels) out.push('allocation_labels');
+  }
   return out;
 }
 

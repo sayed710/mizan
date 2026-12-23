@@ -5,6 +5,7 @@ import { dateLocale, t } from '../i18n.js';
 import { dayOf, today } from './common.js';
 import { forecastHref, warehouseOfLocation } from './forecast-pool.js';
 import { heldQty, isGoods } from './picking.js';
+import { pendingSource } from './allocation.js';
 import { forecastReport, productQuantities } from './stock-forecast-report.js';
 import { defaultStockLocationId } from './stock-location.js';
 
@@ -166,7 +167,7 @@ function fedStepForecast(db, picking, line, index) {
 // What a transfer's demand in the report depends on (Odoo's _compute_forecast_information depends on the move's product,
 // quantity, operation type, priority, state and location): the transfer's and the line's.
 const PICKING_KEYS = ['state', 'picking_type', 'location_id', 'location_dest_id', 'priority', 'move_orig_picking_id'];
-const LINE_KEYS = ['product_id', 'location_id', 'location_dest_id', 'lot_name', 'package_id', 'uom_id'];
+const LINE_KEYS = ['product_id', 'location_id', 'location_dest_id', 'lot_name', 'package_id', 'uom_id', 'allocated_from'];
 const norm = (v) => (v === undefined || v === '' ? null : v);
 /**
  * Whether a line is still the stored one at its place, so the report (built from stored transfers) speaks for it.
@@ -203,6 +204,8 @@ export function lineForecast(db, picking, line, index) {
   if (!sameAsStored(stored, picking, line, i, false)) return null;
   const held = heldQty(picking, line);
   if (qty > EPS && held >= qty - EPS) return { availability: held, expectedDate: null };
+  const allocSrc = pendingSource(db, line);
+  if (allocSrc) return { availability: qty, expectedDate: allocSrc.scheduled_date ? dayOf(allocSrc.scheduled_date) : null };
   if (!sameAsStored(stored, picking, line, i)) return null;
   return reportForecast(db, picking, line, i) ?? fedStepForecast(db, picking, line, i) ?? { availability: 0, expectedDate: null };
 }

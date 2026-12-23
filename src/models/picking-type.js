@@ -6,7 +6,8 @@ import { create, getActiveCompany, read, write } from '../orm.js';
 import { SHIPPING_POLICIES, today } from './common.js';
 import { pickingActionModels } from './picking-actions.js';
 import { warehouseModels } from './warehouse.js';
-import { externalLocationId, nextPickingName, resolvePickingTypeId, transferWarehouse, transitEdgeCode, warehouseTypeField } from './stock-location.js';
+import { externalLocationId, nextPickingName, resolvePickingTypeId, showAllocationReport, transferWarehouse, transitEdgeCode, warehouseTypeField } from './stock-location.js';
+export { showAllocationReport };
 import { transitTransferError } from './resupply.js';
 import { autoBatchOrWave } from './wave.js';
 import { inventoryFeature } from './inventory-features.js';
@@ -79,7 +80,8 @@ export function ensureWarehousePickingTypes(db, warehouseId, { update = true } =
     }
     const res = create(next, 'stock.picking.type', {
       name, code, sequence: top + offset, sequence_code: `${wh.code}/${prefix}/`, warehouse_id: wh.id, company_id: company,
-      use_create_lots: code === 'incoming', use_existing_lots: code !== 'incoming', active: true, ...values[field],
+      use_create_lots: code === 'incoming', use_existing_lots: code !== 'incoming',
+      auto_show_allocation_report: field === 'in_type_id', active: true, ...values[field],
     });
     next = res.db;
     links[field] = res.id;
@@ -251,6 +253,7 @@ export const pickingTypeModels = {
       move_type: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, hideWhen: (r) => r?.code === 'incoming', help: 'It specifies goods to be transferred partially or all at once' },
       create_backorder: { type: 'selection', label: 'Create Backorder', options: [['ask', 'Ask'], ['always', 'Always'], ['never', 'Never']], help: 'When validating a transfer:\n * Ask: users are asked to choose if they want to make a backorder for remaining products\n * Always: a backorder is automatically created for the remaining products\n * Never: remaining products are cancelled' },
       show_entire_packs: { type: 'boolean', label: 'Move Entire Packages', help: 'If ticked, packages to move will be directly displayed in Barcode instead of the products they contain' },
+      auto_show_allocation_report: { type: 'boolean', label: 'Show Allocation', help: 'If ticked, the Allocation button is shown on transfers of this operation type to assign goods to waiting deliveries.', hideWhen: (r) => !['incoming', 'internal'].includes(r?.code) },
       auto_batch: { type: 'boolean', label: 'Automatic Batches', help: 'Automatically put pickings into batches as they are confirmed when possible.' },
       batch_group_by_partner: { type: 'boolean', label: 'Contact', hideWhen: (r) => !r?.auto_batch },
       batch_group_by_destination: { type: 'boolean', label: 'Destination Country', hideWhen: (r) => !r?.auto_batch },
@@ -274,6 +277,8 @@ export const pickingTypeModels = {
       auto_print_packages: { type: 'boolean', label: 'Package Content', help: 'If this checkbox is ticked, Odoo will automatically print the packages and their contents of a picking when it is validated.', hideWhen: (r, db) => noHardware(r) || !inventoryFeature(db, 'group_stock_tracking_lot') },
       auto_print_package_label: { type: 'boolean', label: 'Package Label', help: 'If this checkbox is ticked, Odoo will automatically print the package label when "Put in Pack" button is used.', hideWhen: (r, db) => noHardware(r) || !inventoryFeature(db, 'group_stock_tracking_lot') },
       package_label_to_print: { type: 'selection', label: 'Print label as:', options: PACKAGE_LABEL_FORMATS, hideWhen: (r, db) => noHardware(r) || !r?.auto_print_package_label || !inventoryFeature(db, 'group_stock_tracking_lot') },
+      auto_print_reception_report: { type: 'boolean', label: 'Reception Report', help: 'If this checkbox is ticked, Mizan will automatically print the transfer operations when validated, if goods are allocated to it.', hideWhen: (r, db) => noHardware(r) || !showAllocationReport(db, r) },
+      auto_print_reception_report_labels: { type: 'boolean', label: 'Reception Report Labels', help: 'If this checkbox is ticked, Mizan will automatically print the allocation labels when validated, if goods are allocated to it.', hideWhen: (r, db) => noHardware(r) || !showAllocationReport(db, r) },
       count_picking_draft: count('Draft', (p) => p.state === 'draft'),
       count_picking_ready: count('Ready', (p) => p.state === 'ready'),
       count_picking_waiting: count('Waiting', (p) => p.state === 'waiting'),
@@ -282,8 +287,8 @@ export const pickingTypeModels = {
       count_picking: count('To Process', (p) => OPEN.includes(p.state)),
     },
     defaults: () => ({ code: 'incoming', active: true, sequence: 10, reservation_method: 'at_confirm', reservation_days_before: 0, reservation_days_before_priority: 0,
-      create_backorder: 'ask', use_create_lots: true, use_existing_lots: true, show_entire_packs: false, auto_batch: false, batch_group_by_partner: false, batch_group_by_destination: false, batch_group_by_src_loc: false, batch_group_by_dest_loc: false, batch_auto_confirm: true, wave_group_by_product: false, wave_group_by_category: false, wave_category_ids: [], wave_group_by_location: false, wave_location_ids: [], batch_max_pickings: 0, batch_max_lines: 0, color: 0,
-      auto_print_delivery_slip: false, auto_print_return_slip: false, auto_print_product_labels: false, auto_print_lot_labels: false, auto_print_packages: false, auto_print_package_label: false, ...AUTO_PRINT_DEFAULTS }),
+      create_backorder: 'ask', use_create_lots: true, use_existing_lots: true, show_entire_packs: false, auto_show_allocation_report: false, auto_batch: false, batch_group_by_partner: false, batch_group_by_destination: false, batch_group_by_src_loc: false, batch_group_by_dest_loc: false, batch_auto_confirm: true, wave_group_by_product: false, wave_group_by_category: false, wave_category_ids: [], wave_group_by_location: false, wave_location_ids: [], batch_max_pickings: 0, batch_max_lines: 0, color: 0,
+      auto_print_delivery_slip: false, auto_print_return_slip: false, auto_print_product_labels: false, auto_print_lot_labels: false, auto_print_packages: false, auto_print_package_label: false, auto_print_reception_report: false, auto_print_reception_report_labels: false, ...AUTO_PRINT_DEFAULTS }),
     prepareCreate: (db, vals) => ({ db, vals: vals?.move_type ? vals : { ...vals, move_type: read(db, 'res.company', vals?.company_id ?? 1)?.picking_policy || 'direct' } }),
     onchange: (r, key, db) => (key === 'code' || key === 'warehouse_id' ? codeDefaults(db, r) : {}),
     guard: pickingTypeGuard,
@@ -298,8 +303,8 @@ export const pickingTypeModels = {
       title: 'name',
       groups: [['code', 'sequence_code', 'warehouse_id', 'company_id'], ['default_location_src_id', 'default_location_dest_id', 'return_picking_type_id', 'barcode', 'active']],
       tabs: [
-        { label: 'General', fields: ['reservation_method', 'reservation_days_before', 'reservation_days_before_priority', 'move_type', 'create_backorder', 'use_create_lots', 'use_existing_lots', 'show_entire_packs', 'auto_batch', 'batch_group_by_partner', 'batch_group_by_destination', 'batch_group_by_src_loc', 'batch_group_by_dest_loc', 'batch_auto_confirm', 'wave_group_by_product', 'wave_group_by_category', 'wave_category_ids', 'wave_group_by_location', 'wave_location_ids', 'batch_max_pickings', 'batch_max_lines'] },
-        { label: 'Hardware', when: (r) => !noHardware(r), fields: ['auto_print_delivery_slip', 'auto_print_return_slip', 'auto_print_product_labels', 'product_label_format', 'auto_print_lot_labels', 'lot_label_format', 'auto_print_packages', 'auto_print_package_label', 'package_label_to_print'] },
+        { label: 'General', fields: ['reservation_method', 'reservation_days_before', 'reservation_days_before_priority', 'move_type', 'create_backorder', 'use_create_lots', 'use_existing_lots', 'show_entire_packs', 'auto_show_allocation_report', 'auto_batch', 'batch_group_by_partner', 'batch_group_by_destination', 'batch_group_by_src_loc', 'batch_group_by_dest_loc', 'batch_auto_confirm', 'wave_group_by_product', 'wave_group_by_category', 'wave_category_ids', 'wave_group_by_location', 'wave_location_ids', 'batch_max_pickings', 'batch_max_lines'] },
+        { label: 'Hardware', when: (r) => !noHardware(r), fields: ['auto_print_delivery_slip', 'auto_print_return_slip', 'auto_print_product_labels', 'product_label_format', 'auto_print_lot_labels', 'lot_label_format', 'auto_print_packages', 'auto_print_package_label', 'package_label_to_print', 'auto_print_reception_report', 'auto_print_reception_report_labels'] },
         { label: 'Overview', fields: ['count_picking_draft', 'count_picking_ready', 'count_picking_waiting', 'count_picking_late', 'count_picking_backorders', 'count_picking'] },
       ],
     },

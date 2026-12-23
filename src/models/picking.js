@@ -14,6 +14,7 @@ import {
   prepareValidationPackageData, validatePackagesBeforeMove,
 } from './package-ops.js';
 import { lineOwner, sameOwner } from './consignment.js';
+import { pendingSource } from './allocation.js';
 
 const EPS = 1e-8;
 const entered = (l) => l.quantity != null && l.quantity !== '';
@@ -481,6 +482,7 @@ function lineState(db, picking, line) {
   const held = heldQty(picking, line);
   if (held >= demand - EPS) return 'assigned';
   if (held > EPS) return 'partially_available';
+  if (pendingSource(db, line)) return 'waiting';
   return procurementAvailable(db, picking, line) < demand - EPS ? 'waiting' : 'confirmed';
 }
 
@@ -541,7 +543,10 @@ export function reserveMoveLines(db, picking) {
   const source = picking.location_id ?? defaultStockLocationId(db, company);
   const where = { company, source, sourcePlaces: childLocationIds(db, source), date: picking.scheduled_date || today(), lotNameOf: lotNameLookup(db), assignLots, picking };
   const deepest = deepestFirst(db, ({ l }) => l.location_id);
-  const goods = lines.map((l, i) => ({ l, i, tracked: ['lot', 'serial'].includes(read(db, 'product', l.product_id)?.tracking) })).filter(({ l }) => isGoods(db, l) && Number(l.qty) > 0);
+  const activeGoods = lines.map((l, i) => ({ l, i, tracked: ['lot', 'serial'].includes(read(db, 'product', l.product_id)?.tracking) })).filter(({ l }) => isGoods(db, l) && Number(l.qty) > 0);
+  const isAllocated = ({ l }) => Boolean(pendingSource(db, l));
+  const hasPending = activeGoods.some(isAllocated);
+  const goods = activeGoods.filter((row) => !isAllocated(row));
   const fixed = ({ l, tracked }) => (tracked && l.lot_name) || l.package_id || l.location_id || lineOwner(picking, l);
   const found = new Map();
   const stocks = new Map();
@@ -568,11 +573,11 @@ export function reserveMoveLines(db, picking) {
     found.set(i, { chunks: refused ? [] : chunks, kept, short, serial: tracked && assignLots && read(db, 'product', l.product_id)?.tracking === 'serial' });
   }
   const results = [...found.values()];
-  const complete = !results.some((f) => f.short);
+  const complete = !hasPending && !results.some((f) => f.short);
   if (!complete && !results.some((f) => f.chunks.length || f.kept)) return { state: 'waiting', move_ids: lines };
   let move_ids = lines.flatMap((l, i) => {
     const f = found.get(i);
-    if (!f) return [l];
+    if (!f) return [!complete && isGoods(db, l) && Number(l.qty) > 0 && pendingSource(db, l) ? { ...l, ...(typedDone(l) ? { auto_qty: 0 } : { quantity: 0, auto_qty: 0 }) } : l];
     if (complete) return placed(f.chunks) ? splitReservedLine(l, f.chunks, f.serial) : [l];
     // Held in full, a typed quantity is marked with the whole demand: equal to the quantity it would read as the reservation's own.
     if (typedDone(l)) return f.short ? [{ ...l, auto_qty: f.kept >= Number(l.quantity) - EPS ? Number(l.qty) : f.kept }] : placed(f.chunks) ? splitReservedLine(l, f.chunks, f.serial) : [l];
@@ -598,6 +603,7 @@ export function reservePicking(db, picking) {
 export function shouldAutoReserve(db, picking, at = today()) {
   if (!['outgoing', 'internal'].includes(picking.picking_type)) return true;
   if (awaitsStep(db, picking)) return false;
+  if (!(picking.move_ids ?? []).some((l) => isGoods(db, l) && (Number(l.qty) || 0) > EPS && heldQty(picking, l) < (Number(l.qty) || 0) - EPS && !pendingSource(db, l))) return false;
   const type = effectivePickingType(db, picking);
   const method = type?.reservation_method ?? 'at_confirm';
   if (method === 'at_confirm') return true;
@@ -649,7 +655,11 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
   if (!done.length) throw new Error('Set the quantities done before validating (or cancel the transfer)');
   if (lines.some((l) => doneQty(l) < 0)) throw new Error('Quantities cannot be negative');
   if (done.some((l) => l.qty > procurementAvailable(db, picking, l) + 1e-8)) throw new Error('The order replenishment must be received or produced before delivery');
-  const rest = releasePlaces(lines.map(({ result_package_id: _rp, location_dest_id: _ld, auto_qty: _auto, ...l }) => ({ ...l, qty: (Number(l.qty) || 0) - doneQty(l), quantity: null })).filter((l) => l.qty > 0));
+  const rest = releasePlaces(lines.map(({ result_package_id: _rp, location_dest_id: _ld, auto_qty: _auto, ...l }) => {
+    const keepAlloc = Boolean(pendingSource(db, l));
+    const { allocated_from: _af, ...bare } = l;
+    return { ...(keepAlloc ? l : bare), qty: (Number(l.qty) || 0) - doneQty(l), quantity: null };
+  }).filter((l) => l.qty > 0));
   const policy = effectivePickingType(db, picking)?.create_backorder ?? 'ask';
   const createBackorder = policy === 'always' ? true
     : policy === 'never' ? false
