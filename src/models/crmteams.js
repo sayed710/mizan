@@ -150,7 +150,7 @@ export const crmTeamModels = {
       tag: { type: 'char', label: 'Tag Rule' },
       member_ids: {
         type: 'one2many', label: 'Members',
-        fields: { name: { type: 'char', label: 'Salesperson' }, capacity: { type: 'integer', label: 'Leads per 30 days (0 = out of rotation)' } },
+        fields: { name: { type: 'char', label: 'Salesperson' }, capacity: { type: 'integer', label: 'Leads per 30 days (empty = no limit, 0 = out of rotation)' } },
         newLine: () => ({ name: '', capacity: 30 }),
       },
       active: { type: 'boolean', label: 'Active' },

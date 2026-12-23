@@ -3162,6 +3162,12 @@ MIGRATIONS.push({ version: 116, name: 'stock-rules', up: migrateStockRules });
 MIGRATIONS.push({ version: 117, name: 'product-route-ids', up: migrateProductRoutes });
 // Reordering rule route_id becomes a stock.route: Buy and Manufacture to the company's routes, resupply to its route.
 MIGRATIONS.push({ version: 118, name: 'orderpoint-route-ids', up: migrateOrderpointRoutes });
+// A sales team member's capacity of 0 used to mean no limit and now means out of rotation; no limit is an empty capacity.
+MIGRATIONS.push({ version: 119, name: 'team-member-unlimited-capacity', up: (db) => {
+  const teams = db.records?.['crm.team'];
+  if (!teams?.some((t) => (t.member_ids ?? []).some((m) => m.capacity === 0))) return db;
+  return { ...db, records: { ...db.records, 'crm.team': teams.map((t) => ({ ...t, member_ids: (t.member_ids ?? []).map((m) => (m.capacity === 0 ? { ...m, capacity: null } : m)) })) } };
+} });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

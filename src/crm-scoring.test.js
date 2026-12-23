@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { create, read, search, write } from './orm.js';
 import { applyDiff, diffDb } from './sync.js';
 import { MIN_TAG_LEADS, assignLeads, predictiveProbability, refreshProbabilities } from './models/crmteams.js';
+import { MIGRATIONS } from './migrations.js';
 import { seed } from './seed.js';
 
 const NEW = 1;
@@ -153,4 +154,13 @@ test('sync refuses a forged outsider and keeps the company; an old mismatch stay
   assert.equal(read(push(team.db, { company_id: null }), 'crm.team', team.id).company_id, null);
   const stale = forge(team.db, { leader: 'Mona Adel' });
   assert.equal(read(push(stale, { name: 'Renamed' }), 'crm.team', team.id).name, 'Renamed');
+});
+
+test('migration 119 turns the old unlimited capacity of 0 into an empty one, once', () => {
+  const up = MIGRATIONS.find((m) => m.version === 119).up;
+  const old = { records: { 'crm.team': [{ id: 1, member_ids: [{ name: 'A', capacity: 0 }, { name: 'B', capacity: 20 }] }, { id: 2 }] } };
+  const done = up(old);
+  assert.deepEqual(done.records['crm.team'][0].member_ids.map((m) => m.capacity), [null, 20]);
+  assert.equal(up(done), done);
+  assert.equal(up({ records: {} }).records['crm.team'], undefined);
 });
