@@ -71,6 +71,7 @@ test('a done customer return is returned within what it moved: it ships again, a
   // Out moves are valued by the costing method (Odoo 20): FIFO takes the older 20 layer before the returned units.
   assert.deepEqual(layers(db, again.id), [['out', -3, -60]]);
   assert.equal(delivered(db, 'sale.order', f.so), 4, 'shipping the returned goods again delivers them again');
+  assert.deepEqual([f.delivery, ret.id, again.id].map((id) => shown(db, id).includes('Print Return Slip')), [true, false, true], 'the goods shipped again can come back too');
   assert.equal(read(db, 'product', f.product).qty_available, 4);
   const output = read(db, 'res.company', 1).account_stock_output_id;
   const stock = entry(db, f.delivery).find(([, , credit]) => credit)[0];
@@ -151,6 +152,12 @@ test('a vendor return is returned within what it sent back: received again at it
   // An in move returning an out move takes that move's value (Odoo 20 `_get_value_from_returns`).
   assert.deepEqual(layers(db, again.id), [['in', 4, -sent[0][2]]]);
   assert.equal(delivered(db, 'purchase.order', po.id), 10, 'received again');
+  // Arrival (Odoo `_compute_effective_date`): the last done transfer that did not go to the vendor.
+  const days = { [receipt]: '2026-12-01', [back.id]: '2026-12-05', [again.id]: '2026-12-09' };
+  const dated = (ids) => ({ ...db, records: { ...db.records, 'stock.picking': db.records['stock.picking'].filter((p) => p.purchase_id !== po.id || ids.includes(p.id)).map((p) => (days[p.id] ? { ...p, date_done: days[p.id] } : p)) } });
+  const arrival = (d) => models['purchase.order'].fields.effective_date.compute(read(d, 'purchase.order', po.id), d);
+  assert.equal(arrival(dated([receipt, back.id])), '2026-12-01');
+  assert.equal(arrival(dated([receipt, back.id, again.id])), '2026-12-09');
   assert.equal(read(db, 'product', product).qty_available, stockBefore);
   const [[stock, , credit], [input, debit]] = entry(db, back.id);
   assert.ok(credit > 0 && debit > 0);

@@ -180,6 +180,15 @@ function allocateReservations(db, productId, company, { exceptPickingId = null, 
   return { reserved, unmet };
 }
 
+const SALE_INDEX = new WeakMap();
+/** The purchase or manufacturing orders of a sale; indexed once per table state, as transfer lists ask for every row. */
+function ordersOfSale(db, model, saleId) {
+  const rows = db.records[model];
+  if (!rows) return [];
+  if (!SALE_INDEX.has(rows)) SALE_INDEX.set(rows, Map.groupBy(rows, (r) => r.sale_id));
+  return SALE_INDEX.get(rows).get(saleId) ?? [];
+}
+
 /** Quantities on MTO moves must be supplied by this sale's own procurement. */
 function procurementAvailable(db, picking, line) {
   if (!picking.sale_id || picking.return_of || !['outgoing', 'internal'].includes(picking.picking_type) || !Number.isInteger(line.so_line)) return Infinity;
@@ -189,10 +198,10 @@ function procurementAvailable(db, picking, line) {
   const route = line.procurement_route ?? (product ? productSupplyKind(db, product) : undefined);
   if (!saleLine || !['mto_buy', 'mto_make'].includes(route)) return Infinity;
   const supplied = route === 'mto_buy'
-    ? (db.records['purchase.order'] ?? []).filter((po) => po.sale_id === order.id && po.state === 'purchase').flatMap((po) => po.order_line ?? [])
+    ? ordersOfSale(db, 'purchase.order', order.id).filter((po) => po.state === 'purchase').flatMap((po) => po.order_line ?? [])
       .filter((l) => l.so_line === line.so_line && l.product_id === product.id)
       .reduce((sum, l) => sum + lineToStockQty(db, { ...l, qty: Number(l.qty_delivered) || 0 }, product), 0)
-    : (db.records['mrp.production'] ?? []).filter((mo) => mo.sale_id === order.id && mo.so_line === line.so_line && mo.state === 'done').reduce((sum, mo) => sum + Number(mo.product_qty || 0), 0);
+    : ordersOfSale(db, 'mrp.production', order.id).filter((mo) => mo.so_line === line.so_line && mo.state === 'done').reduce((sum, mo) => sum + Number(mo.product_qty || 0), 0);
   const delivered = lineToStockQty(db, { ...saleLine, qty: Number(saleLine.qty_delivered) || 0 }, product);
   return Math.max(0, supplied - delivered);
 }
