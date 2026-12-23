@@ -148,6 +148,7 @@ import { extendPickingForCorrectDone } from './picking-correct-done.js';
 import { viewDiagramButton } from './stock-rules-report.js';
 import { extendPickingForAvailability } from './picking-availability.js';
 import { extendPickingForAllocation } from './allocation.js';
+import { extendSaleOrderForMargins } from './saleMargin.js';
 
 // Generic entry menus search like Journal Entries, not like invoices.
 const entriesSearch = Object.fromEntries(['searchFields', 'filters', 'groupBys', 'groupByLabels'].filter((k) => k in journalEntriesView).map((k) => [k, journalEntriesView[k]]));
@@ -209,6 +210,7 @@ MODEL_MODULES.productStockFigureModels = productStockFigureModels(MODEL_MODULES.
 MODEL_MODULES.pickingAvailabilityModels = {
   get 'stock.picking'() { return extendPickingForAllocation(extendPickingForAvailability(MODEL_MODULES.inventoryInfoModels['stock.picking'])); },
 };
+MODEL_MODULES.saleMarginModels = { get 'sale.order'() { return extendSaleOrderForMargins(MODEL_MODULES.pickingCorrectionModels['sale.order']); } };
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
