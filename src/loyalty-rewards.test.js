@@ -5,6 +5,7 @@ import { create, emptyDb, read, write } from './orm.js';
 import { amounts } from './models/common.js';
 import { seed } from './seed.js';
 import { duplicateValues } from './duplicate.js';
+import { cancelOrder } from './models/sales.js';
 import { computeRewardLines, discountLines } from './models/loyalty.js';
 
 const vat14 = { tax_id: 1, tax_ids: [1], tax: 14, tax_type: 'percent', tax_name: 'VAT 14%' };
@@ -116,4 +117,33 @@ test('W6: a gift card pays what the discounts leave, and loyalty points are spen
   db = press(db, 'Confirm', made.id);
   assert.equal(totals(read(db, 'sale.order', made.id).order_line).total, 0);
   assert.equal(read(db, 'loyalty.card', gift.id).points, 443);
+});
+
+test('W7: confirming earns points once, cancelling takes them back and reconfirming earns them again', () => {
+  const points = program(seed(), { name: 'Points', program_type: 'loyalty', rule_ids: [{ reward_point_mode: 'money', reward_point_amount: 0.1 }] });
+  const made = order(points.db, [line(100.33)]);
+  const cards = (db) => (db.records['loyalty.card'] ?? []).map((c) => c.points);
+  let db = press(made.db, 'Confirm', made.id);
+  assert.deepEqual(cards(db), [11.43], '114.38 x 0.1, rounded down to 2 decimals after multiplying');
+  assert.equal(read(db, 'loyalty.program', points.id).usage_count, 1);
+
+  db = cancelOrder(db, 'sale.order', read(db, 'sale.order', made.id));
+  assert.deepEqual(cards(db), [0]);
+  assert.equal(read(db, 'loyalty.program', points.id).usage_count, 0);
+  assert.deepEqual(read(db, 'sale.order', made.id).loyalty_uses, []);
+
+  db = write(db, 'sale.order', made.id, { state: 'draft' });
+  db = press(db, 'Confirm', made.id);
+  assert.deepEqual(cards(db), [11.43]);
+});
+
+test('W7: points spent on a reward and points earned by the same order land on one card', () => {
+  const points = program(seed(), { name: 'Points', program_type: 'loyalty', rule_ids: [{ reward_point_mode: 'money', reward_point_amount: 1 }], reward_ids: [{ reward_type: 'discount', discount_mode: 'percent', discount: 50, discount_applicability: 'order', required_points: 20 }] });
+  const held = card(points.db, points.id, 'LOY', 30);
+  const made = order(held.db, [line(100)]);
+  let db = press(press(made.db, 'Apply Coupon', made.id, 'LOY'), 'Confirm', made.id);
+  assert.equal(read(db, 'loyalty.card', held.id).points, 30 - 20 + 57);
+  assert.equal(read(db, 'loyalty.program', points.id).usage_count, 1);
+  db = cancelOrder(db, 'sale.order', read(db, 'sale.order', made.id));
+  assert.equal(read(db, 'loyalty.card', held.id).points, 30);
 });

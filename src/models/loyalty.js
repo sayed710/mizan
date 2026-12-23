@@ -361,6 +361,8 @@ export function applyPromotions(db, order) {
 /** Calculate points earned from the program's matching rules. */
 export function earnPoints(db, program, lines = [], total = amounts(lines).total) {
   const rules = program?.rule_ids ?? [];
+  // Odoo: multiply first, then round down to 2 decimals.
+  const down = (value) => Math.floor(value * 100 + 1e-7) / 100;
   return round(rules.reduce((sum, rule) => {
     if (!ruleSatisfied(lines, rule)) return sum;
     const metrics = ruleMetrics(lines, rule);
@@ -369,9 +371,9 @@ export function earnPoints(db, program, lines = [], total = amounts(lines).total
     if (mode === 'order') return sum + amount;
     if (mode === 'money') {
       const spent = rule.product_id == null ? numeric(total) : metrics.amount;
-      return sum + Math.floor(Math.max(0, spent)) * amount;
+      return sum + down(Math.max(0, spent) * amount);
     }
-    if (mode === 'unit') return sum + metrics.qty * amount;
+    if (mode === 'unit') return sum + down(metrics.qty * amount);
     return sum;
   }, 0));
 }
@@ -419,6 +421,24 @@ export function confirmProgramUsage(db, programId, { cardCode, pointsSpent = 0, 
   return write(next, 'loyalty.program', programId, { usage_count: numeric(program.usage_count) + 1 });
 }
 
+/**
+ * Add what a confirmed order earns in the customer's loyalty programs to its uses (Odoo sale_loyalty). Money spent with
+ * gift cards earns nothing; discounts lower what was paid; delivery does not count.
+ */
+function withEarned(db, order, uses, lines) {
+  if (order.partner_id == null) return uses;
+  const goods = lines.filter((line) => !line.is_delivery);
+  const paid = amounts(goods.filter((line) => !(line.is_reward && read(db, 'loyalty.program', line.program_id)?.program_type === 'gift_card'))).total;
+  return applicablePrograms(db, order, { lines: goods, date: today(), channel: 'sale' })
+    .filter((program) => program.program_type === 'loyalty' && program.trigger !== 'with_code')
+    .reduce((list, program) => {
+      const earned = earnPoints(db, program, goods, paid);
+      if (!(earned > 0)) return list;
+      const at = list.findIndex((use) => use.programId === program.id);
+      return at < 0 ? [...list, { programId: program.id, spent: 0, earned, earn: true, marked: true }] : list.map((use, index) => (index === at ? { ...use, earned } : use));
+    }, uses);
+}
+
 /** Consume the codes applied to an order when it is confirmed (coupons used, points and gift balances spent). */
 export function consumeOrderCodes(db, order) {
   const held = liveUses(db, order);
@@ -432,16 +452,22 @@ export function consumeOrderCodes(db, order) {
   }
   const state = rewardState(db, order, { uses: held });
   let next = db;
-  const uses = state.uses.map((use) => {
-    const card = cardFor(next, use.cardCode);
-    const before = numeric(read(next, 'loyalty.program', use.programId)?.usage_count);
+  const uses = withEarned(db, order, state.uses, state.lines).map((use) => {
+    const program = read(next, 'loyalty.program', use.programId);
+    // The card used, or the customer's own loyalty card (which the first points create).
+    const find = (source) => (use.cardCode ? cardFor(source, use.cardCode) : program?.program_type === 'loyalty'
+      ? cardsOf(source).find((card) => card.program_id === use.programId && card.partner_id === order.partner_id && card.state === 'active') : null);
+    const card = find(next);
+    const before = numeric(program?.usage_count);
     if (use.gift) next = giftCardPay(next, use.cardCode, use.spent).db;
-    else next = confirmProgramUsage(next, use.programId, { cardCode: use.cardCode, pointsSpent: use.spent, partnerId: order.partner_id });
-    return { ...use, consumed_card_id: card?.id ?? null, consumed_points: card ? numeric(card.points) - numeric(read(next, 'loyalty.card', card.id).points) : 0,
-      consumed_state: card?.state ?? null, consumed_usage: numeric(read(next, 'loyalty.program', use.programId)?.usage_count) - before };
+    else next = confirmProgramUsage(next, use.programId, { cardCode: use.cardCode, pointsSpent: use.spent, pointsEarned: use.earned, partnerId: order.partner_id });
+    const after = card ? read(next, 'loyalty.card', card.id) : find(next);
+    // consumed_points is what left the card (negative when the order earned more than it spent).
+    return { ...use, consumed_card_id: after?.id ?? null, consumed_points: after ? round(numeric(card?.points) - numeric(after.points)) : 0,
+      consumed_state: card?.state ?? 'active', consumed_usage: numeric(read(next, 'loyalty.program', use.programId)?.usage_count) - before };
   });
   const recomputed = [...linesOf(order), ...state.lines].some((line) => line.is_reward);
-  if (!stored(next, order) || (!recomputed && !order.loyalty_uses?.length)) return next;
+  if (!stored(next, order) || (!recomputed && !uses.length && !order.loyalty_uses?.length)) return next;
   return write(next, 'sale.order', order.id, { ...(recomputed ? { order_line: state.lines } : {}), loyalty_uses: uses });
 }
 
@@ -450,12 +476,12 @@ export function restoreOrderCodes(db, order) {
   let next = db;
   for (const use of order.loyalty_uses ?? []) {
     const card = use.consumed_card_id && read(next, 'loyalty.card', use.consumed_card_id);
-    if (card) next = write(next, 'loyalty.card', card.id, { points: round(numeric(card.points) + numeric(use.consumed_points)), state: use.consumed_state });
+    if (card) next = write(next, 'loyalty.card', card.id, { points: Math.max(0, round(numeric(card.points) + numeric(use.consumed_points))), state: use.consumed_state });
     const program = read(next, 'loyalty.program', use.programId);
     if (program && use.consumed_usage) next = write(next, 'loyalty.program', program.id, { usage_count: Math.max(0, numeric(program.usage_count) - use.consumed_usage) });
   }
-  const uses = (order.loyalty_uses ?? []).map(({ consumed_card_id, consumed_points, consumed_state, consumed_usage, ...use }) => use);
-  return (uses.length && stored(next, order)) ? write(next, 'sale.order', order.id, { loyalty_uses: uses }) : next;
+  const uses = (order.loyalty_uses ?? []).filter((use) => !use.earn).map(({ consumed_card_id, consumed_points, consumed_state, consumed_usage, earned, ...use }) => use);
+  return (order.loyalty_uses?.length && stored(next, order)) ? write(next, 'sale.order', order.id, { loyalty_uses: uses }) : next;
 }
 
 /** Spend gift-card balance as currency, returning the amount actually applied. */
