@@ -119,3 +119,23 @@ test('a delivery is due on the promised date, else the expected date, on the cli
   assert.equal(deadline(applyDiff(promised, diffDb(promised, cleared), { isAdmin: true })), addDays(today(), 5));
   assert.throws(() => write(cleared, 'stock.picking', pickingsOf(cleared, made.id)[0].id, { date_deadline: null }), /Deadline cannot be changed/);
 });
+
+test('the transfer opens the carrier tracking page, http and https links only', (t) => {
+  const carrier = create(seed(), 'delivery.carrier', { name: 'Courier', delivery_type: 'fixed', tracking_url: 'https://track.example/?n={ref}' });
+  const made = order(carrier.db, { carrier_id: carrier.id });
+  const db = run(made.db, 'sale.order', made.id, 'Confirm');
+  const id = pickingsOf(db, made.id)[0].id;
+  const button = (from) => models['stock.picking'].form.buttons.find((b) => b.label === 'Tracking' && b.when(read(from, 'stock.picking', id), from));
+  assert.equal(button(db), undefined, 'no reference yet');
+
+  const referenced = write(db, 'stock.picking', id, { carrier_tracking_ref: 'A B&1' });
+  const opened = [];
+  globalThis.window = { open: (...args) => opened.push(args) };
+  t.after(() => { delete globalThis.window; });
+  button(referenced).run(referenced, read(referenced, 'stock.picking', id));
+  assert.deepEqual(opened, [['https://track.example/?n=A%20B%261', '_blank', 'noopener,noreferrer']]);
+
+  for (const tracking_url of ['javascript:alert({ref})', 'data:text/html,{ref}', 'not a link {ref}']) {
+    assert.equal(button(write(referenced, 'delivery.carrier', carrier.id, { tracking_url })), undefined, tracking_url);
+  }
+});

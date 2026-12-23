@@ -1,4 +1,5 @@
-// The delivery side of a sales order (Odoo sale_stock sale.order): Delivery Status, Effective Date and the Warehouse.
+// The delivery side of a sales order (Odoo sale_stock sale.order): Delivery Status, Effective Date, the Warehouse and the
+// transfer's tracking link.
 import { getActiveCompany, read } from '../orm.js';
 import { reversesFlow, toCustomer } from './return-chain.js';
 import { mainWarehouse } from './stock-location.js';
@@ -58,6 +59,30 @@ const insertAfter = (list, name, items) => {
   const at = list.indexOf(name);
   return at >= 0 ? [...list.slice(0, at + 1), ...items, ...list.slice(at + 1)] : [...list, ...items];
 };
+
+/** The carrier's tracking page for a transfer's reference (Odoo carrier_tracking_url), http and https links only. */
+export function trackingUrl(db, picking) {
+  const template = read(db, 'delivery.carrier', picking?.carrier_id)?.tracking_url;
+  const ref = picking?.carrier_tracking_ref?.trim();
+  if (!template || !ref) return null;
+  try {
+    const url = new URL(template.replaceAll('{ref}', encodeURIComponent(ref)));
+    return ['http:', 'https:'].includes(url.protocol) ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export const extendPickingForTracking = (base) => ({
+  ...base,
+  form: {
+    ...base.form,
+    buttons: [...base.form.buttons, {
+      label: 'Tracking', when: (r, db) => Boolean(db && trackingUrl(db, r)),
+      run: (db, r) => { window.open(trackingUrl(db, r), '_blank', 'noopener,noreferrer'); return { db }; },
+    }],
+  },
+});
 
 export function extendSaleOrderForDelivery(base) {
   const [left = [], right = [], ...rest] = base.form.groups;

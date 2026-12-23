@@ -143,7 +143,7 @@ import { productStockFigureModels, stockReportView } from './product-stock-figur
 import {
   extendPickingForCorrections, extendPurchaseOrderForDeadlines, extendSaleOrderForDeadlines,
 } from './picking-corrections.js';
-import { extendSaleOrderForDelivery } from './sale-delivery-status.js';
+import { extendPickingForTracking, extendSaleOrderForDelivery } from './sale-delivery-status.js';
 import { extendPickingForValueAdjustment, valuationAdjustmentsMenu } from './valuation-adjustments.js';
 import { extendPickingForCorrectDone } from './picking-correct-done.js';
 import { viewDiagramButton } from './stock-rules-report.js';
@@ -210,7 +210,10 @@ MODEL_MODULES.productStockFigureModels = productStockFigureModels(MODEL_MODULES.
 MODEL_MODULES.pickingAvailabilityModels = {
   get 'stock.picking'() { return extendPickingForAllocation(extendPickingForAvailability(MODEL_MODULES.inventoryInfoModels['stock.picking'])); },
 };
-MODEL_MODULES.saleDeliveryModels = { get 'sale.order'() { return extendSaleOrderForDelivery(MODEL_MODULES.pickingCorrectionModels['sale.order']); } };
+MODEL_MODULES.saleDeliveryModels = {
+  get 'sale.order'() { return extendSaleOrderForDelivery(MODEL_MODULES.pickingCorrectionModels['sale.order']); },
+  get 'stock.picking'() { return extendPickingForTracking(MODEL_MODULES.pickingAvailabilityModels['stock.picking']); },
+};
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
