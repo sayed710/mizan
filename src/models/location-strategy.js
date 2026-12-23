@@ -18,10 +18,18 @@ export const REMOVAL_STRATEGIES = [
   { id: 5, name: 'First Expiry First Out (FEFO)', method: 'fefo' },
 ];
 
+/**
+ * Whether the Expiration Dates setting is on (Odoo module_product_expiry). Read here, from the leaf module, so stock code
+ * can ask without importing the settings module; it matches inventoryFeature(db, 'module_product_expiry'), on by default
+ * so databases saved before the setting keep their expiry dates.
+ */
+export const productExpiryOn = (db) => db?.settings?.module_product_expiry !== false;
+
 /** `removal_strategy_id` as Odoo declares it on locations and (as "Force Removal Strategy") on product categories. */
 export const removalStrategyField = (label = 'Removal Strategy') => ({
   type: 'many2one', relation: 'product.removal', label, help: HELP,
-  domain: (r) => ['fifo', 'lifo', 'fefo'].includes(r.method),
+  // FEFO comes with Expiration Dates (product_expiry_data.xml).
+  domain: (r, _rec, db) => ['fifo', 'lifo'].includes(r.method) || (r.method === 'fefo' && productExpiryOn(db)),
 });
 
 export const removalStrategyModels = {
@@ -29,7 +37,7 @@ export const removalStrategyModels = {
   'product.removal': {
     label: 'Removal Strategy',
     readonly: true,
-    records: () => REMOVAL_STRATEGIES.map((r) => ({ ...r, company_id: getActiveCompany() ?? 1 })),
+    records: (db) => REMOVAL_STRATEGIES.filter((r) => r.method !== 'fefo' || productExpiryOn(db)).map((r) => ({ ...r, company_id: getActiveCompany() ?? 1 })),
     fields: {
       name: { type: 'char', label: 'Name', required: true },
       method: { type: 'char', label: 'Method', required: true, help: 'FIFO, LIFO...' },
@@ -56,22 +64,22 @@ export function childLocationIds(db, rootLocationId) {
 
 const methodOf = (id) => REMOVAL_STRATEGIES.find((r) => r.id === Number(id))?.method ?? null;
 const SUPPORTED_METHODS = new Set(['fifo', 'lifo', 'fefo']);
-const normalizeMethod = (method) => (SUPPORTED_METHODS.has(method) ? method : 'fifo');
+const normalizeMethod = (method, db) => (SUPPORTED_METHODS.has(method) && (method !== 'fefo' || productExpiryOn(db)) ? method : 'fifo');
 
 /**
  * The removal method for a product taken from a location (Odoo stock.quant._get_removal_strategy): the category's
  * forced strategy, else the nearest strategy up the location's parents, else FIFO. Unsupported strategies
- * (closest, least_packages) on legacy records fall back to FIFO.
+ * (closest, least_packages) on legacy records fall back to FIFO, and so does FEFO while Expiration Dates is off.
  */
 export function removalStrategy(db, productId, locationId) {
   const category = read(db, 'product.category', read(db, 'product', productId)?.categ_id);
   const forced = methodOf(category?.removal_strategy_id);
-  if (forced) return normalizeMethod(forced);
+  if (forced) return normalizeMethod(forced, db);
   const seen = new Set();
   for (let loc = read(db, 'stock.location', locationId); loc && !seen.has(loc.id); loc = read(db, 'stock.location', loc.parent_id)) {
     seen.add(loc.id);
     const method = methodOf(loc.removal_strategy_id);
-    if (method) return normalizeMethod(method);
+    if (method) return normalizeMethod(method, db);
   }
   return 'fifo';
 }
@@ -89,11 +97,12 @@ export function quantRemovalDate(db, quant) {
 /**
  * Whether `lot` belongs to an expiry-tracked product and its removal date is strictly before `date` (today when omitted).
  * Lots saved before removal dates existed are judged by their expiration date; a removal date the user cleared is none.
+ * With Expiration Dates off no lot is past its removal date (Odoo has no removal dates without product_expiry).
  */
 export function pastRemoval(db, lot, date) {
   const rec = typeof lot === 'number' ? read(db, 'stock.lot', lot) : lot;
   const removal = rec?.removal_date === undefined ? rec?.expiration_date : rec.removal_date;
-  if (!rec?.product_id || !removal) return false;
+  if (!rec?.product_id || !removal || !productExpiryOn(db)) return false;
   const product = read(db, 'product', rec.product_id);
   if (!product?.use_expiration_date) return false;
   return dayOf(removal) < dayOf(date || today());

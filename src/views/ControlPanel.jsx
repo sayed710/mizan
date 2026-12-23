@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { models, viewsOf } from '../models/index.js';
-import { activeFilterGroups, updateSettings } from '../orm.js';
+import { activeFilterGroups, effectiveFilterIds, updateSettings } from '../orm.js';
 import { commit, companiesOf, getDb } from '../store.js';
 import { t } from '../i18n.js';
 import { Icon, useDismiss } from '../ui.jsx';
@@ -20,7 +20,7 @@ function Facets({ model, search, setSearch, filters = null, listLabels = null, g
   const facets = [
     ...(search.rel ? [{ key: 'rel', icon: '⇢', label: `${t(search.rel.fieldLabel ?? fields[search.rel.field]?.label)}: ${search.rel.label}`, clear: { rel: null } }] : []),
     // One facet per group, as the filters combine (applyFilters): OR inside a group, AND between groups.
-    ...activeFilterGroups(filters ?? def?.filters ?? [], search.filters).map((ids) => ({
+    ...activeFilterGroups(filters ?? def?.filters ?? [], effectiveFilterIds(filters ?? def?.filters ?? [], search.filters, getDb())).map((ids) => ({
       key: `f-${ids[0]}`,
       icon: <Icon name="filter" size={11} />,
       label: ids.map((id) => filterLabel(model, id, filters)).join(` ${t('or')} `),
@@ -77,7 +77,7 @@ function SearchPanel({ model, search, setSearch, onClose, filters = null, groupB
       <section>
         <h3><Icon name="filter" size={14} /> {t('Filters')}</h3>
         {(filters ?? def.filters ?? []).map((group, i) => {
-          const visible = group.filter((f) => !f.hidden);
+          const visible = group.filter((f) => !f.hidden && !f.hiddenWhen?.(db));
           return visible.length > 0 && (
             <ul key={i}>
               {visible.map((f) => (

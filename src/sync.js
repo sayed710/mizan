@@ -1796,7 +1796,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   // A warehouse's generated routes and rules follow its steps on the server too, for a client that did not send them.
   for (const [model, rec] of changed) {
     if (model !== 'stock.warehouse') continue;
-    const nextDb = ensureWarehouseRoutes({ ...db, records, seq: stagedSeq }, rec.id);
+    const nextDb = ensureWarehouseRoutes({ ...db, records, seq: stagedSeq }, rec.id, stored(model, rec.id));
     if (nextDb.records !== records) {
       growth += ['stock.route', 'stock.rule', 'stock.warehouse', 'stock.location'].reduce((sum, m) => sum + json(nextDb.records[m]) - json(records[m]), 0);
       records = nextDb.records;

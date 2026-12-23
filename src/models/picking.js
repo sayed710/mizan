@@ -1,5 +1,6 @@
 // Transfer operations: availability/reservation, validation of done quantities with backorders, and returns.
 import { queuedDeliveryMail } from './delivery-mail.js';
+import { queuedDeliverySms } from './delivery-sms.js';
 import { productSupplyKind } from './product-routes.js';
 import { create, getActiveCompany, read, readStoredField, search, write } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
@@ -636,7 +637,7 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
   const appliedDone = applied.move_ids ?? leaving;
   let next = write(applied.db ?? applied, 'stock.picking', picking.id, {
     state: 'done', date_done: date, move_ids: appliedDone.map(({ quantity, auto_qty, ...l }) => l),
-    package_history_ids: pkgPrep.historyRows, ...queuedDeliveryMail(db, picking),
+    package_history_ids: pkgPrep.historyRows, ...queuedDeliveryMail(db, picking), ...queuedDeliverySms(db, picking),
   });
   next = applyPackageValidationUpdates(next, pkgPrep, picking.id);
   // Other operations give back the stock this one took from under their reservation, before a backorder reserves.
