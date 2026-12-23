@@ -26,7 +26,7 @@ test('delivery status and effective date follow the deliveries (Odoo sale_stock)
 
   const delivery = pickingsOf(db, id)[0];
   db = write(db, 'stock.picking', delivery.id, { move_ids: delivery.move_ids.map((m) => ({ ...m, quantity: 1 })) });
-  db = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', delivery.id), { backorder: true }).db;
+  db = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', delivery.id), {}, { backorder: true }).db;
   assert.equal(value(db, id, 'delivery_status'), 'partial');
   assert.equal(value(db, id, 'effective_date'), today());
 
@@ -52,7 +52,7 @@ test('a short delivery closed without backorder stays Partially Delivered, as me
   let db = run(made.db, 'sale.order', made.id, 'Confirm');
   const delivery = pickingsOf(db, made.id)[0];
   db = write(db, 'stock.picking', delivery.id, { move_ids: delivery.move_ids.map((m) => ({ ...m, quantity: 3 })) });
-  db = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', delivery.id), { backorder: false }).db;
+  db = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', delivery.id), {}, { backorder: false }).db;
   assert.deepEqual(pickingsOf(db, made.id).map((p) => p.state), ['done']);
   assert.equal(value(db, made.id, 'delivery_status'), 'partial');
 });
