@@ -1,6 +1,6 @@
 // Sales order control, as Odoo's sale app has it. The server checks every change from the records alone (sync.js passes
 // `ctx`; local writes do not), so a modified client cannot skip what the buttons do.
-import { read } from '../orm.js';
+import { read, write } from '../orm.js';
 import { lineTaxSnapshots } from './purchase-order-control.js';
 import { isSectionOrNote, lineTaxIds, resolveLineTaxes, taxBreakdown, taxSnapshot } from './taxes.js';
 import { lineToStockQty } from './uom.js';
@@ -16,6 +16,7 @@ const DELETE_ERROR = 'You can not delete a sent quotation or a confirmed sales o
 const SETTLED_ERROR = 'The company, currency, fiscal position, warehouse, taxes, loyalty rewards and payments of a confirmed or cancelled sales order cannot change';
 const INVOICED_ERROR = 'The invoiced quantity of an order line follows its invoices';
 const TAX_ERROR = 'The taxes of an order line do not match the taxes chosen on it';
+const SIGNATURE_ERROR = 'Set to Quotation clears the signature of a cancelled sales order';
 
 /**
  * Whether goods still to be delivered have no new delivery or dropship order covering them: what Confirm makes in the
@@ -49,6 +50,8 @@ function lacksDelivery(db, originalDb, r) {
 function transitionError(db, before, r, ctx) {
   const from = before?.state ?? 'draft';
   if (before && r.state !== from && !NEXT[from]?.includes(r.state)) return TRANSITION_ERROR;
+  // A new quotation has to be signed again, and a cancelled order's signature is not edited otherwise.
+  if (from === 'cancel' && (r.state === 'draft' ? r.signature || r.signed_by || r.signed_on : (before.signature ?? '') !== (r.signature ?? ''))) return SIGNATURE_ERROR;
   if (confirmed(r.state) && !confirmed(before?.state) && lacksDelivery(db, ctx.originalDb ?? db, r)) return NO_DELIVERY_ERROR;
   return null;
 }
@@ -148,8 +151,16 @@ function companyError(db, before, r) {
 }
 
 export function extendSaleOrderControl(base) {
+  const unlocked = base.form.unlockedFields;
   return {
     ...base,
+    form: {
+      ...base.form,
+      unlockedFields: (r, db) => [...((typeof unlocked === 'function' ? unlocked(r, db) : unlocked) ?? []), ...(r.state === 'cancel' ? ['signature'] : [])],
+      // Odoo action_draft: a cancelled order is a quotation again, keeping what was delivered and invoiced.
+      buttons: [...base.form.buttons, { label: 'Set to Quotation', when: (r) => r.state === 'cancel',
+        run: (db, r) => ({ db: write(db, 'sale.order', r.id, { state: 'draft', signature: '', signed_by: '', signed_on: null }) }) }],
+    },
     guard: (db, before, r, ctx, vals) => base.guard?.(db, before, r, ctx, vals)
       ?? (ctx ? transitionError(db, before, r, ctx) ?? companyError(db, before, r) ?? (ctx.isAdmin === false ? moneyError(db, before, r, ctx) : null) : null),
     // Odoo _unlink_except_draft_or_cancel.

@@ -113,3 +113,28 @@ test("W12: an order links only its own company's records, or shared ones", () =>
   const shared = forge(quoted.db, 'account.payment.term', foreign.payment_term_id, { company_id: null });
   assert.ok(sync(shared, forge(shared, 'sale.order', quoted.id, { payment_term_id: foreign.payment_term_id })));
 });
+
+test('M4: a cancelled order set back to quotation keeps what it delivered and ships only the rest', () => {
+  const sold = confirmedOrder();
+  const first = search(sold.db, 'stock.picking').find((p) => p.sale_id === sold.id);
+  // Deliver one of the two units, leaving the rest as a backorder, then cancel the order.
+  const part = forge(sold.db, 'stock.picking', first.id, { move_ids: first.move_ids.map((m) => ({ ...m, quantity: 1, picked: true })) });
+  const validate = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
+  const done = validate.run(part, read(part, 'stock.picking', first.id), { backorder: true }).db;
+  assert.equal(read(done, 'sale.order', sold.id).order_line[0].qty_delivered, 1);
+  const backorder = search(done, 'stock.picking').find((p) => p.sale_id === sold.id && p.state !== 'done');
+  const cancelled = forge(forge(done, 'stock.picking', backorder.id, { state: 'cancel' }), 'sale.order', sold.id, { state: 'cancel' });
+  const signed = forge(cancelled, 'sale.order', sold.id, { signature: 'Ahmed', signed_by: 'Ahmed', signed_on: '2026-01-01' });
+  // The signature goes with the step back, and is not edited on the cancelled order.
+  assert.throws(() => sync(signed, forge(signed, 'sale.order', sold.id, { state: 'draft' })), /signature/);
+  assert.throws(() => sync(signed, forge(signed, 'sale.order', sold.id, { signature: 'Other' })), /signature/);
+  const redraft = sync(signed, press(signed, sold.id, 'Set to Quotation'));
+  const quote = read(redraft, 'sale.order', sold.id);
+  assert.deepEqual([quote.state, quote.signature, quote.order_line[0].qty_delivered], ['draft', '', 1]);
+  const more = sync(redraft, forge(redraft, 'sale.order', sold.id, lines({ qty: 3 })));
+  const again = press(more, sold.id, 'Confirm');
+  const open = search(again, 'stock.picking').filter((p) => p.sale_id === sold.id && !['done', 'cancel'].includes(p.state));
+  assert.deepEqual(open.map((p) => p.move_ids.map((m) => [m.product_id, m.qty])), [[[7, 2]]]);
+  assert.equal(read(again, 'sale.order', sold.id).order_line[0].qty, 3);
+  assert.equal(read(applyDiff(more, diffDb(more, again), { author: 'boss', isAdmin: true }), 'sale.order', sold.id).state, 'sale');
+});

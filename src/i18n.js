@@ -2583,6 +2583,7 @@ const ar = {
   'The company, currency, fiscal position, warehouse, taxes, loyalty rewards and payments of a confirmed or cancelled sales order cannot change': 'لا يمكن تغيير الشركة أو العملة أو الوضع المالي أو المستودع أو الضرائب أو مكافآت الولاء أو المدفوعات في أمر بيع مؤكد أو ملغى',
   'The invoiced quantity of an order line follows its invoices': 'الكمية المفوترة لبند الأمر تتبع فواتيره',
   'The taxes of an order line do not match the taxes chosen on it': 'ضرائب بند الأمر لا تطابق الضرائب المختارة له',
+  'Set to Quotation': 'إعادة إلى عرض سعر', 'Set to Quotation clears the signature of a cancelled sales order': 'إعادة الأمر الملغى إلى عرض سعر تمسح توقيعه',
   'Return the received goods before cancelling the order': 'أرجِع البضاعة المستلمة قبل إلغاء الأمر',
   'A transfer keeps the purchase order, its operation type and the transfer it was created from': 'يحتفظ التحويل بأمر الشراء ونوع العملية والتحويل الذي أُنشئ منه',
   'Add to Purchase Order': 'إضافة إلى أمر شراء',
