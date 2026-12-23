@@ -6,7 +6,7 @@ import { seed } from './seed.js';
 import { today } from './models/common.js';
 import { rateAt } from './models/currency.js';
 import { applyDiff, diffDb } from './sync.js';
-import { syncDelivered } from './models/timesheetplus.js';
+import { syncDelivered, validateTimesheets } from './models/timesheetplus.js';
 
 const press = (db, model, id, label, options) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id), options).db;
 const invoicesOf = (db, orderId) => search(db, 'account.move').filter((m) => m.sale_id === orderId);
@@ -155,6 +155,9 @@ test('M3: terms, customer reference and salesperson pass from the order to its i
   assert.equal(invoice.narration, 'Net on receipt');
   assert.equal(invoice.ref, 'PO-77');
   assert.equal(invoice.invoice_user_id, employee.id);
+  const linked = write(db0, 'hr.employee', employee.id, { user_login: 'seller' });
+  const byLogin = confirmed(linked, [chair], { user: 'seller' });
+  assert.equal(lastInvoice(press(byLogin.db, 'sale.order', byLogin.id, 'Create Invoice'), byLogin.id).invoice_user_id, employee.id);
   const plain = confirmed(seed(), [chair]);
   db = press(plain.db, 'sale.order', plain.id, 'Create Invoice');
   assert.equal(lastInvoice(db, plain.id).ref, read(db, 'sale.order', plain.id).name);
@@ -178,7 +181,8 @@ test('delivery W2: a product added on the delivery becomes an order line, billed
   const forged = write(db, 'sale.order', order.id, { order_line: lines.map((l, i) => (i === 1 ? { ...l, qty_delivered: 5 } : l)) });
   assert.throws(() => applyDiff(base, diffDb(base, forged), CLERK), /match|deliver/i);
   // The order stays locked for anything but the delivered lines: not a price of one's own, not an undelivered product.
-  for (const change of [(l, i) => (i === 1 ? { ...l, price_unit: 1 } : l), (l, i) => (i === 1 ? { ...l, product_id: 4 } : l)]) {
+  for (const change of [(l, i) => (i === 1 ? { ...l, price_unit: 1 } : l), (l, i) => (i === 1 ? { ...l, product_id: 4 } : l),
+    (l, i) => (i === 1 ? { ...l, name: 'Something else' } : l)]) {
     const bad = write(db, 'sale.order', order.id, { order_line: lines.map(change) });
     assert.throws(() => applyDiff(base, diffDb(base, bad), CLERK), /locked|match/i);
   }
@@ -201,6 +205,14 @@ test('delivery W7: a service no other source counts takes its delivered quantity
   assert.equal(read(applyDiff(order.db, diffDb(order.db, db), CLERK), 'sale.order', order.id).order_line[0].qty_delivered, 4);
   assert.equal(read(syncDelivered(db, order.id), 'sale.order', order.id).order_line[0].qty_delivered, 4);
   assert.equal(statusOf(db, order.id), 'to_invoice');
+  // Time not validated yet leaves it alone too; validated time replaces it, and resetting that time takes it back.
+  const time = create(db, 'account.analytic.line', { date: today(), employee_id: 1, project_id: 1, unit_amount: 3, billable: 'billable_time', so_id: order.id, so_line_index: 0 });
+  const delivered = (x) => read(x, 'sale.order', order.id).order_line[0].qty_delivered;
+  assert.equal(delivered(syncDelivered(time.db, order.id)), 4);
+  const valid = validateTimesheets(time.db, [time.id], { user: 'Admin' });
+  assert.equal(delivered(valid), 3);
+  const reset = models['account.analytic.line'].form.buttons.find((b) => b.label.startsWith('Reset'));
+  assert.equal(delivered(reset.run(valid, read(valid, 'account.analytic.line', time.id)).db), 0);
 });
 
 test('the flow measured on Odoo: down payment, regular invoice, then what a partial delivery adds', () => {

@@ -143,8 +143,9 @@ export const qtyToInvoice = (db, line, order = null) => {
 };
 /** What a sales invoice takes from its order's header (Odoo sale.order _prepare_invoice). */
 function orderInvoiceValues(db, order) {
-  // The order keeps its salesperson as a name; the invoice links the employee.
-  const salesperson = (db.records['hr.employee'] ?? []).find((e) => e.name === order.user && (e.company_id ?? 1) === (order.company_id ?? 1));
+  // The order keeps its salesperson as a login or a name; the invoice links the employee.
+  const team = order.user ? (db.records['hr.employee'] ?? []).filter((e) => (e.company_id ?? 1) === (order.company_id ?? 1)) : [];
+  const salesperson = team.find((e) => e.user_login === order.user) ?? team.find((e) => e.name === order.user);
   return {
     ref: order.client_order_ref || order.name,
     // Without terms of its own the order leaves the company's default on the invoice.
