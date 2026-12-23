@@ -20,8 +20,8 @@ test('quotation buttons ask through a wizard and run with the entered values, ne
     assert.throws(() => apply.run(db, read(db, 'sale.order', id), {}), /Choose a quotation template/);
     const applied = apply.run(db, read(db, 'sale.order', id), { template_id: template.id }).db;
     assert.equal(read(applied, 'sale.order', id).sale_order_template_id, template.id);
-    // With a template already set, no question is asked.
-    assert.equal(apply.wizard(applied, read(applied, 'sale.order', id)), null);
+    // Odoo lets another template be chosen later: the dialog asks again, starting from the current one.
+    assert.deepEqual(apply.wizard(applied, read(applied, 'sale.order', id)).fields.map((f) => [f.name, f.default]), [['template_id', template.id]]);
     const sign = button('sale.order', 'Sign');
     assert.deepEqual(sign.wizard(applied, read(applied, 'sale.order', id)).fields.map((f) => f.name), ['name', 'signature']);
     assert.throws(() => sign.run(applied, read(applied, 'sale.order', id), { name: '', signature: 'x' }), /signer name/);

@@ -1,11 +1,15 @@
 // Quotation templates, optional products, validity, online signature and prepayment.
-import { create, postNote, read, search, write } from '../orm.js';
+import { create, getActiveCompany, postNote, read, search, write } from '../orm.js';
+import { t } from '../i18n.js';
 import { addDays, amounts, companyRoundingMethod, productLines, promptedAmount, today } from './common.js';
-import { interCompanyRules } from './company.js';
+import { companySalesDefaults, currentCompany, interCompanyRules } from './company.js';
 import { ecommerceModels } from './ecommerce.js';
 import { isLiquidityJournal, partnerAccount, paymentJournal, paymentName, postEntry } from './ledger.js';
 import { companyCurrencyRecord, documentCurrency, roundCurrency } from '../money.js';
 import { toCompany } from './currency.js';
+import { lineUnitFits } from './line-unit.js';
+import { replaceTaxSnapshot, taxSnapshot } from './taxes.js';
+import { stockUomId } from './uom.js';
 
 const order = ecommerceModels['sale.order'];
 const editable = (r) => ['draft', 'sent'].includes(r.state);
@@ -41,37 +45,84 @@ const lineFields = {
   qty: { type: 'float', label: 'Quantity' },
   discount: { type: 'float', label: 'Disc.%' },
 };
-const templateLines = (label) => ({ type: 'one2many', label, fields: lineFields, newLine: () => ({ product_id: null, name: '', qty: 1, discount: 0 }) });
+const displayType = { type: 'selection', label: 'Display Type', hidden: true, options: [['line_section', 'Section'], ['line_subsection', 'Subsection'], ['line_note', 'Note']] };
+const templateLines = (label, extra = {}) => ({
+  type: 'one2many', label,
+  fields: { ...lineFields, uom_id: { type: 'many2one', relation: 'uom.uom', label: 'Unit of Measure', domain: (u, line, db) => u.active !== false && lineUnitFits(db, line?.product_id, u.id) }, ...extra },
+  newLine: () => ({ product_id: null, name: '', qty: 1, discount: 0 }),
+  onchange: (line, key, db) => (key === 'product_id' ? { ...line, uom_id: stockUomId(db, read(db, 'product', line.product_id)) } : line),
+});
+// The company whose quotation settings a record being created takes.
+const settingsFor = (db, vals) => companySalesDefaults(db, vals?.company_id ?? getActiveCompany() ?? currentCompany(db));
+const acceptance = ({ require_signature, require_payment, prepayment_percent }) => ({ require_signature, require_payment, prepayment_percent });
+const validUntil = (days) => (days > 0 ? addDays(today(), days) : null);
+// A template without a company serves every company.
+const sameCompany = (template, r) => !template.company_id || template.company_id === (r?.company_id ?? 1);
 const acceptanceFields = {
   require_signature: { type: 'boolean', label: 'Online Signature' },
   require_payment: { type: 'boolean', label: 'Online Payment' },
   prepayment_percent: { type: 'float', label: 'Prepayment %' },
 };
 
-/** Replace quotation lines and options with a template priced for the customer. */
-export function applyTemplate(db, orderId, templateId) {
-  const r = quotation(db, orderId);
-  const t = read(db, 'sale.order.template', templateId);
-  if (!t || t.active === false) throw new Error('Select an active quotation template');
-  const days = Number(t.number_of_days ?? 30);
+/** What a template puts on a quotation: lines and options priced for the customer, terms, acceptance and expiry. */
+function templateValues(db, r, templateId) {
+  const template = read(db, 'sale.order.template', templateId);
+  if (!template || template.active === false) throw new Error('Select an active quotation template');
+  if (!sameCompany(template, r)) throw new Error('This quotation template belongs to another company');
+  const days = Number(template.number_of_days ?? 30);
   if (!Number.isInteger(days) || days < 0) throw new Error('Validity must be a non-negative number of days');
-  percent(t);
+  percent(template);
   const partner = read(db, 'res.partner', r.partner_id);
   // The quotation's own pricelist prices the lines; the customer's only fills a quotation that never had one.
   const pricedOrder = { ...r, pricelist_id: r.pricelist_id === undefined ? partner?.pricelist_id ?? null : r.pricelist_id };
-  const price = (l) => {
+  const price = (field, { uom_id, display_type, ...l }) => {
+    // A section or note carries only its text.
+    if (display_type) return { display_type, name: l.name ?? '', product_id: null, qty: 0, price_unit: 0, discount: 0, tax_ids: [], ...replaceTaxSnapshot(taxSnapshot(null)) };
     const p = read(db, 'product', l.product_id);
     if (!p) throw new Error('Select an existing product on every template line');
-    return productLines('Lines', 'list_price').onchange({ ...l, name: l.name || p.name, qty: l.qty ?? 1, discount: l.discount ?? 0 }, 'product_id', db, pricedOrder);
+    const priced = field.onchange({ ...l, name: l.name || p.name, qty: l.qty ?? 1, discount: l.discount ?? 0 }, 'product_id', db, pricedOrder);
+    // Choosing the product starts from its own unit; a template unit then converts the price.
+    return uom_id && lineUnitFits(db, l.product_id, uom_id) ? field.onchange({ ...priced, uom_id }, 'uom_id', db, pricedOrder) : priced;
   };
-  const order_line = (t.line_ids ?? []).map(price);
-  return write(db, 'sale.order', orderId, {
-    sale_order_template_id: templateId, pricelist_id: pricedOrder.pricelist_id,
-    order_line, option_ids: optionsFor({ order_line, option_ids: (t.option_ids ?? []).map(price) }),
-    note: t.note ?? '', require_signature: !!t.require_signature, require_payment: !!t.require_payment,
-    prepayment_percent: percent(t), validity_date: addDays(today(), days),
+  const order_line = (template.line_ids ?? []).map((l) => price(order.fields.order_line, l));
+  const optionLines = productLines('Optional Products', 'list_price');
+  return {
+    pricelist_id: pricedOrder.pricelist_id,
+    order_line, option_ids: optionsFor({ order_line, option_ids: (template.option_ids ?? []).map((l) => price(optionLines, l)) }),
+    // A template without terms or validity keeps what the quotation has.
+    ...(String(template.note ?? '').trim() ? { note: template.note } : {}),
+    require_signature: !!template.require_signature, require_payment: !!template.require_payment,
+    prepayment_percent: percent(template), ...(days > 0 ? { validity_date: addDays(today(), days) } : {}),
     signed_by: '', signed_on: null, signature: '', expiry_checked_date: null, expiry_notified_for: null,
+  };
+}
+
+/** Replace quotation lines and options with a template priced for the customer. */
+export function applyTemplate(db, orderId, templateId) {
+  const values = templateValues(db, quotation(db, orderId), templateId);
+  return write(db, 'sale.order', orderId, { sale_order_template_id: templateId, ...values });
+}
+
+// Everything choosing a template can set on a quotation.
+const TEMPLATE_SETS = ['pricelist_id', 'order_line', 'option_ids', 'note', 'require_signature', 'require_payment', 'prepayment_percent', 'validity_date', 'signed_by', 'signed_on', 'signature', 'expiry_checked_date', 'expiry_notified_for'];
+
+/** Make a reusable template from a quotation and link the quotation to it, leaving its own values alone. */
+export function saveAsTemplate(db, orderId) {
+  const r = read(db, 'sale.order', orderId);
+  if (!r || !editable(r)) throw new Error('Only draft or sent quotations can be saved as a template');
+  // Down payments, combo items, re-invoiced expenses and reward discounts belong to this order only.
+  const reusable = (l) => !l.down_payment_key && !l.is_downpayment && !l.combo_parent_key && !l.expense_id
+    && (l.display_type || !['combo', undefined].includes(read(db, 'product', l.product_id)?.type));
+  const toLine = (l) => ({ product_id: l.product_id, uom_id: l.uom_id ?? null, name: l.name ?? '', qty: l.qty, discount: l.discount ?? 0 });
+  const made = create(db, 'sale.order.template', {
+    name: `${t('Template from')} ${r.name}`, company_id: r.company_id ?? 1, number_of_days: 0, note: r.note ?? '',
+    line_ids: (r.order_line ?? []).filter(reusable).map((l) => (l.display_type ? { display_type: l.display_type, name: l.name ?? '' } : toLine(l))),
+    option_ids: (r.option_ids ?? []).filter(reusable).map(toLine),
+    require_signature: !!r.require_signature, require_payment: !!r.require_payment, prepayment_percent: percent(r),
   });
+  // Writing a new template id reloads it, except for the values named in the same write.
+  const stored = made.db.records['sale.order'].find((o) => o.id === orderId);
+  return { id: made.id, db: write(made.db, 'sale.order', orderId, { sale_order_template_id: made.id, ...Object.fromEntries(TEMPLATE_SETS.map((k) => [k, stored[k]])) }) };
 }
 
 /** Add an optional product once, preserving its quoted price and discount. */
@@ -154,19 +205,21 @@ export const quotePlusModels = {
     fields: {
       name: { type: 'char', label: 'Template Name', required: true },
       number_of_days: { type: 'integer', label: 'Validity (days)' },
-      line_ids: templateLines('Lines'), option_ids: templateLines('Optional Products'),
+      company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true },
+      line_ids: templateLines('Lines', { display_type: displayType }), option_ids: templateLines('Optional Products'),
       note: { type: 'text', label: 'Terms and Conditions' },
       ...acceptanceFields,
       mail_template: { type: 'text', label: 'Confirmation Email' },
       active: { type: 'boolean', label: 'Active' },
     },
     defaults: () => ({ number_of_days: 30, line_ids: [], option_ids: [], active: true, require_signature: false, require_payment: false, prepayment_percent: 0 }),
+    createDefaults: (db, vals) => acceptance(settingsFor(db, vals)),
     guard: (db, before, r) => !Number.isInteger(Number(r.number_of_days)) || Number(r.number_of_days) < 0 ? 'Validity must be a non-negative number of days'
       : !Number.isFinite(Number(r.prepayment_percent)) || Number(r.prepayment_percent) < 0 || Number(r.prepayment_percent) > 100 ? 'Prepayment percentage must be between 0 and 100' : null,
-    list: ['name', 'number_of_days', 'require_signature', 'require_payment', 'active'],
+    list: ['name', 'number_of_days', 'require_signature', 'require_payment', 'company_id', 'active'],
     kanban: { title: 'name', lines: ['number_of_days'] },
     form: {
-      title: 'name', groups: [['number_of_days', 'active'], ['require_signature', 'require_payment', 'prepayment_percent']],
+      title: 'name', groups: [['number_of_days', 'company_id', 'active'], ['require_signature', 'require_payment', 'prepayment_percent']],
       tabs: [{ label: 'Lines', fields: ['line_ids'] }, { label: 'Optional Products', fields: ['option_ids'] }, { label: 'Terms', fields: ['note', 'mail_template'] }], chatter: true,
     },
   },
@@ -174,7 +227,8 @@ export const quotePlusModels = {
     ...order,
     fields: {
       ...order.fields,
-      sale_order_template_id: { type: 'many2one', relation: 'sale.order.template', label: 'Quotation Template' },
+      sale_order_template_id: { type: 'many2one', relation: 'sale.order.template', label: 'Quotation Template', domain: (x, r) => x.active !== false && sameCompany(x, r) },
+      order_line: { ...order.fields.order_line, fields: { ...order.fields.order_line.fields, display_type: displayType } },
       // A copy starts with a fresh expiry date and without the customer's acceptance (Odoo copy=False).
       validity_date: { ...order.fields.validity_date, copy: false },
       option_ids: {
@@ -193,8 +247,39 @@ export const quotePlusModels = {
       is_expired: { type: 'boolean', label: 'Expired', compute: (r) => expired(r, r.expiry_checked_date > today() ? r.expiry_checked_date : today()) },
     },
     defaults: (id) => ({ ...order.defaults(id), option_ids: [], require_signature: false, require_payment: false, prepayment_percent: 0 }),
-    guard: (db, before, r, ctx) => order.guard?.(db, before, r, ctx) ?? (!Number.isFinite(Number(r.prepayment_percent ?? 0)) || Number(r.prepayment_percent ?? 0) < 0 || Number(r.prepayment_percent ?? 0) > 100 ? 'Prepayment percentage must be between 0 and 100' : null),
-    onchange: (r, key, db) => ({ ...order.onchange?.(r, key, db), ...(['order_line', 'option_ids'].includes(key) ? { option_ids: optionsFor(r) } : {}) }),
+    // A new quotation takes its company's settings; web shop and marketplace orders are not signed or prepaid online.
+    createDefaults: (db, vals) => {
+      const settings = settingsFor(db, vals);
+      return {
+        ...order.createDefaults?.(db, vals), validity_date: validUntil(settings.validity_days),
+        ...(!vals?.source || vals.source === 'backend' ? acceptance(settings) : {}),
+      };
+    },
+    guard: (db, before, r, ctx) => {
+      const error = order.guard?.(db, before, r, ctx) ?? (!Number.isFinite(Number(r.prepayment_percent ?? 0)) || Number(r.prepayment_percent ?? 0) < 0 || Number(r.prepayment_percent ?? 0) > 100 ? 'Prepayment percentage must be between 0 and 100' : null);
+      if (error) return error;
+      if (before && before.sale_order_template_id === r.sale_order_template_id && before.company_id === r.company_id) return null;
+      const template = r.sale_order_template_id && read(db, 'sale.order.template', r.sale_order_template_id);
+      return template && !sameCompany(template, r) ? 'This quotation template belongs to another company' : null;
+    },
+    onchange: (r, key, db, ctx) => {
+      // Choosing a template loads it, as in Odoo.
+      if (key === 'sale_order_template_id') {
+        return r.sale_order_template_id && editable(r) && ctx?.previous?.sale_order_template_id !== r.sale_order_template_id
+          ? templateValues(db, r, r.sale_order_template_id) : {};
+      }
+      const values = order.onchange?.(r, key, db) ?? {};
+      // Another company brings its own quotation settings to a quotation without a template.
+      if (key === 'company_id' && editable(r) && !r.sale_order_template_id && ctx?.previous && ctx.previous.company_id !== r.company_id) {
+        const settings = companySalesDefaults(db, r.company_id);
+        Object.assign(values, acceptance(settings), { validity_date: validUntil(settings.validity_days) });
+      }
+      // Optional products follow the same customer, company and fiscal position taxes as the order lines.
+      const taxed = ['partner_id', 'company_id', 'fiscal_position_id'].includes(key) && r.option_ids?.length
+        ? order.onchange({ ...r, order_line: r.option_ids }, key, db)?.order_line : undefined;
+      if (taxed || ['order_line', 'option_ids'].includes(key)) values.option_ids = optionsFor({ order_line: values.order_line ?? r.order_line, option_ids: taxed ?? r.option_ids });
+      return values;
+    },
     form: {
       ...order.form,
       groups: [...order.form.groups, ['sale_order_template_id', 'is_expired', 'require_signature', 'require_payment', 'prepayment_percent']],
@@ -202,13 +287,19 @@ export const quotePlusModels = {
       buttons: [...orderButtons,
         // Inputs come from in-app dialogs (wizard) instead of prompt(); run() receives the entered values.
         { label: 'Apply Template', when: editable,
-          wizard: (db, r) => (r.sale_order_template_id ? null : { title: 'Apply Template', fields: [
-            { name: 'template_id', type: 'many2one', relation: 'sale.order.template', label: 'Quotation Template', required: true, domain: (x) => x.active !== false },
+          wizard: (db, r) => ({ title: 'Apply Template', fields: [
+            ...(r.order_line?.length || r.option_ids?.length ? [{ name: 'warning', type: 'alerts', default: [{ code: 'replace', message: 'The template replaces the quotation lines and optional products.' }] }] : []),
+            { name: 'template_id', type: 'many2one', relation: 'sale.order.template', label: 'Quotation Template', required: true, default: r.sale_order_template_id ?? null, domain: (x) => x.active !== false && sameCompany(x, r) },
           ] }),
           run: (db, r, v = {}) => {
-            const id = r.sale_order_template_id ?? v.template_id;
+            const id = v.template_id ?? r.sale_order_template_id;
             if (!id) throw new Error('Choose a quotation template');
             return { db: applyTemplate(db, r.id, Number(id)) };
+          } },
+        { label: 'Save as Template', when: (r) => editable(r) && !!r.order_line?.length,
+          run: (db, r) => {
+            const saved = saveAsTemplate(db, r.id);
+            return { db: saved.db, go: `#/sales/quote-templates/${saved.id}` };
           } },
         { label: 'Add Option', when: editable,
           wizard: (db, r) => ({ title: 'Add Option', fields: [
