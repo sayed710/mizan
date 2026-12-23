@@ -83,22 +83,36 @@ export function refreshProbabilities(db) {
 const matchesTeam = (team, lead) => (!team.country || String(lead.country ?? '').toLowerCase() === team.country.toLowerCase())
   && (!team.tag || (lead.tag_ids ?? []).includes(team.tag));
 
+/** Days a member's capacity covers; each day takes its share of it. */
+const CAPACITY_DAYS = 30;
+// A capacity of 0 takes the member out of rotation (Odoo); a member stored with no capacity at all has no limit.
+const unlimited = (m) => m.capacity == null || m.capacity === '';
+const dailyQuota = (capacity) => Math.max(1, Math.round(capacity / CAPACITY_DAYS)); // small capacities still get leads
+
 /**
- * Assign unassigned open leads matching the team's rules to its members, least loaded first, never above a member's
- * capacity (leads assigned in the last 30 days).
+ * Assign unassigned open leads matching the team's rules to its members, most likely first, to the least loaded member.
+ * A member takes at most a day's share of their capacity per day and never more than the capacity in 30 days.
+ * `force` (the Assign Leads button, as in Odoo) hands out a day's share even if today's was already given.
  */
-export function assignLeads(db, team, at = today()) {
-  const since = addDays(at, -30);
-  const members = (team.member_ids ?? []).filter((m) => m.name);
+export function assignLeads(db, team, at = today(), { force = false } = {}) {
+  const since = addDays(at, -CAPACITY_DAYS);
+  const members = (team.member_ids ?? []).filter((m) => m.name && (unlimited(m) || Number(m.capacity) > 0));
   if (!members.length) return db;
-  const leads = search(db, 'crm.lead').filter((l) => !l.assign_date && !l.user && !isWonLead(db, l) && (!l.team_id || l.team_id === team.id) && matchesTeam(team, l));
-  const load = new Map(members.map((m) => [m.name, search(db, 'crm.lead').filter((l) => l.user === m.name && (l.assign_date ?? '') >= since).length]));
+  const leads = search(db, 'crm.lead')
+    .filter((l) => !l.assign_date && !l.user && !isWonLead(db, l) && (!l.team_id || l.team_id === team.id) && matchesTeam(team, l))
+    .sort((a, b) => (Number(b.probability) || 0) - (Number(a.probability) || 0));
+  // Every lead given in the window counts, also those lost or archived since.
+  const load = new Map(members.map((m) => {
+    const got = (db.records['crm.lead'] ?? []).filter((l) => l.team_id === team.id && l.user === m.name && (l.assign_date ?? '') > since);
+    return [m.name, { month: got.length, day: force ? 0 : got.filter((l) => l.assign_date >= at).length }];
+  }));
+  const hasRoom = (m) => unlimited(m) || (load.get(m.name).month < Number(m.capacity) && load.get(m.name).day < dailyQuota(Number(m.capacity)));
   return leads.reduce((acc, lead) => {
-    const free = members.filter((m) => !(Number(m.capacity) > 0) || load.get(m.name) < Number(m.capacity))
-      .sort((a, b) => load.get(a.name) - load.get(b.name) || a.name.localeCompare(b.name));
-    if (!free.length) return acc;
-    load.set(free[0].name, load.get(free[0].name) + 1);
-    return write(acc, 'crm.lead', lead.id, { team_id: team.id, user: free[0].name, assign_date: at });
+    const [next] = members.filter(hasRoom).sort((a, b) => load.get(a.name).month - load.get(b.name).month || a.name.localeCompare(b.name));
+    if (!next) return acc;
+    const { month, day } = load.get(next.name);
+    load.set(next.name, { month: month + 1, day: day + 1 });
+    return write(acc, 'crm.lead', lead.id, { team_id: team.id, user: next.name, assign_date: at });
   }, db);
 }
 
@@ -119,7 +133,7 @@ export const crmTeamModels = {
       tag: { type: 'char', label: 'Tag Rule' },
       member_ids: {
         type: 'one2many', label: 'Members',
-        fields: { name: { type: 'char', label: 'Salesperson' }, capacity: { type: 'integer', label: 'Leads per 30 days (0 = unlimited)' } },
+        fields: { name: { type: 'char', label: 'Salesperson' }, capacity: { type: 'integer', label: 'Leads per 30 days (0 = out of rotation)' } },
         newLine: () => ({ name: '', capacity: 30 }),
       },
       active: { type: 'boolean', label: 'Active' },
@@ -129,7 +143,7 @@ export const crmTeamModels = {
     list: ['sequence', 'name', 'leader', 'auto_assign'],
     form: {
       title: 'name',
-      buttons: [{ label: 'Assign Leads', primary: true, run: (db, r) => ({ db: assignLeads(db, r) }) }],
+      buttons: [{ label: 'Assign Leads', primary: true, run: (db, r) => ({ db: assignLeads(db, r, today(), { force: true }) }) }],
       groups: [['leader', 'alias_email', 'sequence'], ['auto_assign', 'country', 'tag', 'active']],
       tabs: [{ label: 'Members', fields: ['member_ids'] }],
       smart: [{ label: 'Pipeline', model: 'crm.lead', field: 'team_id', target: 'crm/pipeline' }],

@@ -2,7 +2,7 @@ import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, search, write } from './orm.js';
-import { MIN_TAG_LEADS, predictiveProbability, refreshProbabilities } from './models/crmteams.js';
+import { MIN_TAG_LEADS, assignLeads, predictiveProbability, refreshProbabilities } from './models/crmteams.js';
 import { seed } from './seed.js';
 
 const NEW = 1;
@@ -65,4 +65,50 @@ test('lifecycle: open, lost, restored and won leads are rescored from the record
   db = write(db, 'crm.lead', made.id, { stage_id: WON });
   assert.equal(predictiveProbability(db, read(db, 'crm.lead', made.id)), 100);
   assert.equal(search(refreshProbabilities(db), 'crm.lead').find((l) => l.id === made.id).automated_probability, open);
+});
+
+const addTeam = (db, vals) => create(db, 'crm.team', { name: 'T', ...vals });
+const run = (db, id, at, opts) => assignLeads(db, read(db, 'crm.team', id), at, opts);
+const given = (db, name) => db.records['crm.lead'].filter((l) => l.user === name).length;
+
+test('capacity 0 is out of rotation, a member stored with none has no limit', () => {
+  const team = addTeam(addLeads(noLeads(), 4, { type: 'lead' }), { member_ids: [{ name: 'Off', capacity: 0 }, { name: 'Free' }] });
+  const db = run(team.db, team.id, '2026-06-01');
+  assert.equal(given(db, 'Off'), 0);
+  assert.equal(given(db, 'Free'), 4);
+  const off = addTeam(addLeads(noLeads(), 2, { type: 'lead' }), { member_ids: [{ name: 'Off', capacity: 0 }] });
+  assert.strictEqual(run(off.db, off.id, '2026-06-01'), off.db);
+});
+
+test('the monthly capacity is spread over days; the button hands out another day share', () => {
+  const team = addTeam(addLeads(noLeads(), 20, { type: 'lead' }), { member_ids: [{ name: 'A', capacity: 90 }] });
+  let db = run(team.db, team.id, '2026-06-01');
+  assert.equal(given(db, 'A'), 3);
+  assert.strictEqual(run(db, team.id, '2026-06-01'), db, 'the scheduler gives nothing more the same day');
+  assert.equal(given(run(db, team.id, '2026-06-01', { force: true }), 'A'), 6);
+  db = run(db, team.id, '2026-06-02');
+  assert.equal(given(db, 'A'), 6);
+});
+
+test('lifecycle: a small capacity gives one a day, stops at the month and frees up 30 days later', () => {
+  const team = addTeam(addLeads(noLeads(), 6, { type: 'lead' }), { member_ids: [{ name: 'A', capacity: 2 }] });
+  let db = run(team.db, team.id, '2026-06-01');
+  assert.equal(given(db, 'A'), 1);
+  db = run(db, team.id, '2026-06-02');
+  const first = db.records['crm.lead'].find((l) => l.user === 'A');
+  db = write(db, 'crm.lead', first.id, lost); // a lost lead still counts against the month
+  db = run(db, team.id, '2026-06-03', { force: true });
+  assert.equal(given(db, 'A'), 2);
+  assert.equal(given(run(db, team.id, '2026-07-01'), 'A'), 3, 'June 1 has left the window');
+});
+
+test('closed, archived and assigned leads are skipped and the most likely go first', () => {
+  let db = addLeads(noLeads(), 1, { name: 'won', stage_id: WON });
+  db = addLeads(db, 1, { name: 'archived', active: false });
+  db = addLeads(db, 1, { name: 'owned', user: 'Someone' });
+  db = addLeads(db, 1, { name: 'cold', probability: 5 });
+  db = addLeads(db, 1, { name: 'hot', probability: 80 });
+  const team = addTeam(db, { member_ids: [{ name: 'A', capacity: 30 }] });
+  const done = run(team.db, team.id, '2026-06-01');
+  assert.deepEqual(done.records['crm.lead'].filter((l) => l.user === 'A').map((l) => l.name), ['hot']);
 });

@@ -29,7 +29,7 @@ test('assignment follows team rules and member capacity, least loaded first', ()
   let db = seed();
   for (let i = 0; i < 5; i += 1) db = create(db, 'crm.lead', { name: `Lead ${i}`, country: 'Egypt', type: 'lead', user: '' }).db;
   db = create(db, 'crm.lead', { name: 'Dubai lead', country: 'UAE', type: 'lead', user: '' }).db;
-  const team = create(db, 'crm.team', { name: 'Egypt', auto_assign: true, country: 'Egypt', member_ids: [{ name: 'A', capacity: 2 }, { name: 'B', capacity: 2 }] });
+  const team = create(db, 'crm.team', { name: 'Egypt', auto_assign: true, country: 'Egypt', member_ids: [{ name: 'A', capacity: 60 }, { name: 'B', capacity: 60 }] });
   const done = assignLeads(team.db, read(team.db, 'crm.team', team.id), '2026-06-01');
   const mine = search(done, 'crm.lead').filter((l) => l.team_id === team.id);
   assert.equal(mine.length, 4);
