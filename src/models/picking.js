@@ -14,7 +14,7 @@ import {
   prepareValidationPackageData, validatePackagesBeforeMove,
 } from './package-ops.js';
 import { lineOwner, sameOwner } from './consignment.js';
-import { pendingSource } from './allocation.js';
+import { pendingSource } from './allocation-source.js';
 
 const EPS = 1e-8;
 const entered = (l) => l.quantity != null && l.quantity !== '';
@@ -603,7 +603,6 @@ export function reservePicking(db, picking) {
 export function shouldAutoReserve(db, picking, at = today()) {
   if (!['outgoing', 'internal'].includes(picking.picking_type)) return true;
   if (awaitsStep(db, picking)) return false;
-  if (!(picking.move_ids ?? []).some((l) => isGoods(db, l) && (Number(l.qty) || 0) > EPS && heldQty(picking, l) < (Number(l.qty) || 0) - EPS && !pendingSource(db, l))) return false;
   const type = effectivePickingType(db, picking);
   const method = type?.reservation_method ?? 'at_confirm';
   if (method === 'at_confirm') return true;

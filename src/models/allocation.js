@@ -1,5 +1,6 @@
 // Allocation Report (Odoo 20 Reception Report): link waiting deliveries/internal transfers to incoming/internal transfers.
 import { read, write } from '../orm.js';
+import { ACTIVE, pendingSource } from './allocation-source.js';
 import { childLocationIds } from './location-strategy.js';
 import { applyPackageReservation, isReusablePackage } from './package-ops.js';
 import {
@@ -13,34 +14,12 @@ import {
 import { stockUomId, uomForLegacy } from './uom.js';
 
 const EPS = 1e-8;
-const ACTIVE = ['draft', 'waiting', 'ready'];
 const OPEN = ['waiting', 'ready'];
 const RESERVING = ['outgoing', 'internal'];
 const SOURCES = ['incoming', 'internal'];
 const MAX_NEEDS = 80;
 
 const waitsPredecessor = (db, p) => p.move_orig_picking_id != null && read(db, 'stock.picking', p.move_orig_picking_id)?.state !== 'done';
-
-/** Open transfer that will still bring the goods for `line` (following backorders of `allocated_from`), or null. */
-export function pendingSource(db, line) {
-  if (!line?.allocated_from) return null;
-  const queue = [line.allocated_from];
-  const seen = new Set();
-  const all = db?.records?.['stock.picking'] ?? [];
-  while (queue.length) {
-    const id = queue.shift();
-    if (id == null || seen.has(id)) continue;
-    seen.add(id);
-    const p = read(db, 'stock.picking', id);
-    if (!p || p.state === 'cancel') continue;
-    if (ACTIVE.includes(p.state)) {
-      const hasProd = (p.move_ids ?? []).some((m) => m.product_id === line.product_id && (Number(m.qty) || 0) > EPS);
-      return hasProd ? p : null;
-    }
-    for (const c of all.filter((x) => x.backorder_id === p.id).sort((a, b) => a.id - b.id)) queue.push(c.id);
-  }
-  return null;
-}
 
 /** Ancestor ids in `picking`'s backorder chain, including `picking.id` itself. */
 function ancestorIds(db, picking) {
@@ -82,6 +61,19 @@ export function sourceProductQty(picking, productId) {
   if (!picking || picking.state === 'cancel' || picking.state === 'draft') return 0;
   return (picking.move_ids ?? []).filter((l) => l.product_id === productId)
     .reduce((sum, l) => sum + (picking.state === 'done' ? doneQty(l) : (Number(l.qty) || 0)), 0);
+}
+
+/** Quantity of `productId` on deliveries linked to `sourceIds`; what was already shipped keeps its share. */
+function linkedQty(db, productId, sourceIds, pickings = db.records['stock.picking'] ?? []) {
+  return pickings.filter((p) => p.state !== 'cancel').reduce((sum, p) => sum + (p.move_ids ?? [])
+    .filter((l) => l.product_id === productId && sourceIds.has(l.allocated_from))
+    .reduce((x, l) => x + (p.state === 'done' ? doneQty(l) : Number(l.qty) || 0), 0), 0);
+}
+
+/** What the source's whole backorder chain brings of `productId`, less what is linked to it. */
+function chainRoom(db, source, productId) {
+  const chain = backorderChain(db, source);
+  return chain.reduce((sum, p) => sum + sourceProductQty(p, productId), 0) - linkedQty(db, productId, new Set(chain.map((p) => p.id)));
 }
 
 function warehouseOfSource(db, src) {
@@ -178,13 +170,15 @@ export function allocationReport(db, ids) {
       if (l.product_id && !seenProds.includes(l.product_id) && isGoods(db, l)) seenProds.push(l.product_id);
     }
   }
+  const sourceIds = new Set(sources.map((s) => s.id));
+  const shippedPickings = (db.records['stock.picking'] ?? []).filter((p) => p.state === 'done');
   const products = seenProds.map((prodId) => {
     const product = read(db, 'product', prodId);
     const uomId = stockUomId(db, product);
     const uomName = (uomId ? read(db, 'uom.uom', uomId)?.name : uomForLegacy(db, product?.uom || 'unit')?.name) ?? product?.uom ?? '';
     const total = sources.reduce((sum, s) => sum + sourceProductQty(s, prodId), 0);
     const allNeeds = productNeeds(db, sources, prodId, allDone);
-    const assigned = allNeeds.reduce((sum, n) => sum + n.assigned, 0);
+    const assigned = allNeeds.reduce((sum, n) => sum + n.assigned, 0) + linkedQty(db, prodId, sourceIds, shippedPickings);
     const free = Math.max(0, total - assigned);
     let rem = free;
     const needs = allNeeds.slice(0, MAX_NEEDS).map((n) => {
@@ -334,7 +328,8 @@ function splitLineForShares(db, out, line, shares, allDone, anyHeld) {
   if (avail <= EPS || !shares.length) return [line];
   const result = [];
   if (!allDone && held > EPS) result.push(withHeld(db, { ...line, qty: held }, held));
-  const cleanBase = allDone ? line : releasedLine(releasePlaces([line])[0]);
+  // A part of a line is counted in the stock unit, as in Odoo: a third of a pack reads badly.
+  const cleanBase = { ...(allDone ? line : releasedLine(releasePlaces([line])[0])), ...(line.unit_id && shares[0].take < avail - EPS ? { unit_id: null } : {}) };
   const unheld = (l) => (anyHeld ? { ...l, quantity: 0, auto_qty: 0 } : l);
   let left = avail;
   while (left > EPS && shares.length) {
@@ -538,6 +533,53 @@ export function handoffAllocatedToSteps(db, validatedPicking, stepIds = [], { re
   return next;
 }
 
+/** Takes the link off up to `amount` of the unreserved quantity of the lines that match; a line keeps the rest of its link. */
+function unlinkUpTo(picking, lines, amount, matches) {
+  let left = amount;
+  const out = lines.flatMap((l) => {
+    const take = left > EPS && matches(l) ? Math.min(left, Math.max(0, (Number(l.qty) || 0) - heldQty(picking, l))) : 0;
+    if (take <= EPS) return [l];
+    left -= take;
+    const { allocated_from: _af, ...bare } = l;
+    if (take >= (Number(l.qty) || 0) - EPS) return [bare];
+    return [{ ...l, qty: (Number(l.qty) || 0) - take }, { ...releasedLine(bare), qty: take }];
+  });
+  return { lines: out, left };
+}
+
+const linkKey = (l) => `${l.product_id}|${l.allocated_from}`;
+/** Linked quantity per product and source on some lines. */
+function linkTotals(lines) {
+  const totals = new Map();
+  for (const l of lines ?? []) {
+    if (l?.allocated_from != null && Number(l.qty) > EPS) totals.set(linkKey(l), (totals.get(linkKey(l)) ?? 0) + Number(l.qty));
+  }
+  return totals;
+}
+
+/**
+ * Someone may ask for more on a delivery that is allocated: what its source cannot bring becomes an ordinary part, and a
+ * link that has nothing left to wait for is dropped.
+ */
+export function withinSource(db, vals, before) {
+  const was = linkTotals(before?.move_ids);
+  if (!vals.move_ids || !was.size) return vals;
+  let move_ids = vals.move_ids;
+  for (const [key, qty] of linkTotals(move_ids)) {
+    const raise = was.has(key) ? qty - was.get(key) : 0;
+    if (raise <= EPS) continue;
+    const [productId, sourceId] = key.split('|').map(Number);
+    const matches = (l) => linkKey(l) === key;
+    if (!pendingSource(db, move_ids.find(matches))) {
+      move_ids = move_ids.map((l) => { if (!matches(l)) return l; const { allocated_from: _af, ...bare } = l; return bare; });
+      continue;
+    }
+    const excess = raise - Math.max(0, chainRoom(db, read(db, 'stock.picking', sourceId), productId));
+    if (excess > EPS) move_ids = unlinkUpTo(before, move_ids, excess, matches).lines;
+  }
+  return move_ids === vals.move_ids ? vals : { ...vals, move_ids };
+}
+
 /** Trim excess allocations when a source transfer is cancelled or its quantities are lowered, without throwing. */
 export function trimExcessAllocations(db, source) {
   if (!source?.id || source.state === 'done' || !SOURCES.includes(source.picking_type)) return db;
@@ -549,6 +591,7 @@ export function trimExcessAllocations(db, source) {
   const openOut = () => (next.records['stock.picking'] ?? [])
     .filter((p) => ACTIVE.includes(p.state) && (p.company_id ?? 1) === company && RESERVING.includes(p.picking_type)
       && (p.move_ids ?? []).some((l) => chainIds.has(l.allocated_from)));
+  if (!openOut().length) return db;
   if (source.state === 'cancel') {
     for (const p of openOut()) next = clearUnmetAllocations(next, p, chainIds);
     return next;
@@ -557,22 +600,12 @@ export function trimExcessAllocations(db, source) {
     const cap = chain.reduce((sum, s) => sum + sourceProductQty(s, prodId), 0);
     const holders = openOut().sort((a, b) => (Number(a.priority) || 0) - (Number(b.priority) || 0)
       || (b.scheduled_date || '9999-12-31').localeCompare(a.scheduled_date || '9999-12-31') || b.id - a.id);
-    const total = holders.reduce((s, p) => s + (p.move_ids ?? []).filter((l) => l.product_id === prodId && chainIds.has(l.allocated_from))
-      .reduce((x, l) => x + (Number(l.qty) || 0), 0), 0);
-    let excess = total - cap;
+    let excess = linkedQty(next, prodId, chainIds) - cap;
     for (const p of holders) {
       if (excess <= EPS) break;
-      const move_ids = (p.move_ids ?? []).flatMap((l) => {
-        if (excess <= EPS || l.product_id !== prodId || !chainIds.has(l.allocated_from)) return [l];
-        const unreserved = Math.max(0, (Number(l.qty) || 0) - heldQty(p, l));
-        if (unreserved <= EPS) return [l];
-        const trim = Math.min(unreserved, excess);
-        excess -= trim;
-        const { allocated_from: _af, ...bare } = l;
-        if (trim >= (Number(l.qty) || 0) - EPS) return [bare];
-        return [{ ...l, qty: (Number(l.qty) || 0) - trim }, { ...releasedLine(bare), qty: trim }];
-      });
-      next = write(next, 'stock.picking', p.id, { move_ids: joinHeld(move_ids) });
+      const { lines, left } = unlinkUpTo(p, p.move_ids ?? [], excess, (l) => l.product_id === prodId && chainIds.has(l.allocated_from));
+      if (left < excess) next = write(next, 'stock.picking', p.id, { move_ids: joinHeld(lines) });
+      excess = left;
     }
   }
   return next;
@@ -581,24 +614,16 @@ export function trimExcessAllocations(db, source) {
 /** Guard on `stock.picking`: verify new or increased `allocated_from` links from stored records alone. */
 export function allocationGuard(db, before, r) {
   if (r.state === 'cancel' && before?.state !== 'cancel') return null;
-  const afterTotals = new Map();
-  for (const l of r.move_ids ?? []) {
-    if (l?.allocated_from == null || !((Number(l.qty) || 0) > EPS)) continue;
-    const key = `${l.product_id}|${l.allocated_from}`;
-    afterTotals.set(key, (afterTotals.get(key) ?? 0) + (Number(l.qty) || 0));
-  }
+  const afterTotals = linkTotals(r.move_ids);
   if (!afterTotals.size) return null;
-  const beforeTotals = new Map();
-  for (const l of before?.move_ids ?? []) {
-    if (l?.allocated_from == null || !((Number(l.qty) || 0) > EPS)) continue;
-    const key = `${l.product_id}|${l.allocated_from}`;
-    beforeTotals.set(key, (beforeTotals.get(key) ?? 0) + (Number(l.qty) || 0));
-  }
+  const beforeTotals = linkTotals(before?.move_ids);
+  // Some callers check before the record is stored: its own lines count as they will be.
+  const others = (db.records['stock.picking'] ?? []).filter((p) => p.id !== r.id);
+  const seen = { ...db, records: { ...db.records, 'stock.picking': [...others, r] } };
   for (const [key, afterQty] of afterTotals) {
     const prevQty = beforeTotals.get(key) ?? 0;
     if (before && prevQty > EPS && afterQty <= prevQty + EPS) continue;
-    const [prodStr, srcStr] = key.split('|');
-    const prodId = Number(prodStr), srcId = Number(srcStr);
+    const [prodId, srcId] = key.split('|').map(Number);
     if (!RESERVING.includes(r.picking_type)) return 'Only outgoing or internal transfers can be allocated from another transfer';
     if (srcId === r.id) return 'A transfer cannot be allocated from itself';
     const src = read(db, 'stock.picking', srcId);
@@ -606,17 +631,10 @@ export function allocationGuard(db, before, r) {
     if ((src.company_id ?? 1) !== (r.company_id ?? 1)) return 'The allocated source transfer must belong to the same company';
     if (!SOURCES.includes(src.picking_type)) return 'Goods can only be allocated from an incoming or internal transfer';
     if (src.state === 'cancel') return 'Goods cannot be allocated from a cancelled transfer';
-    const chain = backorderChain(db, src);
-    if (!chain.some((p) => (p.move_ids ?? []).some((l) => l.product_id === prodId && (Number(l.qty) || 0) > EPS))) {
+    if (!backorderChain(db, src).some((p) => (p.move_ids ?? []).some((l) => l.product_id === prodId && (Number(l.qty) || 0) > EPS))) {
       return 'The source transfer does not have this product';
     }
-    const chainIds = new Set(chain.map((p) => p.id));
-    const capacity = chain.reduce((sum, p) => sum + sourceProductQty(p, prodId), 0);
-    const allocated = (db.records['stock.picking'] ?? [])
-      .filter((p) => ACTIVE.includes(p.state) && (p.company_id ?? 1) === (r.company_id ?? 1))
-      .reduce((sum, p) => sum + (p.move_ids ?? []).filter((l) => l.product_id === prodId && chainIds.has(l.allocated_from))
-        .reduce((s, l) => s + (Number(l.qty) || 0), 0), 0);
-    if (allocated > capacity + EPS) return 'Allocated quantity exceeds the available quantity on the source transfer';
+    if (chainRoom(seen, src, prodId) < -EPS) return 'Allocated quantity exceeds the available quantity on the source transfer';
   }
   return null;
 }
@@ -633,6 +651,10 @@ export function extendPickingForAllocation(base) {
   const nextButtons = printAt >= 0 ? [...buttons.slice(0, printAt), allocBtn, ...buttons.slice(printAt)] : [...buttons, allocBtn];
   return {
     ...base,
+    prepareWrite: (db, vals, before) => {
+      const prepared = base.prepareWrite?.(db, vals, before) ?? { db, vals };
+      return { ...prepared, vals: withinSource(prepared.db, prepared.vals, before) };
+    },
     guard: (db, before, r, ctx, vals) => base.guard?.(db, before, r, ctx, vals) ?? allocationGuard(db, before, r),
     onWrite: (db, after, before, vals) => {
       const next = base.onWrite?.(db, after, before, vals) ?? db;

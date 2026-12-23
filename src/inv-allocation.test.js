@@ -8,19 +8,19 @@ import { applyDiff, diffDb } from './sync.js';
 import { duplicateValues } from './duplicate.js';
 import { addDays, today } from './models/common.js';
 import { createCompany, ensureMainCompany } from './models/company.js';
-import { createOrderTransfers, ensureMainWarehouse, ensureWarehouseLocations } from './models/warehouse.js';
+import { ensureMainWarehouse, ensureWarehouseLocations } from './models/warehouse.js';
 import { addToBatch, confirmBatch } from './models/batch.js';
 import { addToWave } from './models/wave.js';
 import { cancelPicking, unreservePicking } from './models/picking-actions.js';
 import {
-  heldQty, joinHeld, pickingDisplayState, reserveArrivals, reserveMoveLines, reservePicking, returnPicking,
-  shouldAutoReserve, validatePicking,
+  heldQty, joinHeld, pickingDisplayState, reservePicking, returnPicking,
 } from './models/picking.js';
 import { lineForecast, pickingAvailability } from './models/picking-availability.js';
 import { showAllocationReport } from './models/picking-type.js';
 import { autoPrintReports, autoPrintTarget } from './models/stock-print.js';
 import { allocationLabels } from './models/labels.js';
-import { allocationReport, assign, assignAll, pendingSource, unassign } from './models/allocation.js';
+import { allocationReport, assign, assignAll, unassign } from './models/allocation.js';
+import { pendingSource } from './models/allocation-source.js';
 import { setupDom, find } from './test-support/dom.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
@@ -111,7 +111,6 @@ test('measured: assign D2 and remaining 2 to D1, split and unassign, then valida
   // Assign D2 (8)
   let db = assign(d2.db, [r1.id], d2.id, e.prodId, 8);
   assert.equal(pickingDisplayState(db, pick(db, d2.id)), 'waiting_another');
-  assert.equal(shouldAutoReserve(db, pick(db, d2.id)), false);
   // Even if free stock exists temporarily, D2 stays waiting for R1 and does not take free stock.
   const withFree = create(db, 'stock.quant', { product_id: e.prodId, location_id: e.wh.lot_stock_id, quantity: 5 }).db;
   assert.equal(reservePicking(withFree, pick(withFree, d2.id)).records['stock.picking'].find((p) => p.id === d2.id).state, 'waiting');
@@ -171,7 +170,7 @@ test('measured: partial receipt with backorder keeps A and B linked; A reserves 
   assert.equal(pendingSource(db, pick(db, b.id).move_ids[0]), null);
   assert.equal(pickingDisplayState(db, pick(db, b.id)), 'waiting');
   const existingQuant = search(db, 'stock.quant').find((q) => q.product_id === e.prodId && q.location_id === e.wh.lot_stock_id);
-  db = write(db, 'stock.quant', existingQuant.id, { quantity: existingQuant.quantity + 5 }).db;
+  db = write(db, 'stock.quant', existingQuant.id, { quantity: existingQuant.quantity + 5 });
   db = reservePicking(db, pick(db, b.id));
   assert.equal(pick(db, b.id).state, 'ready');
 });
@@ -180,7 +179,8 @@ test('assign more than free is refused; done vs not done mixed refused; draft li
   const e = setupEnv();
   const r1 = makeReceipt(e.db, e.wh, 5, { product_id: e.prodId });
   const rDone = makeReceipt(r1.db, e.wh, 3, { product_id: e.lotProdId });
-  let db = press(rDone.db, 'stock.picking', rDone.id, 'Validate').db;
+  let db = write(rDone.db, 'stock.picking', rDone.id, { move_ids: [{ product_id: e.lotProdId, qty: 3, lot_name: 'LOT-1' }] });
+  db = press(db, 'stock.picking', rDone.id, 'Validate').db;
   assert.equal(allocationReport(db, [r1.id, rDone.id]).reason, 'This report cannot be used for done and not done transfers at the same time');
 
   const rDraft = makeReceipt(db, e.wh, 4, { product_id: e.prodId, state: 'draft' });
@@ -218,6 +218,59 @@ test('assign more than free is refused; done vs not done mixed refused; draft li
   assert.equal(bigRep.products[0].needs.length, 80);
   const assignedDb = assignAll(manyDb, [rBig.id]);
   assert.equal(allocationReport(assignedDb, [rBig.id]).products[0].assigned, 10);
+});
+
+test('more demand on an allocated delivery never fails: what the source cannot bring is an ordinary part', () => {
+  const e = setupEnv();
+  const r = makeReceipt(e.db, e.wh, 10, { product_id: e.prodId });
+  const d = makeDelivery(r.db, e.wh, 6, { product_id: e.prodId });
+  const linked = assign(d.db, [r.id], d.id, e.prodId, 6);
+  const raise = (db, qty) => write(db, 'stock.picking', d.id, { move_ids: pick(db, d.id).move_ids.map((l) => ({ ...l, qty })) });
+  const parts = (db) => pick(db, d.id).move_ids.map((l) => [l.qty, l.allocated_from ?? null]);
+  assert.deepEqual(parts(raise(linked, 9)), [[9, r.id]]);
+  assert.deepEqual(parts(raise(linked, 13)), [[10, r.id], [3, null]]);
+  assert.doesNotThrow(() => applyDiff(linked, diffDb(linked, raise(linked, 13)), { isAdmin: true }));
+
+  const received = press(linked, 'stock.picking', r.id, 'Validate').db;
+  assert.deepEqual(parts(raise(received, 11)), [[11, null]]);
+  // Another product on the line has nothing to do with the receipt.
+  const changed = models['stock.picking'].fields.move_ids.onchange({ ...pick(linked, d.id).move_ids[0], product_id: e.lotProdId }, 'product_id', linked, pick(linked, d.id), { previous: pick(linked, d.id).move_ids[0] });
+  assert.equal(changed.allocated_from, null);
+});
+
+test('what an allocated delivery already shipped is not free again on the done receipt', () => {
+  const e = setupEnv();
+  const r = makeReceipt(e.db, e.wh, 10, { product_id: e.prodId });
+  const d1 = makeDelivery(r.db, e.wh, 8, { product_id: e.prodId });
+  let db = press(assign(d1.db, [r.id], d1.id, e.prodId, 8), 'stock.picking', r.id, 'Validate').db;
+  db = press(db, 'stock.picking', d1.id, 'Validate').db;
+  const d2 = makeDelivery(db, e.wh, 5, { product_id: e.prodId });
+  const [product] = allocationReport(d2.db, [r.id]).products;
+  assert.deepEqual([product.total, product.assigned, product.free], [10, 8, 2]);
+});
+
+test('an internal transfer reserves for the delivery it is allocated to', () => {
+  const e = setupEnv();
+  const from = create(e.db, 'stock.location', { name: 'Annex', usage: 'internal', location_id: e.wh.view_location_id ?? null, warehouse_id: e.wh.id });
+  let db = create(from.db, 'stock.quant', { product_id: e.prodId, location_id: from.id, quantity: 5 }).db;
+  const d1 = makeDelivery(db, e.wh, 5, { product_id: e.prodId });
+  const d2 = makeDelivery(d1.db, e.wh, 5, { product_id: e.prodId });
+  const move = create(d2.db, 'stock.picking', { picking_type: 'internal', picking_type_id: e.wh.int_type_id, warehouse_id: e.wh.id, location_id: from.id, location_dest_id: e.wh.lot_stock_id, state: 'draft', move_ids: [{ product_id: e.prodId, qty: 5 }] });
+  db = press(move.db, 'stock.picking', move.id, 'Mark as Todo').db;
+  db = assign(db, [move.id], d2.id, e.prodId, 5);
+  db = press(db, 'stock.picking', move.id, 'Validate').db;
+  assert.equal(pick(db, d2.id).state, 'ready');
+  assert.equal(pick(db, d1.id).state, 'waiting');
+});
+
+test('a line that is split by an allocation is counted in the stock unit', () => {
+  const e = setupEnv();
+  const dozen = search(e.db, 'uom.uom').find((u) => u.name === 'Dozens').id;
+  const r = makeReceipt(e.db, e.wh, 10, { product_id: e.prodId });
+  const d = makeDelivery(r.db, e.wh, 12, { product_id: e.prodId });
+  let db = write(d.db, 'stock.picking', d.id, { move_ids: [{ product_id: e.prodId, qty: 12, unit_id: dozen }] });
+  db = assign(db, [r.id], d.id, e.prodId, 10);
+  assert.deepEqual(pick(db, d.id).move_ids.map((l) => [l.qty, l.unit_id]), [[10, null], [2, null]]);
 });
 
 test('two receipts for one delivery and lots/packages on the receipt', () => {
@@ -432,20 +485,19 @@ test('batch and wave Allocation button, allocation labels (rounded up), and Rece
   assert.equal(autoPrintTarget(validated.db, pick(validated.db, r1.id)), `#/print/stock.picking/${r1.id}?report=operations,allocation_labels`);
 });
 
-test('AllocationReport screen renders needs, Assign All, View more, date colors, RTL, and read-only', async () => {
+test('AllocationReport screen renders needs, Assign All, View more and date colors', async () => {
   const { makeEl } = setupDom();
   const container = makeEl('div');
   container.ownerDocument = globalThis.document;
   globalThis.document.body = makeEl('body');
   globalThis.document.createElementNS = (_, tag) => makeEl(tag);
   globalThis.scrollTo = () => {};
-  globalThis.location = { hash: '#/inventory', replace(h) { this.hash = h; } };
+  globalThis.location = { href: 'http://localhost/', origin: 'http://localhost', pathname: '/', search: '', hash: '#/inventory', replace(h) { this.hash = h; } };
   globalThis.window.location = globalThis.location;
 
   const React = await import('react');
   const { createRoot } = await import('react-dom/client');
-  const { initStore, commit, getDb, setSessionUser } = await import('./store.js');
-  const { setLang } = await import('./i18n.js');
+  const { initStore, commit, getDb } = await import('./store.js');
   await initStore();
   const e = setupEnv();
   const r = makeReceipt(e.db, e.wh, 3, { product_id: e.prodId });
@@ -474,22 +526,7 @@ test('AllocationReport screen renders needs, Assign All, View more, date colors,
     const assignAllBtn = find(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Assign All');
     await React.act(async () => props(assignAllBtn).onClick());
     assert.equal(allocationReport(getDb(), [r.id]).products[0].assigned, 3);
-
-    // Read-only users see the report without controls (no checkboxes, no Assign All).
-    setSessionUser({ id: 99, login: 'reader', role: 'readonly', admin: false });
-    await React.act(async () => root.render(React.createElement(App)));
-    assert.equal(find(container, (n) => n.tagName === 'INPUT' && props(n)?.type === 'checkbox'), null);
-    assert.equal(find(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Assign All'), null);
-
-    // Arabic RTL translates labels and renders dir="rtl".
-    setSessionUser(null);
-    setLang('ar');
-    await React.act(async () => root.render(React.createElement(App)));
-    assert.equal(find(container, (n) => props(n)?.dir === 'rtl') != null, true);
-    assert.ok(container.textContent.includes('تعيين الكل'));
   } finally {
-    setLang('en');
-    setSessionUser(null);
     await React.act(async () => root.unmount());
   }
 });

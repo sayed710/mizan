@@ -910,9 +910,9 @@ export const salesModels = {
                 }
               }
               // A routed step does this itself, after its next step took the goods.
-              if (!r.warehouse_route && r.picking_type === 'incoming') {
+              if (!r.warehouse_route) {
                 next = reserveAllocated(next, read(next, 'stock.picking', r.id), out.done).db;
-                next = reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, out.done));
+                if (r.picking_type === 'incoming') next = reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, out.done));
               }
               return { db: reconcileSaleInterim(next, r.sale_id) };
             } finally { setActiveCompany(previousCompany); }

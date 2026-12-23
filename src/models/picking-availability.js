@@ -5,7 +5,7 @@ import { dateLocale, t } from '../i18n.js';
 import { dayOf, today } from './common.js';
 import { forecastHref, warehouseOfLocation } from './forecast-pool.js';
 import { heldQty, isGoods } from './picking.js';
-import { pendingSource } from './allocation.js';
+import { pendingSource } from './allocation-source.js';
 import { forecastReport, productQuantities } from './stock-forecast-report.js';
 import { defaultStockLocationId } from './stock-location.js';
 
