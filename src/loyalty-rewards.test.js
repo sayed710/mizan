@@ -293,3 +293,32 @@ test('POS: codes follow the company of the bill, and points count only for their
   assert.equal(spend(earning.id), 'Insufficient loyalty points');
   assert.equal(spend(other.id), null);
 });
+
+test('server: a confirmed order keeps its codes and rewards rest on its goods; deliveries and a cancel pass', () => {
+  const gifts = program(seed(), { program_type: 'gift_card' });
+  const gift = card(gifts.db, gifts.id, 'GIFT150', 150);
+  const ten = promo(gift.db, 'Ten', { discount: 10 });
+  const made = order(ten.db, [line(100)]);
+  const client = press(press(press(made.db, 'Promotions', made.id), 'Apply Coupon', made.id, 'GIFT150'), 'Confirm', made.id);
+  const more = (o) => ({ ...o, loyalty_uses: o.loyalty_uses.map((u) => (u.cardCode ? { ...u, consumed_points: 1000 } : u)) });
+  assert.throws(() => forge(made.db, client, more), /does not match the codes/);
+
+  const server = sync(made.db, client);
+  const edit = (change) => write(server, 'sale.order', made.id, change(read(server, 'sale.order', made.id)));
+  assert.throws(() => sync(server, edit(more)), /does not match the codes/);
+  assert.throws(() => sync(server, edit((o) => ({ order_line: o.order_line.map((l) => (l.is_reward ? l : { ...l, price_unit: 10 })) }))), /does not match the codes/);
+  const delivery = server.records['stock.picking'].find((p) => p.sale_id === made.id);
+  const delivered = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(server, delivery).db;
+  assert.equal(read(delivered, 'sale.order', made.id).order_line[0].qty_delivered, 1);
+  assert.doesNotThrow(() => sync(server, delivered));
+  assert.doesNotThrow(() => sync(server, press(server, 'Create Invoice', made.id)));
+  const cancelled = sync(server, cancelOrder(server, 'sale.order', read(server, 'sale.order', made.id)));
+  assert.equal(read(cancelled, 'loyalty.card', gift.id).points, 150);
+});
+
+test('POS: a dated bill keeps the promotion that ran on its date', () => {
+  const past = promo(seed(), 'Then', { discount: 10 }, { date_from: '2020-01-01', date_to: '2020-01-31' });
+  const config = create(past.db, 'pos.config', { name: 'Shop', loyalty_enabled: true });
+  const bill = create(config.db, 'pos.order', { config_id: config.id, date_order: '2020-01-15', lines: [line(100)] });
+  assert.deepEqual(read(applyLoyaltyToOrder(bill.db, bill.id), 'pos.order', bill.id).lines.map((l) => l.price_unit), [100, -10]);
+});

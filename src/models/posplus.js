@@ -1,6 +1,6 @@
 // Restaurant bills, split tenders and POS loyalty.
 import { create, nextSequence, read, search, write } from '../orm.js';
-import { amounts } from './common.js';
+import { amounts, today } from './common.js';
 import { moreModels } from './more.js';
 import { openSession, payOrder, posOrderTotal, refundOrder, tendersOf, posPaymentMethods, resolvePosConfigAndPreset, orderCompany, resolvePosOrderCheckout } from './pos.js';
 import { applicablePrograms, applyCode, rewardState, earnPoints, confirmProgramUsage, giftCardPay } from './loyalty.js';
@@ -132,8 +132,10 @@ export function applyLoyaltyToOrder(db, orderId, code) {
     const spent = !applied.card ? 0 : gift ? round(amounts(order.lines).total - amounts(lines).total) : applied.pointsSpent;
     uses = [{ programId: program.id, ...(applied.card ? { cardCode: applied.card.code } : {}), gift, spent }];
   } else {
-    const programs = applicablePrograms(db, scoped, { channel: 'pos' }).filter((p) => p.trigger !== 'with_code' && ['promotion', 'buy_x_get_y'].includes(p.program_type));
-    const state = rewardState(db, { ...scoped, order_line: order.lines }, { uses: [], added: programs.map((p) => ({ programId: p.id, auto: true, marked: true })), channel: 'pos' });
+    // Programs are picked and recomputed as of the bill's date.
+    const date = order.date_order ?? today();
+    const programs = applicablePrograms(db, scoped, { date, channel: 'pos' }).filter((p) => p.trigger !== 'with_code' && ['promotion', 'buy_x_get_y'].includes(p.program_type));
+    const state = rewardState(db, { ...scoped, order_line: order.lines }, { uses: [], added: programs.map((p) => ({ programId: p.id, auto: true, marked: true })), date, channel: 'pos' });
     lines = state.lines;
     uses = state.uses.map((use) => ({ programId: use.programId }));
   }

@@ -497,6 +497,9 @@ export function consumeOrderCodes(db, order) {
   return write(next, 'sale.order', order.id, { ...(recomputed ? { order_line: state.lines } : {}), loyalty_uses: uses });
 }
 
+/** An order's codes without what confirming recorded on them. */
+const appliedUses = (order) => (order?.loyalty_uses ?? []).filter((use) => !use.earn).map(({ consumed_card_id, consumed_points, consumed_state, consumed_usage, earned, ...use }) => use);
+
 /** Undo only what this confirmation consumed, preserving later top-ups and other orders' uses. */
 export function restoreOrderCodes(db, order) {
   let next = db;
@@ -506,25 +509,43 @@ export function restoreOrderCodes(db, order) {
     const program = read(next, 'loyalty.program', use.programId);
     if (program && use.consumed_usage) next = write(next, 'loyalty.program', program.id, { usage_count: Math.max(0, numeric(program.usage_count) - use.consumed_usage) });
   }
-  const uses = (order.loyalty_uses ?? []).filter((use) => !use.earn).map(({ consumed_card_id, consumed_points, consumed_state, consumed_usage, earned, ...use }) => use);
+  const uses = appliedUses(order);
   return (order.loyalty_uses?.length && stored(next, order)) ? write(next, 'sale.order', order.id, { loyalty_uses: uses }) : next;
 }
 
 const isConfirmed = (order) => order?.state === 'sale' || order?.state === 'done';
 
 const rewardsOf = (order) => (order?.order_line ?? []).filter((line) => line.is_reward);
-const rewardKey = (line) => JSON.stringify([line.program_id, line.coupon_id ?? null, line.product_id ?? null, numeric(line.qty), numeric(line.price_unit), numeric(line.discount), resolveLineTaxes(line).map(taxSig)]);
+const lineKey = (line) => JSON.stringify([line.program_id, line.coupon_id ?? null, line.product_id ?? null, numeric(line.qty), numeric(line.price_unit), numeric(line.discount), resolveLineTaxes(line).map(taxSig)]);
 const MISMATCH = 'A reward line does not match the codes applied to this order';
 const UNKNOWN = 'Unknown promotion code or coupon/gift card code';
 
 /** Whether `order` only keeps reward lines `before` already had. */
 function keepsRewards(before, order) {
-  const held = rewardsOf(before).map(rewardKey);
+  const held = rewardsOf(before).map(lineKey);
   return rewardsOf(order).every((line) => {
-    const at = held.indexOf(rewardKey(line));
+    const at = held.indexOf(lineKey(line));
     if (at >= 0) held.splice(at, 1);
     return at >= 0;
   });
+}
+
+// What rewards are computed from; lines without a quantity (sections, down payments) add nothing.
+const goodsKey = (order) => JSON.stringify((order?.order_line ?? []).filter((line) => !line.is_reward && numeric(line.qty)).map(lineKey).sort());
+const stable = (value) => JSON.stringify(value, (key, item) => (item && typeof item === 'object' && !Array.isArray(item)
+  ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item));
+
+/**
+ * A change to a confirmed order: its codes stay as recorded (cancelling only takes off what confirming added), and its
+ * rewards are checked again when they, the goods or the customer change. Returns an error or null.
+ */
+function confirmedEditError(db, original, before, order) {
+  const staying = isConfirmed(order);
+  const uses = staying ? (item) => item.loyalty_uses ?? [] : appliedUses;
+  if (stable(uses(before)) !== stable(uses(order))) return MISMATCH;
+  const untouched = () => keepsRewards(before, order) && before.partner_id === order.partner_id && goodsKey(before) === goodsKey(order);
+  if (!staying || !rewardsOf(order).length || untouched()) return null;
+  return forgedRewardError(db, original, before, order, []);
 }
 
 /**
@@ -559,6 +580,9 @@ function forgedRewardError(db, original, before, order, restored) {
     const card = use.cardCode ? cardFor(basis, use.cardCode) : null;
     if (!program || (use.cardCode && card?.program_id !== program.id) || (use.gift && (!card || program.program_type !== 'gift_card'))) return UNKNOWN;
     if (card && !use.gift && card.partner_id != null && order.partner_id != null && card.partner_id !== order.partner_id) return 'This code belongs to another customer';
+    // A cancel gives back what confirming records, so it may not record more than the use took.
+    const took = ['gift_card', 'loyalty'].includes(program.program_type) && card?.id === use.consumed_card_id ? numeric(use.spent) : 0;
+    if (!confirmed && (numeric(use.consumed_points) > took + 0.005 || numeric(use.consumed_usage) > 1)) return MISMATCH;
     // Without a card: an automatic promotion, or the program's own code.
     const allowed = card || (use.auto ? program.trigger !== 'with_code' && ['promotion', 'buy_x_get_y'].includes(program.program_type)
       : Boolean(use.code) && String(program.code ?? '') === String(use.code));
@@ -597,14 +621,15 @@ function forgedRewardError(db, original, before, order, restored) {
 /**
  * Server check when sales orders are confirmed (sync replays guards, not the Confirm button): every reward line is backed
  * by a code recorded on its order, and the cards and limited programs cover all the orders the change confirms, so two
- * offline clients cannot spend one card twice. Unless an administrator saves them, reward lines added or changed (on
- * confirming or later) must also be what the programs give. Compared with the records before the change; returns an error
- * or null.
+ * offline clients cannot spend one card twice. Unless an administrator saves them, reward lines must also be what the
+ * programs give, and a confirmed order keeps its codes (confirmedEditError). Compared with the records before the change;
+ * returns an error or null.
  */
 export function rewardOrderError(db, before, order, ctx) {
   const original = ctx?.originalDb;
-  if (!original || !isConfirmed(order)) return null;
-  if (isConfirmed(before)) return ctx.isAdmin || keepsRewards(before, order) ? null : forgedRewardError(db, original, before, order, []);
+  if (!original) return null;
+  if (isConfirmed(before)) return ctx.isAdmin ? null : confirmedEditError(db, original, before, order);
+  if (!isConfirmed(order)) return null;
   const uses = order.loyalty_uses ?? [];
   const rewards = (order.order_line ?? []).filter((line) => line.is_reward);
   const cardId = (use) => (use.cardCode ? cardFor(db, use.cardCode)?.id ?? null : null);
