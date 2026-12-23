@@ -187,5 +187,10 @@ test('dashboard pipeline tiles count open opportunities only, and a same-column 
   assert.equal(store.getDb(), before);
   await drop('Negotiation');
   assert.equal(store.getDb().records['crm.lead'].find((l) => l.id === id).stage_id, open);
+  // The forecast groups by closing month: no quick create there, it would store a month as a date.
+  await React.act(async () => {
+    root.render(React.createElement(Kanban, { db, model: 'crm.lead', records: [lead(db, id)], open: () => {}, groupBy: 'date_deadline' }));
+  });
+  assert.equal(find(host, (n) => n.tagName === 'BUTTON' && props(n)?.['aria-label']?.startsWith('New')) ?? null, null);
   await React.act(async () => root.unmount());
 });
