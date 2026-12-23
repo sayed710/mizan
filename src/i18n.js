@@ -2291,6 +2291,7 @@ const ar = {
   Deferrals: 'التأجيلات', 'Deferred Revenue': 'إيرادات مؤجلة', 'Deferred Expense': 'مصروفات مؤجلة', 'Recognition Board': 'جدول الاعتراف',
   'Post Due Entries': 'ترحيل القيود المستحقة', Compute: 'احسب', Months: 'الأشهر', 'Prepaid Expenses': 'مصروفات مدفوعة مقدمًا',
   'Invoice Address': 'عنوان الفاتورة', 'Delivery Address': 'عنوان التسليم', 'Promised Delivery': 'موعد التسليم الموعود', 'Invoice Status': 'حالة الفوترة',
+  'Invoicing and Shipping Address': 'عنوان الفاتورة والتسليم', 'Quotation Date': 'تاريخ عرض السعر', 'Issued Date': 'تاريخ الإصدار', 'Print Pro Forma': 'طباعة فاتورة شكلية',
   'Nothing to Invoice': 'لا شيء للفوترة', 'Fully Invoiced': 'مفوتر بالكامل', 'Billing Status': 'حالة الفواتير', Delivered: 'تم التسليم',
   Payments: 'المدفوعات',
   'Can be Sold': 'قابل للبيع', 'Can be Purchased': 'قابل للشراء', 'Available in POS': 'متاح في نقطة البيع', 'Can be Expensed': 'قابل للصرف كمصروف',

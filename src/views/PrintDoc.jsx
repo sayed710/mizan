@@ -8,6 +8,7 @@ import { batchCurrency, checkAmountDisplay } from '../models/payments.js';
 import { paymentReceiptData, paymentRemittanceLines } from '../models/pay.js';
 import { subtotal, today, validDate } from '../models/common.js';
 import { invoiceTaxTotals } from '../models/ledger.js';
+import { saleAddresses, saleDocumentInfo, saleTaxTotals, saleTerms, saleTitle } from '../models/salePrint.js';
 import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../models/qr.js';
 import { documentCompany, addressLines, documentTaxBreakdown, effectiveInvoicePdfReportId } from '../models/company.js';
 import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, prepareOrderPrintLines, preparePrintInvoiceLines, printableInvoiceSigner } from '../models/invoicePrint.js';
@@ -60,7 +61,7 @@ const LAYOUTS = {
     info: ['invoice_date', 'invoice_date_due', 'delivery_date', 'ref', 'invoice_origin', 'payment_reference', 'incoterm_id', 'incoterm_location'],
     totals: (r) => (r.state === 'posted' ? ['amount_untaxed', 'amount_tax', 'amount_total', 'amount_residual'] : ['amount_untaxed', 'amount_tax', 'amount_total']),
   },
-  'sale.order': { title: (r) => t(r.state === 'sale' ? 'Sales Order' : 'Quotation'), lines: 'order_line', columns: PRICED_COLUMNS, info: ['date_order', 'validity_date', 'user'], totals: ['amount_untaxed', 'amount_tax', 'amount_total'] },
+  'sale.order': { title: (r, isProforma) => t(saleTitle(r, isProforma)), lines: 'order_line', columns: PRICED_COLUMNS, info: saleDocumentInfo, totals: ['amount_untaxed', 'amount_tax', 'amount_total'] },
   'purchase.order': { title: (r) => t(r.state === 'purchase' ? 'Purchase Order' : 'Request for Quotation'), lines: 'order_line', columns: PRICED_COLUMNS, info: ['date_order', 'date_planned'], totals: ['amount_untaxed', 'amount_tax', 'amount_total'] },
   'hr.payslip': { title: () => t('Payslip'), lines: 'line_ids', info: ['date_from', 'date_to'], totals: ['gross_wage', 'net_wage'], partner: 'employee_id', partnerModel: 'hr.employee' },
 };
@@ -335,10 +336,27 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
         )}
       </header>
       <h1>{layout.title(rec, proforma, db)} {rec.name && rec.name !== '/' && !(model === 'account.move' && rec.state === 'draft' && ['out_invoice', 'out_refund', 'in_invoice', 'in_refund'].includes(rec.move_type)) ? rec.name : ''}</h1>
+      {model === 'sale.order' && saleAddresses(db, rec).length > 0 && (
+        <dl className="paper-info paper-addresses">
+          {saleAddresses(db, rec).map(([label, contact]) => (
+            <div key={label}>
+              <dt>{t(label)}</dt>
+              <dd>
+                <div><bdi>{contact.name}</bdi></div>
+                {[...addressLines(contact, t('Tax ID')), contact.phone].filter(Boolean).map((l, i) => <div key={`${i}-${l}`}><bdi>{l}</bdi></div>)}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
       <dl className="paper-info">
-        {layout.info.filter((f) => rec[f] && !def.fields[f]?.hideWhen?.(rec, db)).map((f) => (
-          <div key={f}><dt>{t(def.fields[f].label)}</dt><dd>{def.fields[f].type === 'date' ? formatDate(rec[f]) : display(db, def.fields[f], rec[f], rec)}</dd></div>
-        ))}
+        {typeof layout.info === 'function'
+          ? layout.info(db, rec, proforma).map(([label, value, type]) => (
+            <div key={label}><dt>{t(label)}</dt><dd><bdi>{type === 'date' ? formatDate(value) : value}</bdi></dd></div>
+          ))
+          : layout.info.filter((f) => rec[f] && !def.fields[f]?.hideWhen?.(rec, db)).map((f) => (
+            <div key={f}><dt>{t(def.fields[f].label)}</dt><dd>{def.fields[f].type === 'date' ? formatDate(rec[f]) : display(db, def.fields[f], rec[f], rec)}</dd></div>
+          ))}
       </dl>
       <table className="paper-lines">
         <thead><tr>{cols.map(([k, f]) => <th key={k}>{t(f.label)}</th>)}{priced && <th className="num">{t('Amount')}</th>}</tr></thead>
@@ -400,7 +418,7 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
       <dl className="totals paper-totals">
         {(() => {
           const totalsFields = typeof layout.totals === 'function' ? layout.totals(rec) : layout.totals;
-          const taxTotals = model === 'account.move' ? invoiceTaxTotals(db, rec) : null;
+          const taxTotals = model === 'account.move' ? invoiceTaxTotals(db, rec) : model === 'sale.order' ? saleTaxTotals(db, rec) : null;
           if (!taxTotals) {
             return totalsFields.map((f) => (
               <div key={f} className={f === 'amount_total' || f === 'net_wage' ? 'grand' : ''}><dt>{t(def.fields[f].label)}</dt><dd>{display(db, def.fields[f], rec[f], rec)}</dd></div>
@@ -468,6 +486,8 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
         return <>{note}<table><thead><tr><th>{t('Due Date')}</th><th>{t('Amount')}</th></tr></thead><tbody>{rows.map((row, index) => <tr key={index}><td>{formatDate(row.date)}</td><td className="num">{formatCurrency(row.amount, currency)}</td></tr>)}</tbody></table></>;
       })()}
       {model === 'purchase.order' && rec.note && <p className="paper-note" style={{ whiteSpace: 'pre-wrap' }}>{rec.note}</p>}
+      {/* Terms are free text in either language, so each takes its own reading direction. */}
+      {model === 'sale.order' && saleTerms(db, rec).map((text, i) => <p className="paper-note" key={i} dir="auto">{text}</p>)}
       {rec.narration && <p className="paper-note">{rec.narration}</p>}
       {/* invoice_legal_notes are captured with the line's tax snapshots. */}
       {model === 'account.move' && ['out_invoice', 'out_refund'].includes(rec.move_type) && (() => {
@@ -691,6 +711,9 @@ export function PrintDoc({ model, id, proforma = false, report = null, preview =
             {docs.length === 1 ? t('Download Stored PDF') : `${t('Download Stored PDF')}: ${doc.invoice_pdf_report_file.name}`}
           </a>
         ))}
+        {model === 'sale.order' && !proforma && (
+          <button type="button" className="btn" onClick={() => location.replace(`#/${preview ? 'preview' : 'print'}/sale.order/${docs[0].id}?report=proforma`)}>{t('Print Pro Forma')}</button>
+        )}
         <button type="button" className="btn" onClick={() => history.back()}>{t('Back')}</button>
       </div>
       {docs.map((doc) => (
