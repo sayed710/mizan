@@ -297,10 +297,23 @@ const invoiceStatus = (r, confirmed) => {
   if (r.state !== confirmed) return 'no';
   return (r.order_line ?? []).every((l) => (Number(l.qty_invoiced) || 0) >= (Number(l.qty) || 0)) ? 'invoiced' : 'to_invoice';
 };
+/**
+ * Lines that mean nothing billed by themselves (Odoo _can_be_invoiced_alone): rewards, shipping and discounts. Older
+ * lines have no marker: a shipping line carries the SHIP product, a discount no product and a negative price.
+ */
+const billsOnlyWithOthers = (db, l) => Boolean(l.is_reward || l.is_delivery
+  || (l.product_id ? read(db, 'product', l.product_id)?.default_code === 'SHIP' : Number(l.price_unit) < 0));
+/** Odoo sale.order.line _compute_invoice_status. */
+const lineInvoiceStatus = (db, order, line) => {
+  if (Math.abs(qtyToInvoice(db, line, order)) > 1e-9) return 'to_invoice';
+  return (Number(line.qty_invoiced) || 0) >= (Number(line.qty) || 0) - 1e-9 ? 'invoiced' : 'no';
+};
 const saleInvoiceStatus = (r, db) => {
   if (r.state !== 'sale' || !r.order_line?.length) return 'no';
-  if (r.order_line.some((l) => Math.abs(qtyToInvoice(db, l, r)) > 1e-9)) return 'to_invoice';
-  return r.order_line.every((l) => (Number(l.qty_invoiced) || 0) >= (Number(l.qty) || 0) - 1e-9) ? 'invoiced' : 'no';
+  const lines = r.order_line.filter((l) => !l.is_downpayment && !l.display_type).map((l) => ({ line: l, status: lineInvoiceStatus(db, r, l) }));
+  const due = lines.filter((l) => l.status === 'to_invoice');
+  if (due.length) return lines.some((l) => l.status === 'no') && due.every((l) => billsOnlyWithOthers(db, l.line)) ? 'no' : 'to_invoice';
+  return lines.length && lines.every((l) => l.status === 'invoiced') ? 'invoiced' : 'no';
 };
 const INVOICE_STATUS = [['no', 'Nothing to Invoice'], ['to_invoice', 'To Invoice'], ['invoiced', 'Fully Invoiced']];
 

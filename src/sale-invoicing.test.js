@@ -94,3 +94,24 @@ test('W2: an advance above what was delivered is paid back by the final credit n
   const net = invoicesOf(db, order.id).reduce((s, m) => s + (m.move_type === 'out_refund' ? -1 : 1) * read(db, 'account.move', m.id).amount_total, 0);
   assert.equal(Math.round(net * 100), 22800);
 });
+
+test('W5: discount, reward and shipping lines do not make an order To Invoice by themselves', () => {
+  for (const extra of [
+    { name: 'Discount', qty: 1, price_unit: -100, tax: 14 },
+    { product_id: 4, qty: 1, price_unit: -100, tax: 14, is_reward: true },
+    { product_id: 13, qty: 1, price_unit: 25, tax: 14 },
+  ]) {
+    const db0 = onDelivery();
+    const order = confirmed(db0, [lamp]);
+    // The marker fields belong to the loyalty and shipping packages: set the stored line directly.
+    const db = order.db;
+    const stored = db.records['sale.order'].find((o) => o.id === order.id);
+    stored.order_line = [...stored.order_line, { ...extra }];
+    assert.equal(statusOf(db, order.id), 'no', extra.name ?? String(extra.product_id));
+    const delivered = deliver(db, order.id, 10);
+    assert.equal(statusOf(delivered, order.id), 'to_invoice');
+    const invoiced = press(delivered, 'sale.order', order.id, 'Create Invoice');
+    assert.equal(lastInvoice(invoiced, order.id).invoice_line_ids.length, 2);
+    assert.equal(statusOf(invoiced, order.id), 'invoiced');
+  }
+});
