@@ -35,18 +35,33 @@ export function etaConfig(env = process.env) {
     clientSecret: clean(env?.MIZAN_ETA_CLIENT_SECRET),
     taxpayerId: clean(env?.MIZAN_ETA_TAXPAYER_ID),
     signerUrl: clean(env?.MIZAN_ETA_SIGNER_URL),
+    unsignedTest: clean(env?.MIZAN_ETA_UNSIGNED_TEST) === '1',
     idUrl: trimSlash(clean(env?.MIZAN_ETA_ID_URL) || DEFAULT_ID_URL),
     apiUrl: trimSlash(clean(env?.MIZAN_ETA_API_URL) || DEFAULT_API_URL),
     // Unconfirmed spec points stay overridable via env rather than hard-coded guesses.
     invoiceType: clean(env?.MIZAN_ETA_INVOICE_TYPE) || null,
     creditType: clean(env?.MIZAN_ETA_CREDIT_TYPE) || null,
-    signatureKey: clean(env?.MIZAN_ETA_SIGNATURE_KEY) || 'type',
+    // ETA's field table says `type`, but its signed sample (files/one-doc-I.json) and live integrations send this name.
+    signatureKey: clean(env?.MIZAN_ETA_SIGNATURE_KEY) || 'signatureType',
     signatureType: clean(env?.MIZAN_ETA_SIGNATURE_TYPE) || 'I',
     referenceKey: clean(env?.MIZAN_ETA_REFERENCE_KEY) || 'references',
     documentStatusPath: clean(env?.MIZAN_ETA_DOCUMENT_STATUS_PATH) || DEFAULT_DOCUMENT_STATUS_PATH,
     searchDocumentsPath: clean(env?.MIZAN_ETA_SEARCH_DOCUMENTS_PATH) || clean(env?.MIZAN_ETA_RECENT_DOCUMENTS_PATH) || DEFAULT_SEARCH_DOCUMENTS_PATH,
     recentDocumentsPath: clean(env?.MIZAN_ETA_RECENT_DOCUMENTS_PATH) || DEFAULT_RECENT_DOCUMENTS_PATH,
   };
+}
+
+/** Credentials, plus a signer unless this is unsigned testing. */
+export const etaConfigured = (cfg) => !!(cfg.clientId && cfg.clientSecret && cfg.taxpayerId && (cfg.signerUrl || cfg.unsignedTest));
+
+/** ETA's test address, or this machine (the simulator): the only places an unsigned document may go. */
+function isEtaTestAddress(url) {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return (protocol === 'https:' && hostname.endsWith('.preprod.invoicing.eta.gov.eg')) || ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+  } catch {
+    return false;
+  }
 }
 
 function sanitize(text, cfg, extraSecrets = []) {
@@ -388,8 +403,11 @@ function validateMoveForEtaAction(db, move) {
  */
 export async function submitEtaDocument(env, store, { id }) {
   const cfg = etaConfig(env);
-  if (!cfg.clientId || !cfg.clientSecret || !cfg.taxpayerId || !cfg.signerUrl) {
+  if (!etaConfigured(cfg)) {
     throw new Error('ETA integration is not configured');
+  }
+  if (cfg.unsignedTest && !isEtaTestAddress(cfg.apiUrl)) {
+    throw new Error('Unsigned ETA documents can only be sent to the ETA test environment');
   }
   if (cfg.signatureType.toUpperCase() !== 'I') {
     throw new Error('Unsupported MIZAN_ETA_SIGNATURE_TYPE: ETA requires an issuer (I) signature; provider-only signing is not supported');
@@ -444,6 +462,8 @@ export async function submitEtaDocument(env, store, { id }) {
   }
 
   const docToSign = applyUnconfirmedOverrides(document, move0, cfg);
+  // ETA checks no signature on version 0.9, whose structure is otherwise that of 1.0.
+  if (cfg.unsignedTest) docToSign.documentTypeVersion = '0.9';
   const serialized = serializeEta(docToSign);
   const parties = etaParties(docToSign);
   const attemptId = randomUUID();
@@ -489,7 +509,7 @@ export async function submitEtaDocument(env, store, { id }) {
     let signature;
     try {
       token = await fetchToken(cfg, fetchFn);
-      signature = await signSerialized(cfg, serialized, fetchFn);
+      if (!cfg.unsignedTest) signature = await signSerialized(cfg, serialized, fetchFn);
     } catch (e) {
       store.check?.();
       const freshDb = store.get();
@@ -508,7 +528,7 @@ export async function submitEtaDocument(env, store, { id }) {
 
     const signedDoc = {
       ...docToSign,
-      signatures: [{ [cfg.signatureKey]: cfg.signatureType, value: signature }],
+      signatures: cfg.unsignedTest ? [] : [{ [cfg.signatureKey]: cfg.signatureType, value: signature }],
     };
 
     let submission = await postDocumentSubmission(cfg, signedDoc, token, fetchFn);

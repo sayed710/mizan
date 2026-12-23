@@ -97,6 +97,8 @@ function testSigner(openssl) {
 
 const near = (a, b) => Math.abs(Number(a) - Number(b)) < 0.00002;
 const issue = (code, message, target) => ({ code, message, target });
+/** The issuer signature; ETA's sample names its kind `signatureType`, its field table `type`. */
+const issuerSignature = (doc) => doc.signatures.find((s) => (s?.signatureType ?? s?.type) === 'I' && s.value);
 
 /** A well-formed UTC time that exists on the calendar (no 2026-02-30) and is not in the future. */
 function issueDateValid(value) {
@@ -114,22 +116,23 @@ function structureError(doc) {
   const missing = REQUIRED.find((key) => doc[key] === undefined || doc[key] === null || doc[key] === '');
   if (missing) return issue('BadStructure', `The field ${missing} is required`, missing);
   if (!['i', 'c', 'd'].includes(String(doc.documentType).toLowerCase())) return issue('BadStructure', 'Unknown document type', 'documentType');
-  if (doc.documentTypeVersion !== '1.0') return issue('BadStructure', 'Unknown document type version', 'documentTypeVersion');
+  if (!['0.9', '1.0'].includes(doc.documentTypeVersion)) return issue('BadStructure', 'Unknown document type version', 'documentTypeVersion');
   if (!Array.isArray(doc.invoiceLines) || !doc.invoiceLines.length) return issue('BadStructure', 'At least one invoice line is required', 'invoiceLines');
   const unreadable = doc.invoiceLines.findIndex((line) => !lineReadable(line));
   if (unreadable >= 0) return issue('BadStructure', 'The invoice line is not well formed', `invoiceLines[${unreadable}]`);
   if (!Array.isArray(doc.taxTotals)) return issue('BadStructure', 'taxTotals must be a list', 'taxTotals');
   if (!issueDateValid(doc.dateTimeIssued)) return issue('BadArgument', 'The issue date must be a past UTC time', 'dateTimeIssued');
-  if (!Array.isArray(doc.signatures) || !doc.signatures.some((s) => s?.type === 'I' && s.value)) return issue('BadStructure', 'The issuer signature is required', 'signatures');
+  // Version 0.9 is 1.0 without the signature check.
+  if (!Array.isArray(doc.signatures) || (doc.documentTypeVersion === '1.0' && !issuerSignature(doc))) return issue('BadStructure', 'The issuer signature is required', 'signatures');
   return null;
 }
 
 /** Checks ETA makes after accepting a document, one entry per failed step. */
 function validationErrors(doc, { signer, documents }) {
-  const { signatures, ...unsigned } = doc;
+  const { signatures: _signatures, ...unsigned } = doc;
   const errors = [];
   const fail = (name, code, error, propertyPath) => errors.push({ name, status: 'Invalid', error: { errorCode: code, error: name, innerError: [{ errorCode: code, error, propertyPath }] } });
-  if (!signer.verify(canonical(unsigned), signatures.find((s) => s?.type === 'I' && s.value).value)) fail('Signature Validator', '4043', 'The signature does not match the document', 'signatures');
+  if (doc.documentTypeVersion === '1.0' && !signer.verify(canonical(unsigned), issuerSignature(doc).value)) fail('Signature Validator', '4043', 'The signature does not match the document', 'signatures');
   const sum = (key) => doc.invoiceLines.reduce((total, line) => total + Number(line[key]), 0);
   for (const [i, line] of doc.invoiceLines.entries()) {
     const taxes = (line.taxableItems ?? []).reduce((total, t) => total + (t.taxType === 'T4' ? -1 : 1) * Number(t.amount), 0);

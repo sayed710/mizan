@@ -334,3 +334,24 @@ test('the default body bound sits above the 1 MiB submission limit, which keeps 
   const slow = await postChunked(`${sim.url}/sign`, Array.from({ length: 12 }, () => 'h'.repeat(512 * 1024)), { pauseMs: 200 });
   assert.equal(slow.status, 413);
 });
+
+test('unsigned version 0.9 documents are filed without a signer, and only on a test address', options, async () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx);
+  const env = { ...sim.env, MIZAN_ETA_SIGNER_URL: '', MIZAN_ETA_UNSIGNED_TEST: '1' };
+  for (const url of ['https://api.invoicing.eta.gov.eg', 'https://preprod.example.com', 'https://api.preprod.evil.example', 'http://api.preprod.invoicing.eta.gov.eg']) {
+    await assert.rejects(submitEtaDocument({ ...env, MIZAN_ETA_API_URL: url }, makeStore(ctx), { id }), /only be sent to the ETA test environment/, url);
+  }
+  assert.equal(moveOf(ctx, id).eta_state ?? null, null);
+  await submitEtaDocument(env, makeStore(ctx), { id });
+  await refreshEtaStatus(env, makeStore(ctx), { id });
+  assert.equal(moveOf(ctx, id).eta_state, 'valid');
+  assert.equal(sim.calls.sign, 0);
+  assert.equal(sim.documents.at(-1).document.documentTypeVersion, '0.9');
+  assert.deepEqual(sim.documents.at(-1).document.signatures, []);
+});
+
+test('a version 1.0 document without its signature is still refused', options, async () => {
+  const filed = await fileDirect({ ...await filedDocument(), internalID: 'INV/NOSIG', signatures: [] });
+  assert.equal(filed.body.rejectedDocuments[0].error.details[0].target, 'signatures');
+});
