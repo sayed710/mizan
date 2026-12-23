@@ -360,7 +360,7 @@ export function configureComboLines(db, order, line, selections) {
   const stockQty = orderUom && stockUom ? convert(db, quantity, orderUom, stockUom, { round: false }) : quantity;
   const listPrice = Number(product.list_price) || 0;
   // Pricelist rules (fixed or percent) are in the company currency, like list_price; convert the result once.
-  const unitPrice = roundCurrency((order.pricelist_id ? priceFor(db, order.pricelist_id, product.id, stockQty, listPrice) : listPrice) * rate, currency);
+  const unitPrice = roundCurrency((order.pricelist_id ? priceFor(db, order.pricelist_id, product.id, stockQty, listPrice, order.date_order) : listPrice) * rate, currency);
   const price = orderUom && stockUom ? convertPrice(db, unitPrice, stockUom, orderUom) : unitPrice;
   const shares = basePrices.map((base) => roundCurrency(totalBase ? price * base / totalBase : price / choices.length, currency));
   shares[shares.length - 1] += price - shares.reduce((a, b) => a + b, 0);

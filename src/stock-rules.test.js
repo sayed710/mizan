@@ -280,7 +280,7 @@ function legacyDatabase() {
 test('migration 116 generates rules for existing warehouses and keeps old route supply lines', () => {
   const legacy = legacyDatabase();
   const db = migrate(legacy);
-  assert.equal(db.schema_version, 118);
+  assert.equal(db.schema_version, 119);
   const wh = mainWh(db);
   assert.equal(read(db, 'stock.route', wh.reception_route_id).name, 'Main Warehouse: Receive in 3 steps (input + quality + stock)');
   assert.equal(shape(db, wh.delivery_route_id).length, 3);
