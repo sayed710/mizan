@@ -42,6 +42,7 @@ const patterns = {
   'Confirmation SMS sent to {1}': 'أُرسلت رسالة التأكيد النصية إلى {1}',
   'Delivery confirmation {1}': 'تأكيد التسليم {1}',
   'Journal {1} belongs to another company': 'دفتر اليومية {1} يتبع شركة أخرى',
+  '{1} does not belong to the company of this sales team': '{1} لا يتبع شركة فريق المبيعات هذا',
   // Purchase accrual entries (Odoo 20 account.accrued.orders.wizard)
   '{1} entry as of {2}': 'قيد {1*} في {2}',
   '{1} - {2}; {3} {4} Billed, {5} {6} Received at {7} each': '{1} - {2}؛ المفوتر {3} {4*}، المستلم {5} {6*} بسعر {7} للوحدة',

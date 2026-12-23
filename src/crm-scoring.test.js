@@ -2,6 +2,7 @@ import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, search, write } from './orm.js';
+import { applyDiff, diffDb } from './sync.js';
 import { MIN_TAG_LEADS, assignLeads, predictiveProbability, refreshProbabilities } from './models/crmteams.js';
 import { seed } from './seed.js';
 
@@ -111,4 +112,45 @@ test('closed, archived and assigned leads are skipped and the most likely go fir
   const team = addTeam(db, { member_ids: [{ name: 'A', capacity: 30 }] });
   const done = run(team.db, team.id, '2026-06-01');
   assert.deepEqual(done.records['crm.lead'].filter((l) => l.user === 'A').map((l) => l.name), ['hot']);
+});
+
+const twoCompanies = () => {
+  let db = noLeads();
+  const second = create(db, 'res.company', { name: 'Second Co' });
+  db = create(second.db, 'hr.employee', { name: 'Nadia Two', company_id: second.id }).db;
+  return { db, second: second.id };
+};
+
+test('a team takes only leads of its company; a team without one takes every company', () => {
+  let { db, second } = twoCompanies();
+  db = addLeads(addLeads(db, 2, { type: 'lead', name: 'one', company_id: 1 }), 2, { type: 'lead', name: 'two', company_id: second });
+  const team = addTeam(db, { company_id: second, leader: 'Nadia Two', member_ids: [{ name: 'Nadia Two' }] });
+  const done = run(team.db, team.id, '2026-06-01');
+  assert.deepEqual(done.records['crm.lead'].filter((l) => l.user).map((l) => l.name), ['two', 'two']);
+  const shared = addTeam(db, { member_ids: [{ name: 'Anyone' }] });
+  assert.equal(given(run(shared.db, shared.id, '2026-06-01'), 'Anyone'), 4);
+});
+
+test('leader and members must work for the team company', () => {
+  const { db, second } = twoCompanies();
+  const error = /does not belong to the company of this sales team/;
+  assert.throws(() => addTeam(db, { company_id: second, leader: 'Mona Adel' }), error);
+  assert.throws(() => addTeam(db, { company_id: second, member_ids: [{ name: 'Mona Adel' }] }), error);
+  assert.throws(() => addTeam(db, { company_id: 1, member_ids: [{ name: 'Nadia Two' }] }), error);
+  const team = addTeam(db, { company_id: second, member_ids: [{ name: 'Nadia Two' }, { name: 'Not an employee' }] });
+  assert.throws(() => write(team.db, 'crm.team', team.id, { company_id: 1 }), error);
+  assert.throws(() => write(team.db, 'crm.team', team.id, { leader: 'Mona Adel' }), error);
+  assert.doesNotThrow(() => addTeam(db, { member_ids: [{ name: 'Mona Adel' }, { name: 'Nadia Two' }] }));
+});
+
+test('sync refuses a forged outsider and keeps the company; an old mismatch stays editable elsewhere', () => {
+  const { db, second } = twoCompanies();
+  const team = addTeam(db, { company_id: second, member_ids: [{ name: 'Nadia Two' }] });
+  const forge = (from, vals) => ({ ...from, records: { ...from.records, 'crm.team': from.records['crm.team'].map((t) => (t.id === team.id ? { ...t, ...vals } : t)) } });
+  const push = (from, vals) => applyDiff(from, diffDb(from, forge(from, vals)), { isAdmin: true });
+  assert.throws(() => push(team.db, { member_ids: [{ name: 'Mona Adel' }] }), /does not belong to the company/);
+  assert.equal(read(applyDiff(db, diffDb(db, team.db), { isAdmin: true }), 'crm.team', team.id).company_id, second);
+  assert.equal(read(push(team.db, { company_id: null }), 'crm.team', team.id).company_id, null);
+  const stale = forge(team.db, { leader: 'Mona Adel' });
+  assert.equal(read(push(stale, { name: 'Renamed' }), 'crm.team', team.id).name, 'Renamed');
 });

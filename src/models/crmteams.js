@@ -99,7 +99,7 @@ export function assignLeads(db, team, at = today(), { force = false } = {}) {
   const members = (team.member_ids ?? []).filter((m) => m.name && (unlimited(m) || Number(m.capacity) > 0));
   if (!members.length) return db;
   const leads = search(db, 'crm.lead')
-    .filter((l) => !l.assign_date && !l.user && !isWonLead(db, l) && (!l.team_id || l.team_id === team.id) && matchesTeam(team, l))
+    .filter((l) => !l.assign_date && !l.user && !isWonLead(db, l) && (!l.team_id || l.team_id === team.id) && (!team.company_id || (l.company_id ?? 1) === team.company_id) && matchesTeam(team, l))
     .sort((a, b) => (Number(b.probability) || 0) - (Number(a.probability) || 0));
   // Every lead given in the window counts, also those lost or archived since.
   const load = new Map(members.map((m) => {
@@ -120,12 +120,29 @@ export function assignLeads(db, team, at = today(), { force = false } = {}) {
 export const assignAllTeams = (db, at = today()) => search(db, 'crm.team').filter((t) => t.auto_assign && t.active !== false)
   .sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0)).reduce((acc, t) => assignLeads(acc, t, at), db);
 
+// Salespeople are names, so the employees of that name say which companies they work for. A name no employee carries
+// cannot be checked and is accepted.
+const worksElsewhere = (db, name, companyId) => {
+  const employees = (db.records['hr.employee'] ?? []).filter((e) => e.name === name && e.active !== false);
+  return employees.length > 0 && !employees.some((e) => (e.company_id ?? 1) === companyId);
+};
+
+/** A team of one company has its leader and members in it. Checked when any of the three changes. */
+function teamCompanyError(db, before, r) {
+  const same = (key) => before && JSON.stringify(before[key] ?? null) === JSON.stringify(r[key] ?? null);
+  if (!r.company_id || ['company_id', 'leader', 'member_ids'].every(same)) return null;
+  const outsider = [r.leader, ...(r.member_ids ?? []).map((m) => m.name)].find((name) => name && worksElsewhere(db, name, r.company_id));
+  return outsider ? `${outsider} does not belong to the company of this sales team` : null;
+}
+
 export const crmTeamModels = {
   'crm.team': {
     label: 'Sales Teams',
     fields: {
       name: { type: 'char', label: 'Sales Team', required: true },
       sequence: { type: 'integer', label: 'Sequence' },
+      // Empty (as on teams saved before this field): shared, takes the leads of every company.
+      company_id: { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true, placeholder: 'Visible to all' },
       leader: { type: 'char', label: 'Team Leader' },
       alias_email: { type: 'char', label: 'Email Alias' },
       auto_assign: { type: 'boolean', label: 'Auto Assignment' },
@@ -139,12 +156,13 @@ export const crmTeamModels = {
       active: { type: 'boolean', label: 'Active' },
     },
     defaults: () => ({ sequence: 10, auto_assign: true, member_ids: [], active: true }),
+    guard: teamCompanyError,
     kanban: { title: 'name', lines: ['leader', 'country', 'tag'], counter: { label: 'Opportunities', model: 'crm.lead', field: 'team_id' } },
     list: ['sequence', 'name', 'leader', 'auto_assign'],
     form: {
       title: 'name',
       buttons: [{ label: 'Assign Leads', primary: true, run: (db, r) => ({ db: assignLeads(db, r, today(), { force: true }) }) }],
-      groups: [['leader', 'alias_email', 'sequence'], ['auto_assign', 'country', 'tag', 'active']],
+      groups: [['leader', 'alias_email', 'sequence', 'company_id'], ['auto_assign', 'country', 'tag', 'active']],
       tabs: [{ label: 'Members', fields: ['member_ids'] }],
       smart: [{ label: 'Pipeline', model: 'crm.lead', field: 'team_id', target: 'crm/pipeline' }],
     },
