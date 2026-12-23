@@ -2230,6 +2230,8 @@ const ar = {
   'Open Shifts': 'ورديات متاحة', 'To schedule': 'للجدولة', 'to schedule': 'للجدولة', Week: 'أسبوع',
   IoT: 'إنترنت الأشياء', Calls: 'المكالمات', 'IoT Devices': 'أجهزة إنترنت الأشياء', 'Delivery Methods': 'طرق الشحن',
   'Delivery Method': 'طريقة الشحن', 'Lots/Serial Numbers': 'الدفعات/الأرقام التسلسلية', 'Lot/Serial Number': 'رقم الدفعة/التسلسل', 'Add Shipping': 'إضافة الشحن',
+  'Delivery Product': 'منتج التوصيل', 'Is a Delivery': 'بند توصيل', 'Used in sales orders.': 'يُستخدم في أوامر البيع.', 'Shipping can only be added to a quotation': 'لا يمكن إضافة الشحن إلا إلى عرض سعر',
+  'This delivery method belongs to another company': 'طريقة الشحن هذه تتبع شركة أخرى', 'You cannot update the shipping cost: the shipping line is already invoiced': 'لا يمكن تحديث تكلفة الشحن: بند الشحن مفوتر بالفعل',
   'Weight (kg)': 'الوزن (كجم)', Tracking: 'التتبع', 'No Tracking': 'بدون تتبع', 'By Lots': 'بالدفعات', 'By Unique Serial Number': 'برقم تسلسلي فريد',
   Carrier: 'شركة الشحن', 'Tracking Reference': 'رقم التتبع', Provider: 'المزوّد', 'Fixed Price ': 'سعر ثابت', 'Based on Rules': 'حسب القواعد',
   'Free if order amount is above': 'مجاني إذا تجاوز الطلب', 'Pricing Rules': 'قواعد التسعير', 'Up to (kg)': 'حتى (كجم)', 'Rate API URL': 'رابط واجهة الأسعار',

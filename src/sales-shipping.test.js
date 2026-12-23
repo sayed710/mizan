@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, search } from './orm.js';
+import { create, read, search, write } from './orm.js';
+import { models } from './models/index.js';
+import { orderWeight, shippingPrice } from './models/logistics.js';
 import { applyDiff, diffDb } from './sync.js';
 import { seed } from './seed.js';
+import { quoteShipping } from '../server/integrations.js';
 
 const clerk = { isAdmin: false, author: 'Clerk' };
 const boss = { isAdmin: true, author: 'Admin' };
@@ -32,4 +35,128 @@ test('only administrators set the marketplace feed URL', () => {
   const added = create(db, 'marketplace.connector', { name: 'Mine', feed_url: 'https://attacker.example' }).db;
   assert.throws(() => applyDiff(db, diffDb(db, added), clerk), /Only administrators can set the orders feed URL/);
   assert.ok(applyDiff(db, forge(db, 'marketplace.connector', id, { name: 'Renamed' }), clerk));
+});
+
+const button = (model, label) => models[model].form.buttons.find((b) => b.label === label);
+const run = (db, model, id, label, values) => button(model, label).run(db, read(db, model, id), values).db;
+const product = (db, code) => search(db, 'product').find((p) => p.default_code === code);
+const goods = (db, vals) => create(db, 'product', { name: 'Box', type: 'goods', weight: 1, qty_available: 100, ...vals });
+const quote = (db, vals = {}) => create(db, 'sale.order', { partner_id: 1, carrier_id: carrier(db, 'Standard Delivery').id, order_line: [{ product_id: 1, qty: 1, price_unit: 100, tax: 14 }], ...vals });
+const shipping = (db, id) => read(db, 'sale.order', id).order_line.filter((l) => l.is_delivery);
+
+test('W1: the shipping line takes the delivery product taxes through the order fiscal position', () => {
+  let db = seed();
+  const five = create(db, 'account.tax', { name: 'VAT 5%', amount: 5, type_tax_use: 'sale' });
+  db = write(five.db, 'product', product(db, 'SHIP').id, { taxes_id: [five.id], tax_id: five.id });
+  const local = quote(db);
+  assert.equal(shipping(run(local.db, 'sale.order', local.id, 'Add Shipping'), local.id)[0].tax, 5);
+
+  db = seed();
+  const exportFp = search(db, 'account.fiscal.position').find((f) => f.name === 'Export');
+  const abroad = quote(db, { fiscal_position_id: exportFp.id });
+  const [line] = shipping(run(abroad.db, 'sale.order', abroad.id, 'Add Shipping'), abroad.id);
+  assert.equal(line.tax, 0);
+  assert.equal(line.price_unit, 25);
+});
+
+test('W3: free above compares the tax-included total without shipping, in company currency', () => {
+  const db = seed();
+  const standard = carrier(db, 'Standard Delivery'); // free above 2000
+  const lines = (price_unit) => [{ product_id: 1, qty: 1, price_unit, tax: 14 }];
+  assert.equal(shippingPrice(db, standard, { order_line: lines(1800) }), 0); // 2052 with tax
+  assert.equal(shippingPrice(db, standard, { order_line: lines(1750) }), 25); // 1995
+  // Its own fee does not make it free.
+  assert.equal(shippingPrice(db, standard, { order_line: [...lines(1750), { product_id: product(db, 'SHIP').id, qty: 1, price_unit: 25, tax: 0, is_delivery: true }] }), 25);
+  // Rule-based carriers have no free amount (Odoo 20).
+  assert.equal(shippingPrice(db, { ...carrier(db, 'Freight by weight'), free_over: 10 }, { order_line: lines(1800) }), 40);
+
+  const eur = search(db, 'res.currency').find((c) => c.name === 'EUR');
+  const rated = write(db, 'res.currency', eur.id, { rate_ids: [{ date: '2020-01-01', rate: 0.02 }] });
+  const foreign = (price_unit) => ({ currency_id: eur.id, date_order: '2026-01-05', order_line: lines(price_unit) });
+  assert.equal(shippingPrice(rated, standard, foreign(40)), 0); // 45.60 EUR = 2280 USD
+  assert.equal(shippingPrice(rated, standard, foreign(30)), 0.5); // 1710 USD; the fee itself in EUR
+});
+
+test('W9: shipping weight counts the line unit', () => {
+  const { db, id } = goods(seed(), {});
+  const dozens = search(db, 'uom.uom').find((u) => u.name === 'Dozens').id;
+  assert.equal(orderWeight(db, [{ product_id: id, qty: 2, uom_id: dozens }]), 24);
+  assert.equal(orderWeight(db, [{ product_id: id, qty: 2, uom_id: dozens, is_delivery: true }, { product_id: id, qty: -3 }]), 0);
+});
+
+test('M4: each carrier ships with its own product; one without keeps SHIP', () => {
+  let db = seed();
+  const own = create(db, 'product', { name: 'Courier fee', type: 'service', tax_id: null, sale_tax: 10 });
+  const standard = carrier(db, 'Standard Delivery');
+  const linked = write(own.db, 'delivery.carrier', standard.id, { product_id: own.id });
+  const a = quote(linked);
+  const [line] = shipping(run(a.db, 'sale.order', a.id, 'Add Shipping'), a.id);
+  assert.equal(line.product_id, own.id);
+  assert.equal(line.tax, 10);
+  const b = quote(db);
+  assert.equal(shipping(run(b.db, 'sale.order', b.id, 'Add Shipping'), b.id)[0].product_id, product(db, 'SHIP').id);
+
+  const other = create(db, 'res.company', { name: 'Other' });
+  const foreign = quote(write(other.db, 'delivery.carrier', standard.id, { company_id: other.id }));
+  assert.throws(() => run(foreign.db, 'sale.order', foreign.id, 'Add Shipping'), /belongs to another company/);
+});
+
+test('M11: Add Shipping replaces the shipping line, older ones included, but never an invoiced one', () => {
+  const seeded = seed();
+  const ship = product(seeded, 'SHIP').id;
+  const own = create(seeded, 'product', { name: 'Courier fee', type: 'service' });
+  const db = write(own.db, 'delivery.carrier', carrier(seeded, 'Standard Delivery').id, { product_id: own.id });
+  // An older order: the SHIP line carries no marker.
+  const legacy = quote(db, { order_line: [{ product_id: 1, qty: 1, price_unit: 100, tax: 14 }, { product_id: ship, qty: 1, price_unit: 9, tax: 14 }] });
+  const once = run(legacy.db, 'sale.order', legacy.id, 'Add Shipping');
+  const twice = run(once, 'sale.order', legacy.id, 'Add Shipping');
+  assert.deepEqual(read(twice, 'sale.order', legacy.id).order_line.map((l) => [l.product_id, l.price_unit]), [[1, 100], [own.id, 25]]);
+
+  const [line] = shipping(twice, legacy.id);
+  const invoiced = write(twice, 'sale.order', legacy.id, { order_line: [{ ...line, qty_invoiced: 1 }] });
+  assert.throws(() => run(invoiced, 'sale.order', legacy.id, 'Add Shipping'), /already invoiced/);
+});
+
+test('M11: the delivery address or its company gives the default delivery method', () => {
+  const seeded = seed();
+  const standard = carrier(seeded, 'Standard Delivery').id;
+  const parent = write(seeded, 'res.partner', 1, { property_delivery_carrier_id: standard });
+  const child = create(parent, 'res.partner', { name: 'Warehouse gate', parent_id: 1 });
+  const made = quote(child.db, { carrier_id: null, partner_shipping_id: child.id });
+  const add = button('sale.order', 'Add Shipping');
+  assert.equal(add.when(read(made.db, 'sale.order', made.id), made.db), true);
+  const db = run(made.db, 'sale.order', made.id, 'Add Shipping');
+  assert.equal(read(db, 'sale.order', made.id).carrier_id, standard);
+  assert.equal(shipping(db, made.id).length, 1);
+  const none = quote(seeded, { carrier_id: null });
+  assert.equal(add.when(read(none.db, 'sale.order', none.id), none.db), false);
+});
+
+test('lifecycle: a salesperson adds shipping, saves, confirms and invoices it', () => {
+  const made = quote(seed());
+  const added = run(made.db, 'sale.order', made.id, 'Add Shipping');
+  const saved = applyDiff(made.db, diffDb(made.db, added), clerk);
+  assert.equal(shipping(saved, made.id).length, 1, 'the marker survives the server');
+  const confirmed = run(saved, 'sale.order', made.id, 'Confirm');
+  assert.equal(button('sale.order', 'Add Shipping').when(read(confirmed, 'sale.order', made.id), confirmed), false);
+  const picking = search(confirmed, 'stock.picking').find((p) => p.sale_id === made.id);
+  assert.deepEqual(picking.move_ids.map((m) => m.product_id), [1], 'shipping is not delivered');
+  const billed = run(confirmed, 'sale.order', made.id, 'Create Invoice', { method: 'regular' });
+  const invoice = search(billed, 'account.move').find((m) => m.sale_id === made.id);
+  assert.deepEqual(invoice.invoice_line_ids.filter((l) => l.is_delivery).map((l) => [l.price_unit, l.tax]), [[25, 14]]);
+});
+
+test('API carrier quote: free above applies, and only a quotation takes a shipping line', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('{"price":77.5}', { status: 200 });
+  try {
+    let db = seed();
+    const api = carrier(db, 'Aramex Express').id;
+    db = write(db, 'delivery.carrier', api, { api_url: 'https://1.1.1.1/rate', free_over: 100 });
+    const made = quote(db, { carrier_id: api });
+    const out = await quoteShipping({}, made.db, { id: made.id });
+    assert.equal(shipping(out.db, made.id)[0].price_unit, 0);
+    const confirmed = run(out.db, 'sale.order', made.id, 'Confirm');
+    await assert.rejects(quoteShipping({}, confirmed, { id: made.id }), /only be added to a quotation/);
+  } finally { globalThis.fetch = realFetch; }
 });

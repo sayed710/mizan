@@ -10,7 +10,7 @@ import { billLineOf, purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
 import { canSeeCost } from '../access.js';
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
-import { addLotCustomer, addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
+import { addLotCustomer, addShipping, applyLots, checkLotPermission, checkTrackedLine, orderCarrier, shippingPrice } from './logistics.js';
 import { findLotByName } from './lot-valuation.js';
 import { procure, supplyLines } from './routes.js';
 import { legacyRouteIds } from './product-routes.js';
@@ -1260,12 +1260,12 @@ export const salesModels = {
           },
         },
         {
-          label: 'Add Shipping', when: (r) => r.carrier_id && ['draft', 'sent'].includes(r.state),
+          label: 'Add Shipping', when: (r, db) => ['draft', 'sent'].includes(r.state) && Boolean(r.carrier_id || (db && orderCarrier(db, r))),
           // API carriers are quoted by the server; fixed/rule carriers are computed here.
           server: '/api/integrations/shipping-rate', requires: 'shipping_api',
           run: (db, r) => {
-            const carrier = read(db, 'delivery.carrier', r.carrier_id);
-            return { db: addShipping(db, r, shippingPrice(db, carrier, r)) };
+            const carrier = orderCarrier(db, r);
+            return { db: addShipping(db, r, carrier, shippingPrice(db, carrier, r)) };
           },
         },
         {

@@ -13,7 +13,7 @@ test('shipping: fixed price, free threshold, weight rules', () => {
   const order = { order_line: [{ product_id: 1, qty: 3 }], amount_untaxed: 630 };
   assert.equal(orderWeight(db, order.order_line), 42);
   assert.equal(shippingPrice(db, carrier(db, 'Standard Delivery'), order), 25);
-  assert.equal(shippingPrice(db, carrier(db, 'Standard Delivery'), { ...order, amount_untaxed: 5000 }), 0);
+  assert.equal(shippingPrice(db, carrier(db, 'Standard Delivery'), { order_line: [{ product_id: 1, qty: 3, price_unit: 1700, tax: 0 }] }), 0);
   assert.equal(shippingPrice(db, carrier(db, 'Freight by weight'), order), 40);
   assert.equal(shippingPrice(db, carrier(db, 'Freight by weight'), { order_line: [{ product_id: 2, qty: 5 }] }), 120);
 });

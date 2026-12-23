@@ -1,7 +1,10 @@
 // Delivery methods, lots & serial numbers, phone calls, IoT devices.
 import { create, getActiveCompany, read, search, write } from '../orm.js';
-import { today } from './common.js';
-import { round } from '../money.js';
+import { amounts, commercialPartnerId, companyRoundingMethod, today } from './common.js';
+import { documentCurrency, round, roundCurrency } from '../money.js';
+import { rateAt, toCompany } from './currency.js';
+import { isSectionOrNote, productTax } from './taxes.js';
+import { lineToStockQty } from './uom.js';
 import { effectivePickingType } from './stock-location.js';
 import { lotAvgCost, lotTotalValue, notLotValuated } from './lot-valuation.js';
 import { peekSequence, productLotSequence } from './lot-sequence.js';
@@ -17,31 +20,98 @@ export function withLotReceiptDate(date, fn) {
 export const getLotReceiptDate = () => lotReceiptDate;
 
 
-/** Total weight (kg) of an order's lines. */
-export const orderWeight = (db, lines = []) => round(lines.reduce((s, l) => s + (Number(l.qty) || 0) * (Number(read(db, 'product', l.product_id)?.weight) || 0), 0));
+/** Total weight (kg) of an order's goods, each line counted in its product's unit (Odoo _get_estimated_weight). */
+export const orderWeight = (db, lines = []) => round(lines.reduce((sum, line) => {
+  const product = read(db, 'product', line.product_id);
+  if (!product || line.is_delivery || isSectionOrNote(line) || ['service', 'combo'].includes(product.type) || !(Number(line.qty) > 0)) return sum;
+  return sum + lineToStockQty(db, line, product) * (Number(product.weight) || 0);
+}, 0));
+
+const shippingService = (db) => search(db, 'product').find((p) => p.default_code === 'SHIP');
+
+/** The carrier's own delivery product; a carrier without one uses the service with reference SHIP. */
+export const deliveryProduct = (db, carrier) => (carrier?.product_id ? read(db, 'product', carrier.product_id) : shippingService(db));
+
+/** Whether a sale line is shipping: marked, or unmarked on the SHIP service (older and website orders). */
+const shippingLineTest = (db) => {
+  const ship = shippingService(db);
+  return (line) => Boolean(line.is_delivery) || Boolean(ship && line.product_id === ship.id);
+};
 
 /**
- * Shipping price for an order with a carrier: fixed price, or the first weight rule that fits;
- * free above `free_over` (order untaxed amount). API carriers are priced by the server.
+ * Whether the order reaches the carrier's free-delivery amount: its tax-included total without shipping lines, in
+ * company currency. Odoo 20 does not offer it on rule-based methods.
+ */
+export function freeDelivery(db, carrier, order) {
+  if (carrier.delivery_type === 'rules' || !(carrier.free_over > 0)) return false;
+  const isShipping = shippingLineTest(db);
+  const { total } = amounts((order.order_line ?? []).filter((l) => !isShipping(l)), documentCurrency(db, order), { roundingMethod: companyRoundingMethod(db, order.company_id) });
+  return toCompany(db, order.currency_id, total, order.date_order || today(), order.company_id) >= carrier.free_over;
+}
+
+/** A carrier's company-currency price in the order's currency. */
+const inOrderCurrency = (db, order, price) => (order.currency_id
+  ? roundCurrency(price * rateAt(db, order.currency_id, order.date_order || today(), order.company_id), documentCurrency(db, order))
+  : price);
+
+/**
+ * Shipping price for an order with a carrier: fixed price (free from `free_over`), or the first weight rule that fits.
+ * API carriers are priced by the server.
  */
 export function shippingPrice(db, carrier, order) {
-  if (carrier.free_over > 0 && (order.amount_untaxed ?? 0) >= carrier.free_over) return 0;
-  if (carrier.delivery_type === 'fixed') return Number(carrier.fixed_price) || 0;
+  if (freeDelivery(db, carrier, order)) return 0;
+  if (carrier.delivery_type === 'fixed') return inOrderCurrency(db, order, Number(carrier.fixed_price) || 0);
   if (carrier.delivery_type === 'rules') {
     const w = orderWeight(db, order.order_line);
     const rule = [...(carrier.rules ?? [])].sort((a, b) => a.max_weight - b.max_weight).find((r) => w <= r.max_weight);
     if (!rule) throw new Error(`No ${carrier.name} rule covers ${w} kg`);
-    return Number(rule.price) || 0;
+    return inOrderCurrency(db, order, Number(rule.price) || 0);
   }
   throw new Error('This carrier is priced through its API (server integration)');
 }
 
-/** Add (or replace) the shipping line on a quotation. */
-export function addShipping(db, order, price) {
-  const ship = search(db, 'product').find((p) => p.default_code === 'SHIP');
-  if (!ship) throw new Error('Create a service product with reference SHIP for shipping lines');
-  const lines = (order.order_line ?? []).filter((l) => l.product_id !== ship.id);
-  return write(db, 'sale.order', order.id, { order_line: [...lines, { product_id: ship.id, qty: 1, price_unit: round(price), discount: 0, tax: 14 }] });
+/** The order's delivery method, else the default of its delivery address or of that contact's company. */
+export function orderCarrier(db, order) {
+  if (order.carrier_id) return read(db, 'delivery.carrier', order.carrier_id) ?? null;
+  const partnerId = order.partner_shipping_id ?? order.partner_id;
+  for (const id of [partnerId, commercialPartnerId(db, partnerId)]) {
+    const carrier = read(db, 'delivery.carrier', read(db, 'res.partner', id)?.property_delivery_carrier_id);
+    if (carrier && (!carrier.company_id || carrier.company_id === (order.company_id ?? 1))) return carrier;
+  }
+  return null;
+}
+
+/**
+ * Add the carrier's shipping line to a quotation, in place of the one it has (Odoo set_delivery_line: an invoiced
+ * shipping line stays, and an order with only invoiced ones is refused). The line takes the delivery product's taxes
+ * through the order's fiscal position, as the website's does.
+ */
+export function addShipping(db, order, carrier, price) {
+  if (carrier.company_id && carrier.company_id !== (order.company_id ?? 1)) throw new Error('This delivery method belongs to another company');
+  const product = deliveryProduct(db, carrier);
+  if (!product) throw new Error('Create a service product with reference SHIP for shipping lines');
+  const isShipping = shippingLineTest(db);
+  const lines = order.order_line ?? [];
+  const current = lines.filter(isShipping);
+  if (current.length && current.every((l) => Number(l.qty_invoiced) > 0)) throw new Error('You cannot update the shipping cost: the shipping line is already invoiced');
+  const tax = productTax(db, product, 'sale', order.fiscal_position_id, order.company_id) ?? { tax: 0 };
+  const line = { product_id: product.id, qty: 1, price_unit: round(price), discount: 0, ...tax, is_delivery: true };
+  return write(db, 'sale.order', order.id, { carrier_id: carrier.id, order_line: [...lines.filter((l) => !isShipping(l) || Number(l.qty_invoiced) > 0), line] });
+}
+
+/** The shipping-line marker and the contact's delivery method, on models other modules define. */
+export function declareDeliveryFields(models) {
+  const extend = (name, fields, form = models[name].form) => { models[name] = { ...models[name], fields: { ...models[name].fields, ...fields }, form }; };
+  // Invoice lines copy their order line, so they declare the marker too (the server drops undeclared fields).
+  for (const [name, key] of [['sale.order', 'order_line'], ['account.move', 'invoice_line_ids']]) {
+    const lines = models[name].fields[key];
+    extend(name, { [key]: { ...lines, fields: { ...lines.fields, is_delivery: { type: 'boolean', label: 'Is a Delivery', readonly: true, hidden: true } } } });
+  }
+  const { form } = models['res.partner'];
+  extend('res.partner', { property_delivery_carrier_id: { type: 'many2one', relation: 'delivery.carrier', label: 'Delivery Method', help: 'Used in sales orders.' } }, {
+    ...form,
+    tabs: form.tabs.map((tab) => ({ ...tab, ...(tab.groups ? { groups: tab.groups.map((g) => (g.title === 'Sales' ? { ...g, fields: [...g.fields, 'property_delivery_carrier_id'] } : g)) } : {}) })),
+  });
 }
 
 /** Check the common requirements for a tracked transfer line. */
@@ -143,7 +213,10 @@ export const logisticsModels = {
       name: { type: 'char', label: 'Delivery Method', required: true },
       delivery_type: { type: 'selection', label: 'Provider', options: [['fixed', 'Fixed Price'], ['rules', 'Based on Rules'], ['api', 'Carrier API (DHL, FedEx, Aramex…)']] },
       fixed_price: { type: 'monetary', label: 'Fixed Price' },
-      free_over: { type: 'monetary', label: 'Free if order amount is above' },
+      free_over: { type: 'monetary', label: 'Free if order amount is above', hideWhen: (r) => r.delivery_type === 'rules' },
+      product_id: { type: 'many2one', relation: 'product', label: 'Delivery Product', domain: (p) => p.type === 'service' },
+      company_id: { type: 'many2one', relation: 'res.company', label: 'Company' },
+      carrier_description: { type: 'text', label: 'Description' },
       rules: {
         type: 'one2many',
         label: 'Pricing Rules',
@@ -158,7 +231,7 @@ export const logisticsModels = {
       ? 'Only administrators can set up a carrier API' : null),
     kanban: { title: 'name', lines: ['delivery_type', 'fixed_price'] },
     list: ['name', 'delivery_type', 'fixed_price', 'free_over'],
-    form: { title: 'name', groups: [['delivery_type', 'fixed_price', 'free_over'], ['api_url', 'tracking_url']], tabs: [{ label: 'Pricing Rules', fields: ['rules'] }] },
+    form: { title: 'name', groups: [['delivery_type', 'fixed_price', 'free_over'], ['api_url', 'tracking_url'], ['product_id', 'company_id', 'carrier_description']], tabs: [{ label: 'Pricing Rules', fields: ['rules'] }] },
   },
 
   'stock.lot': {
