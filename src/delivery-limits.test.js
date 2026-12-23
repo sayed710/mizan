@@ -17,9 +17,9 @@ function confirmedSale(qty = 10) {
 const delivered = (db, so) => read(db, 'sale.order', so).order_line[0].qty_delivered;
 const setQty = (db, id, qty) => write(db, 'stock.picking', id, { move_ids: read(db, 'stock.picking', id).move_ids.map((l) => ({ ...l, qty, quantity: qty })) });
 
-test('a delivery cannot ship more than its order still has to deliver (FLOW-006)', () => {
+test('a delivery may ship more than its order asked for (Odoo 20)', () => {
   const { db, so, picking } = confirmedSale(10);
-  assert.throws(() => press(setQty(db, picking, 15), 'stock.picking', picking, 'Validate'), /Delivering 15 .* more than .* still has to deliver \(10\)/);
+  assert.equal(delivered(press(setQty(db, picking, 15), 'stock.picking', picking, 'Validate').db, so), 15);
   const done = press(db, 'stock.picking', picking, 'Validate').db;
   assert.equal(delivered(done, so), 10);
 });

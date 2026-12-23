@@ -112,7 +112,7 @@ function receiptIncrease(db, picking, change, { date, compId, lotId, method, des
     product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), date, reference: picking.name, description: desc,
     quantity: qty, unit_cost: cost, value, remaining_qty: qty, remaining_value: value,
     price_difference: method === 'standard' ? round(qty * effCost) - value : 0,
-    kind: 'in', picking_id: picking.id, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
+    kind: 'in', picking_id: picking.id, picking_line: change.idx, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
   }, role);
   return settleCost(next, p.id, lotId, compId, method);
 }
@@ -154,7 +154,7 @@ function receiptDecrease(db, picking, change, { date, compId, lotId, method, des
     product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), date, reference: picking.name, description: desc,
     quantity: -qty, unit_cost: qty ? finalVal / qty : 0, value: -finalVal, ...openShortfall(short, finalVal - value),
     price_difference: method === 'standard' ? -(round(qty * effCost) - finalVal) : 0,
-    kind: 'out', picking_id: picking.id, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
+    kind: 'out', picking_id: picking.id, picking_line: change.idx, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
   }, role);
   return settleCost(next, p.id, lotId, compId, method);
 }
@@ -182,7 +182,7 @@ function applyDeliveryCorrection(db, picking, change, { date, compId, lotId, met
     next = addLayer(next, {
       product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), date, reference: picking.name, description: desc,
       quantity: -qty, unit_cost: used.value / qty, value: -used.value, ...openShortfall(used),
-      kind: 'out', picking_id: picking.id, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
+      kind: 'out', picking_id: picking.id, picking_line: change.idx, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
     }, role);
     return settleCost(next, p.id, lotId, compId, method);
   }
@@ -200,7 +200,7 @@ function applyDeliveryCorrection(db, picking, change, { date, compId, lotId, met
   next = addLayer(next, {
     product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), date, reference: picking.name, description: desc,
     quantity: qty, unit_cost: cost, value, remaining_qty: qty, remaining_value: value,
-    kind: 'in', picking_id: picking.id, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
+    kind: 'in', picking_id: picking.id, picking_line: change.idx, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
   }, role);
   return settleCost(next, p.id, lotId, compId, method);
 }

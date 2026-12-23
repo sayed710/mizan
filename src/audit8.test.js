@@ -331,7 +331,7 @@ test('Item 2: Early payment discount on a cash-basis vendor bill clears transiti
     amount: 14,
     type_tax_use: 'purchase',
     tax_exigibility: 'on_payment', cash_basis_transition_account_id: accountId(db, '131100'),
-    account_id: accountId(db, '131000'), ...defaultTaxRepartitionLines(accountId(db, '131000')),
+    ...defaultTaxRepartitionLines(accountId(db, '131000')),
   });
   const term = create(tax.db, 'account.payment.term', {
     name: '2% tax included',
@@ -372,7 +372,7 @@ test('Item 2b: Early payment discount on a cash-basis customer invoice clears tr
     amount: 14,
     type_tax_use: 'sale',
     tax_exigibility: 'on_payment', cash_basis_transition_account_id: accountId(db, '251100'),
-    account_id: accountId(db, '251000'), ...defaultTaxRepartitionLines(accountId(db, '251000')),
+    ...defaultTaxRepartitionLines(accountId(db, '251000')),
   });
   const term = create(tax.db, 'account.payment.term', {
     name: '2% customer discount included',

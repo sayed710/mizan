@@ -9,9 +9,9 @@ import { taxSnapshot } from './models/taxes.js';
 
 test('Finding 1 & 8: a 60/40 repartition tax of 20% on 1000 shows base 1000 and tax 200 in taxesByTax and taxReport', () => {
   let db = seed();
-  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', tax_negate: false });
+  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', balance_negate: false });
   db = baseTag.db;
-  const taxTag = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', tax_negate: false });
+  const taxTag = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', balance_negate: false });
   db = taxTag.db;
 
   const taxAcc1 = create(db, 'account.account', { name: 'VAT 12%', code: '131011', account_type: 'asset_current' });
@@ -77,9 +77,9 @@ test('Finding 1 & 8: a 60/40 repartition tax of 20% on 1000 shows base 1000 and 
 
 test('Finding 1 & 8: 60/40 cash basis tax after full payment shows base 1000 and tax 200, and base tag carries 1000 in taxesByGrid', () => {
   let db = seed();
-  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', tax_negate: false });
+  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', balance_negate: false });
   db = baseTag.db;
-  const taxTag = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', tax_negate: false });
+  const taxTag = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', balance_negate: false });
   db = taxTag.db;
 
   const taxAcc1 = create(db, 'account.account', { name: 'VAT 12%', code: '131011', account_type: 'asset_current' });
@@ -158,9 +158,9 @@ test('Finding 1 & 8: 60/40 cash basis tax after full payment shows base 1000 and
 
 test('Finding 1 & 8: 60/40 cash basis tax after two half payments shows base 1000 and tax 200, and refund reverses it', () => {
   let db = seed();
-  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', tax_negate: false });
+  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', balance_negate: false });
   db = baseTag.db;
-  const taxTag = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', tax_negate: false });
+  const taxTag = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', balance_negate: false });
   db = taxTag.db;
 
   const taxAcc1 = create(db, 'account.account', { name: 'VAT 12%', code: '131011', account_type: 'asset_current' });
@@ -262,9 +262,9 @@ test('Finding 1 & 8: 60/40 cash basis tax after two half payments shows base 100
 
 test('Finding 1 & 8: 60/40 cash basis sale tax after full payment and two half payments, reversed by credit note', () => {
   let db = seed();
-  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', tax_negate: false });
+  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', balance_negate: false });
   db = baseTag.db;
-  const taxTag = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', tax_negate: false });
+  const taxTag = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', balance_negate: false });
   db = taxTag.db;
 
   const taxAcc1 = create(db, 'account.account', { name: 'VAT Sale 12%', code: '231011', account_type: 'liability_current' });
@@ -368,11 +368,11 @@ test('Finding 1 & 8: 60/40 cash basis sale tax after full payment and two half p
 
 test('Finding 1: two cash-basis taxes sharing a base tag show base once in taxesByGrid after partial and final payment', () => {
   let db = seed();
-  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', tax_negate: false });
+  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', balance_negate: false });
   db = baseTag.db;
-  const taxTag1 = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', tax_negate: false });
+  const taxTag1 = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', balance_negate: false });
   db = taxTag1.db;
-  const taxTag2 = create(db, 'account.account.tag', { name: '+Box 22', applicability: 'taxes', tax_negate: false });
+  const taxTag2 = create(db, 'account.account.tag', { name: '+Box 22', applicability: 'taxes', balance_negate: false });
   db = taxTag2.db;
 
   const taxAcc1 = create(db, 'account.account', { name: 'VAT 10%', code: '131031', account_type: 'asset_current' });
@@ -455,11 +455,11 @@ test('Finding 1: two cash-basis taxes sharing a base tag show base once in taxes
 
 test('Finding 1: accrual tax and cash-basis tax sharing a base tag show base once in taxesByGrid', () => {
   let db = seed();
-  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', tax_negate: false });
+  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', balance_negate: false });
   db = baseTag.db;
-  const taxTag1 = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', tax_negate: false });
+  const taxTag1 = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', balance_negate: false });
   db = taxTag1.db;
-  const taxTag2 = create(db, 'account.account.tag', { name: '+Box 22', applicability: 'taxes', tax_negate: false });
+  const taxTag2 = create(db, 'account.account.tag', { name: '+Box 22', applicability: 'taxes', balance_negate: false });
   db = taxTag2.db;
 
   const taxAcc1 = create(db, 'account.account', { name: 'VAT Accrual 10%', code: '131041', account_type: 'asset_current' });
@@ -547,7 +547,7 @@ test('Finding 1: accrual tax and cash-basis tax sharing a base tag show base onc
 
 test('Finding 3: cash-basis tax where tax row has no account and shares base row tags does not omit base in final payment', () => {
   let db = seed();
-  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', tax_negate: false });
+  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', balance_negate: false });
   db = baseTag.db;
   const transAcc = create(db, 'account.account', { name: 'VAT Transition F3', code: '131151', account_type: 'asset_current' });
   db = transAcc.db;
@@ -601,11 +601,11 @@ test('Finding 3: cash-basis tax where tax row has no account and shares base row
 
 test('Finding 4: zero-share tax repartition row does not carry the base or post a zero-tax line', () => {
   let db = seed();
-  const baseTag = create(db, 'account.account.tag', { name: '+Box Base', applicability: 'taxes', tax_negate: false });
+  const baseTag = create(db, 'account.account.tag', { name: '+Box Base', applicability: 'taxes', balance_negate: false });
   db = baseTag.db;
-  const zeroTag = create(db, 'account.account.tag', { name: '+Box ZeroShare', applicability: 'taxes', tax_negate: false });
+  const zeroTag = create(db, 'account.account.tag', { name: '+Box ZeroShare', applicability: 'taxes', balance_negate: false });
   db = zeroTag.db;
-  const taxTag = create(db, 'account.account.tag', { name: '+Box ActiveShare', applicability: 'taxes', tax_negate: false });
+  const taxTag = create(db, 'account.account.tag', { name: '+Box ActiveShare', applicability: 'taxes', balance_negate: false });
   db = taxTag.db;
 
   const taxAcc0 = create(db, 'account.account', { name: 'VAT Zero Account', code: '131061', account_type: 'asset_current' });
@@ -675,9 +675,9 @@ test('Finding 5: paying cash-basis invoice with base tags succeeds under mandato
   const analyticAcc = create(db, 'account.analytic.account', { name: 'Alpha', plan_id: plan.id });
   db = analyticAcc.db;
 
-  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', tax_negate: false });
+  const baseTag = create(db, 'account.account.tag', { name: '+Box 01', applicability: 'taxes', balance_negate: false });
   db = baseTag.db;
-  const taxTag = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', tax_negate: false });
+  const taxTag = create(db, 'account.account.tag', { name: '+Box 21', applicability: 'taxes', balance_negate: false });
   db = taxTag.db;
 
   const taxAcc = create(db, 'account.account', { name: 'VAT 20%', code: '131071', account_type: 'asset_current' });
@@ -729,7 +729,7 @@ test('Finding 5: paying cash-basis invoice with base tags succeeds under mandato
 
 test('Finding 6: legacy cash-basis release move without base lines still contributes base to taxesByGrid', () => {
   let db = seed();
-  const tag = create(db, 'account.account.tag', { name: '+Legacy Box', applicability: 'taxes', tax_negate: false });
+  const tag = create(db, 'account.account.tag', { name: '+Legacy Box', applicability: 'taxes', balance_negate: false });
   db = tag.db;
   const taxAcc = create(db, 'account.account', { name: 'VAT Legacy', code: '131081', account_type: 'asset_current' });
   db = taxAcc.db;
@@ -786,7 +786,7 @@ test('Finding 6: legacy cash-basis release move without base lines still contrib
 
 test('final cash-basis payment after legacy partial release sharing base and tax tag counts invoice base once', () => {
   let db = seed();
-  const sharedTag = create(db, 'account.account.tag', { name: '+Shared Box', applicability: 'taxes', tax_negate: false });
+  const sharedTag = create(db, 'account.account.tag', { name: '+Shared Box', applicability: 'taxes', balance_negate: false });
   db = sharedTag.db;
   const taxAcc = create(db, 'account.account', { name: 'VAT Shared CB', code: '131082', account_type: 'asset_current' });
   db = taxAcc.db;
@@ -885,7 +885,7 @@ test('final cash-basis payment after legacy partial release sharing base and tax
 test('cash-basis release without base tags marks cash_basis_base_grid without a fake zero base line and stays non-legacy on reversal', async () => {
   const { models } = await import('./models/index.js');
   let db = seed();
-  const taxTag = create(db, 'account.account.tag', { name: '+Tax Only CB', applicability: 'taxes', tax_negate: false });
+  const taxTag = create(db, 'account.account.tag', { name: '+Tax Only CB', applicability: 'taxes', balance_negate: false });
   db = taxTag.db;
   const taxAcc = create(db, 'account.account', { name: 'VAT Tax Only CB', code: '131083', account_type: 'asset_current' });
   db = taxAcc.db;

@@ -17,6 +17,7 @@ const COST_MISMATCH = 'The stock revaluation of {1} does not match the server co
 const SHARED_COST = 'Stock of {1} in another company must be revalued too; ask a user of all its companies to change its cost';
 const OPEN = ['draft', 'waiting', 'ready'];
 
+const FORGED_DELIVERY = 'Delivered quantities of {1} do not match its validated transfers';
 const round = (value, digits) => Math.round((Number(value) || 0) * 10 ** digits) / 10 ** digits;
 const sortJson = (rows) => rows.map((row) => JSON.stringify(row)).sort();
 const remaining = (layer) => [round(layer.remaining_qty, 4), round(layer.remaining_value, 2)];
@@ -128,6 +129,26 @@ function poBeforeValidation(original, rec, before) {
   return { ...rec, order_line, receipt_done: before?.receipt_done ?? false };
 }
 
+/** Whether a sale line's delivered quantity follows its transfers: its product is goods before or after the diff. */
+const followsTransfers = (original, staged, productId) => [original, staged].some((db) => {
+  const product = productId == null ? null : read(db, 'product', productId);
+  return Boolean(product) && product.type !== 'service';
+});
+
+/**
+ * A sale order as the client edited it, with the delivered quantities of its goods lines put back as stored (a new line,
+ * or one whose product changed, at zero): the replayed transfers add theirs line by line.
+ */
+function soBeforeValidation(original, staged, rec) {
+  const before = read(original, 'sale.order', rec.id);
+  const order_line = (rec.order_line ?? []).map((line, index) => {
+    if (!followsTransfers(original, staged, line.product_id)) return line;
+    const known = before?.order_line?.[index];
+    return { ...line, qty_delivered: known && known.product_id === line.product_id ? (known.qty_delivered ?? 0) : 0 };
+  });
+  return { ...rec, order_line };
+}
+
 /** A record as the client edited it, without the given fields: those come from the replay. */
 const keepingStored = (rec, before, keys) => ({ ...rec, ...Object.fromEntries(keys.filter((key) => key in before || key in rec).map((key) => [key, before[key]])) });
 
@@ -138,12 +159,13 @@ const keepingStored = (rec, before, keys) => ({ ...rec, ...Object.fromEntries(ke
  * Records the validations themselves produce (layers, their entries, quants, lots, received quantities) are left
  * out, so the replay computes them again and only those outputs are compared.
  */
-function withStagedInputs(original, changed) {
+function withStagedInputs(original, staged, changed) {
   const seeded = new Map();
   const put = (model, rec) => seeded.set(model, [...(seeded.get(model) ?? []), rec]);
   for (const [model, rec] of changed) {
     const before = read(original, model, rec.id);
     if (model === 'purchase.order') put(model, poBeforeValidation(original, rec, before));
+    else if (model === 'sale.order') put(model, soBeforeValidation(original, staged, rec));
     else if (model === 'product' && before) put(model, keepingStored(rec, before, [...PRODUCT_OUTPUTS, ...COSTING_KEYS.product]));
     else if (model === 'product.category') put(model, before ? keepingStored(rec, before, COSTING_KEYS[model]) : rec);
     else if (model === 'res.currency' || model === 'stock.location' || model === 'stock.quant.package' || model === 'stock.storage.category' || model === 'stock.putaway.rule' || (model === 'account.move' && BILLS.includes(rec.move_type) && !postedByDiff(original, rec))) put(model, rec);
@@ -279,7 +301,7 @@ export function verifySyncedValuation(original, staged, changed, { companies = n
   const unexplained = layers.find((layer) => !layer.value_adjustment
     && ((layer.kind === 'landed' && !landedIds.size) || (carriesFigures(layer) && !(layer.kind === 'revaluation' && costed.has(layer.product_id)))));
   if (unexplained) return { error: COST_MISMATCH.replace('{1}', read(staged, 'product', unexplained.product_id)?.name || String(unexplained.product_id)), verified };
-  if (!done.length && !costed.size && !landedCosts.length && !valueEdits.length && !counts.length && !scraps.length && !corrections.length) return { error: null, verified };
+  if (!done.length && !costed.size && !landedCosts.length && !valueEdits.length && !counts.length && !scraps.length && !corrections.length) return { error: null, verified, replay: null };
   const pickings = validationOrder(original, changed, done);
   const name = (rec) => rec?.name || String(rec?.id ?? '');
   const mismatchTarget = pickings[0] ?? corrections[0]?.picking;
@@ -296,17 +318,35 @@ export function verifySyncedValuation(original, staged, changed, { companies = n
   const correctedProducts = new Set(corrections.flatMap((edit) => edit.products));
   const scope = { fullEntries: !postsEntries, pickings: ids, corrected, costed, counted, scrapped, landed: landedIds, figured: new Set(layers.filter((layer) => !layer.value_adjustment && carriesFigures(layer)).map((layer) => layer.product_id)), adjusted: new Set(valueEdits.flatMap((item) => item.products)), products: new Set([...moved, ...counted, ...scrapped, ...correctedProducts]) };
   const bills = changed.filter(([model, rec]) => model === 'account.move' && BILLS.includes(rec.move_type) && postedByDiff(original, rec)).map(([, rec]) => rec);
-  const start = withStagedChecks(withStagedInputs(original, changed), staged, ids);
+  const start = withStagedChecks(withStagedInputs(original, staged, changed), staged, ids);
   const expected = valuationOutcome(staged, original, scope);
   const expectedCorr = corrections.length ? correctionOutcome(staged, corrections) : null;
   const hasUnplaced = [...edits, ...corrections, ...landedCosts].some((edit) => !edit.layer);
   const replays = (hasUnplaced && pickings.length ? [false, true] : [false])
     .map((placedLate) => replayAll(start, original, staged, { pickings, edits: [...edits, ...counts, ...scraps, ...landedCosts, ...corrections, ...valueEdits], bills, layers }, placedLate));
-  if (!replays.some((replay) => replay && valuationOutcome(replay, original, scope) === expected && (!corrections.length || correctionOutcome(replay, corrections) === expectedCorr))) {
+  const replay = replays.find((item) => item && valuationOutcome(item, original, scope) === expected && (!corrections.length || correctionOutcome(item, corrections) === expectedCorr));
+  if (!replay) {
     const shared = costed.size && replays[0] && missesCompany(replays[0], original, costed, companies);
     return { error: shared ? SHARED_COST.replace('{1}', name(read(staged, 'product', [...costed][0]))) : mismatch, verified };
   }
   for (const layer of layers) if (layer.move_id && inScope(staged, layer, scope)) verified.add(layer.move_id);
   for (const { landed } of landedCosts) for (const id of landed.account_move_ids ?? []) if (!read(original, 'account.move', id)) verified.add(id);
-  return { error: null, verified };
+  return { error: null, verified, replay };
+}
+
+/**
+ * Delivered quantities of goods lines on the diff's sale orders must be, line by line, what the server's replay of the
+ * diff's transfers gives (with nothing replayed: what it stored, a new line at zero). A line counts as goods when its
+ * product is goods before or after the diff, so a product made a service in the same diff is still checked; lines of
+ * products that were and stay services keep their manual delivered quantity. Returns the error message, or null.
+ */
+export function forgedDeliveryError(original, staged, changed, replay) {
+  const delivered = (order) => (order?.order_line ?? [])
+    .map((line) => (followsTransfers(original, staged, line.product_id) ? round(line.qty_delivered, 4) : null));
+  for (const [model, rec] of changed) {
+    if (model !== 'sale.order') continue;
+    const expected = replay ? read(replay, 'sale.order', rec.id) : soBeforeValidation(original, staged, rec);
+    if (JSON.stringify(delivered(rec)) !== JSON.stringify(delivered(expected))) return FORGED_DELIVERY.replace('{1}', rec.name || String(rec.id));
+  }
+  return null;
 }

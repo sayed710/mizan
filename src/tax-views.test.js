@@ -260,7 +260,10 @@ test('a legacy tax record carrying only tax_group char loads, opens in form view
   try {
     const titleInput = find(ctx.host, (n) => n.tagName === 'INPUT' && props(n)?.value === 'Legacy Char Tax');
     assert.ok(titleInput, 'legacy tax record opens cleanly in FormView');
-    const savedDb = write(ctx.getDb(), 'account.tax', 999, { description: 'Updated note', tax_scope: 'service' });
+    // The server keeps only declared fields (cleanRecord), so the copy that is saved no longer carries the retired text.
+    const opened = ctx.getDb();
+    const synced = { ...opened, records: { ...opened.records, 'account.tax': opened.records['account.tax'].map(({ tax_group: _retired, ...tax }) => tax) } };
+    const savedDb = write(synced, 'account.tax', 999, { description: 'Updated note', tax_scope: 'service' });
     const saved = read(savedDb, 'account.tax', 999);
     assert.equal(saved.tax_scope, 'service');
     assert.equal(saved.description, 'Updated note');
