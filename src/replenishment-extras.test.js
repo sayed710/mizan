@@ -648,7 +648,7 @@ test('a custom snooze must end after today', () => {
 test('a buy-on-order product with a bill of materials gets a buy rule and is bought', () => {
   const { db: base, wh, prod, cust } = makeScenario();
   let db = write(base, 'product', prod.id, { route: 'mto_buy' });
-  db = create(db, 'mrp.bom', { name: 'BoM Bolt', product_id: prod.id, product_qty: 1, company_id: 1, bom_line_ids: [{ product_id: db.records.product[0].id, product_qty: 1 }] }).db;
+  db = create(db, 'mrp.bom', { name: 'BoM Bolt', product_id: prod.id, product_qty: 1, company_id: 1, components: [{ product_id: db.records.product[0].id, qty: 1 }] }).db;
   db = addPick(db, 'outgoing', wh, cust, prod, 7, today());
   db = refreshReplenishment(db);
   const rule = read(db, 'stock.warehouse.orderpoint', db.records['stock.warehouse.orderpoint'].find((r) => r.product_id === prod.id).id);
