@@ -294,7 +294,7 @@ export function applyInventory(db, ids, { date = today(), name, accounting_date 
         const accounted = accountedOn(q);
         if (difference) {
           const reference = String(name ?? '').trim() || (accounted ? `${QUANTITY_UPDATED} [Accounted on ${accounted}]` : QUANTITY_UPDATED);
-          let adjustment = inventoryAdjustmentLocation(next, q.company_id);
+          let adjustment = inventoryAdjustmentLocation(next, q.company_id, read(next, 'product', q.product_id));
           if (!adjustment) {
             const loc = create(next, 'stock.location', { name: 'Inventory Adjustment', usage: 'inventory', company_id: q.company_id });
             next = loc.db;

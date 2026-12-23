@@ -37,9 +37,9 @@ test('Qodo 7: branch invoices preserve legacy company-1 payment term in restrict
   const term = create(db, 'account.payment.term', {
     name: 'Company 1 Mixed Term',
     company_id: 1,
-    discount_percentage: 2,
+    discount_percent: 2,
     discount_days: 10,
-    line_ids: [{ value: 'balance', days: 30 }],
+    line_ids: [{ value: 100, value_type: 'balance', nb_days: 30, delay_type: 'days_after' }],
   });
   db = term.db;
   const invoice = create(db, 'account.move', {

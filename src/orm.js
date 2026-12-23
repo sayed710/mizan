@@ -30,7 +30,7 @@ export const nextSequence = (db, model, step = 10) =>
 export const SHARED_MODELS = new Set(['res.bank', 'res.partner', 'res.partner.category', 'res.partner.industry', 'product', 'product.combo', 'account.account', 'account.journal', 'res.currency', 'product.pricelist', 'discuss.channel',
   'mail.activity', 'mail.activity.type', 'mail.template', 'sms.template', 'hr.department', 'website.page', 'mailing.list', 'mailing.contact', 'lunch.product', 'room.room', 'appointment.type',
   'account.tax', 'account.cash.rounding', 'uom.category', 'uom.uom', 'product.packaging', 'account.payment.term', 'account.fiscal.position', 'delivery.carrier', 'crm.team', 'hr.payroll.structure', 'hr.payslip.input.type', 'product.public.category',
-  'account.incoterm', 'account.account.tag', 'account.asset.model', 'account.analytic.plan', 'account.analytic.account', 'account.payment.method', 'payment.method', 'res.country.group', 'account.return.audit.cycle']);
+  'account.incoterm', 'account.account.tag', 'account.asset.model', 'account.analytic.plan', 'account.analytic.account', 'account.payment.method', 'payment.method', 'res.country.group', 'account.return.audit.cycle', 'ir.sequence']);
 let activeCompany = null; // null = no filtering (server, tests)
 export const setActiveCompany = (id) => { activeCompany = Number(id) || null; };
 export const getActiveCompany = () => activeCompany;
@@ -676,8 +676,25 @@ export const updateSettings = (db, vals) => {
   return { ...db, settings: { ...db.settings, ...cleanVals } };
 };
 
+/** ISO 8601 week of a `YYYY-MM-DD` day as a sortable key, e.g. `2026-W05` (Odoo's `date:week` grouping). */
+export function isoWeekKey(day) {
+  const d = new Date(`${String(day).slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return false;
+  const thursday = new Date(d);
+  thursday.setUTCDate(d.getUTCDate() + 3 - ((d.getUTCDay() + 6) % 7));
+  const year = thursday.getUTCFullYear();
+  const week = 1 + Math.floor((thursday.getTime() - Date.UTC(year, 0, 1)) / 604800000);
+  return `${year}-W${String(week).padStart(2, '0')}`;
+}
+
+// Dates group by month unless the field asks for another interval (`groupInterval: 'day' | 'week'`).
 const groupKey = (field, v) => {
-  if (field.type === 'date' || field.type === 'datetime') return v ? v.slice(0, 7) : false;
+  if (field.type === 'date' || field.type === 'datetime') {
+    if (!v) return false;
+    if (field.groupInterval === 'day') return String(v).slice(0, 10);
+    if (field.groupInterval === 'week') return isoWeekKey(v);
+    return String(v).slice(0, 7);
+  }
   if (field.type === 'boolean') return !!v;
   if (field.type === 'many2many') return Array.isArray(v) && v.length ? [...v].sort((a, b) => a - b).join(',') : false;
   return v ?? false;
@@ -686,7 +703,10 @@ const groupKey = (field, v) => {
 export function groupLabel(db, field, key) {
   if (key === false || key == null || key === '') return field.type === 'boolean' ? 'No' : 'None';
   switch (field.type) {
-    case 'date': case 'datetime': return new Date(key + '-01T00:00').toLocaleDateString(dateLocale, { month: 'long', year: 'numeric' });
+    case 'date': case 'datetime':
+      if (field.groupInterval === 'day') return new Date(`${key}T00:00`).toLocaleDateString(dateLocale, { day: 'numeric', month: 'short', year: 'numeric' });
+      if (field.groupInterval === 'week') return `W${Number(String(key).slice(6))} ${String(key).slice(0, 4)}`;
+      return new Date(key + '-01T00:00').toLocaleDateString(dateLocale, { month: 'long', year: 'numeric' });
     case 'selection': return field.options.find((o) => o[0] === key)?.[1] ?? key;
     case 'many2one': {
       const rec = read(db, field.relation, key);

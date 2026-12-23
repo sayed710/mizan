@@ -566,7 +566,6 @@ test('QE finding 2 regression: discounted invoice with mixed early-payment disco
   const term = create(db, 'account.payment.term', {
     name: '10% Early Mixed',
     early_discount: true,
-    discount_percentage: 10,
     discount_percent: 10,
     discount_days: 10,
     discount_tax_computation: 'mixed',
@@ -649,7 +648,6 @@ test('QE regression: negative remaining on existing discounted invoice with mixe
   const term = create(db, 'account.payment.term', {
     name: '10% Early Mixed Lower',
     early_discount: true,
-    discount_percentage: 10,
     discount_percent: 10,
     discount_days: 10,
     discount_tax_computation: 'mixed',
@@ -736,7 +734,6 @@ test('QE regression: negative remaining on existing discounted invoice with mixe
   const halfTerm = create(negTax.db, 'account.payment.term', {
     name: '50% Early Mixed',
     early_discount: true,
-    discount_percentage: 50,
     discount_percent: 50,
     discount_days: 10,
     discount_tax_computation: 'mixed',
