@@ -5,38 +5,67 @@ import { isWonLead } from './crm.js';
 
 /** Minimum closed leads before scores are trusted; below it the stage probability is kept. */
 export const MIN_CLOSED_LEADS = 5;
-const FEATURES = ['country', 'medium', 'source', 'stage_id'];
+/** A tag seen on fewer closed leads than this says nothing yet (Odoo's rule). */
+export const MIN_TAG_LEADS = 50;
+const FEATURES = ['country', 'medium', 'source'];
+
+// Only an archived lead at probability 0 is lost; one that was merely archived teaches nothing.
+const isLostLead = (db, l) => l.active === false && Number(l.probability) === 0 && !isWonLead(db, l);
 
 const featuresOf = (l) => [
-  ...FEATURES.filter((f) => l[f]).map((f) => `${f}=${String(l[f]).toLowerCase()}`),
-  ...(l.tag_ids ?? []).map((t) => `tag=${String(t).toLowerCase()}`),
+  ...FEATURES.filter((f) => l[f]).map((f) => [f, String(l[f]).toLowerCase()]),
+  ...[...new Set((l.tag_ids ?? []).map((t) => String(t).toLowerCase()))].map((t) => ['tag', t]),
 ];
 
 /**
- * Scorer for open leads: naive Bayes over country, medium, source, stage and tags, with Laplace smoothing,
- * learned once from closed leads. Null when there is not enough history.
+ * Scorer for open leads: Odoo's frequency method (naive Bayes over stage, country, medium, source and tags) learned
+ * once from closed leads, with add-one smoothing so a short history cannot give certainties. A won lead counts as
+ * having been through every stage, a lost one through its stage and the earlier ones. Null without enough history.
  */
 function scorer(db) {
   const all = db.records['crm.lead'] ?? [];
-  const won = all.filter((lead) => isWonLead(db, lead));
-  const lost = all.filter((lead) => lead.active === false && !isWonLead(db, lead));
+  const won = all.filter((l) => isWonLead(db, l));
+  const lost = all.filter((l) => isLostLead(db, l));
   if (won.length + lost.length < MIN_CLOSED_LEADS || !won.length || !lost.length) return null;
-  const tally = (list) => list.reduce((m, l) => { for (const f of new Set(featuresOf(l))) m.set(f, (m.get(f) ?? 0) + 1); return m; }, new Map());
-  const wonCounts = tally(won);
-  const lostCounts = tally(lost);
+
+  // feature -> value -> [won, lost]
+  const counts = new Map();
+  [won, lost].forEach((list, side) => list.forEach((l) => featuresOf(l).forEach(([f, v]) => {
+    const values = counts.get(f) ?? counts.set(f, new Map()).get(f);
+    (values.get(v) ?? values.set(v, [0, 0]).get(v))[side] += 1;
+  })));
+  for (const [v, [w, l]] of counts.get('tag') ?? []) if (w + l < MIN_TAG_LEADS) counts.get('tag').delete(v);
+  const totals = new Map([...counts].map(([f, values]) => [f, [...values.values()].reduce(([w, l], c) => [w + c[0] + 1, l + c[1] + 1], [0, 0])]));
+
+  const stages = db.records['crm.stage'] ?? [];
+  const sequenceOf = (v) => {
+    const stage = stages.find((s) => s.id === v || String(s.name).toLowerCase() === String(v).toLowerCase());
+    return stage ? Number(stage.sequence) || 0 : null;
+  };
+  const lostAt = lost.map((l) => sequenceOf(l.stage_id)).filter((s) => s !== null);
+
   return (lead) => {
     // Work in log-odds so many features do not underflow.
-    const logOdds = featuresOf({ ...lead, stage_id: isWonLead(db, lead) ? null : lead.stage_id }).reduce(
-      (s, f) => s + Math.log(((wonCounts.get(f) ?? 0) + 1) / (won.length + 2)) - Math.log(((lostCounts.get(f) ?? 0) + 1) / (lost.length + 2)),
-      Math.log(won.length / lost.length),
-    );
-    return Math.round((100 / (1 + Math.exp(-logOdds))) * 100) / 100;
+    let logOdds = Math.log(won.length / lost.length);
+    const at = sequenceOf(lead.stage_id);
+    // Every won lead went through this stage, so only the share of lost leads that got this far moves the odds.
+    if (at !== null) logOdds -= Math.log((lostAt.filter((s) => s >= at).length + 1) / (lostAt.length + 1));
+    for (const [f, v] of featuresOf(lead)) {
+      const seen = counts.get(f)?.get(v);
+      if (!seen) continue; // a value no closed lead had says nothing either way
+      const [w, l] = totals.get(f);
+      logOdds += Math.log((seen[0] + 1) / w) - Math.log((seen[1] + 1) / l);
+    }
+    const percent = Math.round((100 / (1 + Math.exp(-logOdds))) * 100) / 100;
+    return Math.min(99.99, Math.max(0.01, percent)); // an open lead is never certain
   };
 }
 
 /** Probability (%) that an open lead is won, or null when there is not enough history. */
 export function predictiveProbability(db, lead) {
-  return scorer(db)?.(lead) ?? null;
+  const score = scorer(db);
+  if (!score) return null;
+  return isWonLead(db, lead) ? 100 : score(lead);
 }
 
 /** Refresh the automated probability of every open lead (kept in step by the scheduler), in one batch. */

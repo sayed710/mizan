@@ -10,8 +10,8 @@ const withHistory = () => {
   const add = (vals) => { db = create(db, 'crm.lead', { name: 'L', type: 'opportunity', ...vals }).db; };
   for (let i = 0; i < 4; i += 1) add({ country: 'Egypt', medium: 'referral', stage_id: 'won' });
   add({ country: 'Egypt', medium: 'website', stage_id: 'won' });
-  for (let i = 0; i < 4; i += 1) add({ country: 'UAE', medium: 'website', stage_id: 'qualified', active: false, lost_reason: 'price' });
-  add({ country: 'Egypt', medium: 'website', stage_id: 'new', active: false, lost_reason: 'price' });
+  for (let i = 0; i < 4; i += 1) add({ country: 'UAE', medium: 'website', stage_id: 'qualified', active: false, probability: 0, lost_reason: 'price' });
+  add({ country: 'Egypt', medium: 'website', stage_id: 'new', active: false, probability: 0, lost_reason: 'price' });
   return db;
 };
 
