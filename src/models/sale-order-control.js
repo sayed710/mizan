@@ -1,9 +1,11 @@
 // Sales order control, as Odoo's sale app has it. The server checks every change from the records alone (sync.js passes
 // `ctx`; local writes do not), so a modified client cannot skip what the buttons do.
 import { read, write } from '../orm.js';
-import { openOrderDocuments } from './sales.js';
+import { hasPushRule } from './push-steps.js';
+import { fromCustomer, reversesFlow, toCustomer } from './return-chain.js';
+import { invoicedQtyParts, linesWithAddedQty, openOrderDocuments } from './sales.js';
 import { lineTaxSnapshots } from './purchase-order-control.js';
-import { isSectionOrNote, lineTaxIds, resolveLineTaxes, taxBreakdown, taxSnapshot } from './taxes.js';
+import { isSectionOrNote, lineTaxIds, productTax, resolveLineTaxes, taxBreakdown, taxSnapshot } from './taxes.js';
 import { lineToStockQty } from './uom.js';
 
 const confirmed = (state) => state === 'sale' || state === 'done';
@@ -20,6 +22,12 @@ const TAX_ERROR = 'The taxes of an order line do not match the taxes chosen on i
 const OPEN_ERROR = 'Cancel this order with its Cancel button: it still has open deliveries or draft invoices.';
 const SIGNATURE_ERROR = 'Set to Quotation clears the signature of a cancelled sales order';
 
+/** Whether a transfer hands its goods to the customer: a delivery (not a leg into transit or stock) or a dropship. */
+function reachesCustomer(db, p) {
+  if (p.picking_type === 'dropship') return !reversesFlow(db, p);
+  return toCustomer(db, p) && !['internal', 'transit'].includes(read(db, 'stock.location', p.location_dest_id)?.usage);
+}
+
 /**
  * Whether goods still to be delivered have no new delivery or dropship order covering them: what Confirm makes in the
  * same change, so a state written by hand does not confirm an order that never ships.
@@ -29,17 +37,25 @@ function lacksDelivery(db, originalDb, r) {
   const add = (map, id, qty) => map.set(id, (map.get(id) ?? 0) + qty);
   for (const l of r.order_line ?? []) {
     const product = l.display_type ? null : read(db, 'product', l.product_id);
-    if (product?.type !== 'goods') continue;
-    const qty = (Number(l.qty) || 0) - (Number(l.qty_delivered) || 0);
-    if (qty > 1e-9) add(left, l.product_id, lineToStockQty(db, { ...l, qty }, product));
+    if (product?.type === 'goods' && Number(l.qty) > 0) add(left, l.product_id, lineToStockQty(db, l, product));
   }
-  if (!left.size) return false;
+  // What earlier transfers delivered, not the line's own delivered quantity, which the client sends.
+  for (const p of originalDb.records['stock.picking'] ?? []) {
+    if (p.sale_id !== r.id || p.state !== 'done') continue;
+    const sign = reachesCustomer(originalDb, p) ? -1 : fromCustomer(originalDb, p) ? 1 : 0;
+    if (sign) for (const m of p.move_ids ?? []) if (left.has(m.product_id)) add(left, m.product_id, sign * (Number(m.quantity ?? m.qty) || 0));
+  }
+  if ([...left.values()].every((qty) => qty <= 1e-6)) return false;
   const made = (model) => {
     const old = new Set((originalDb.records[model] ?? []).map((x) => x.id));
     return (db.records[model] ?? []).filter((x) => x.sale_id === r.id && x.state !== 'cancel' && !old.has(x.id));
   };
   const covered = new Map();
-  for (const p of made('stock.picking')) for (const m of p.move_ids ?? []) add(covered, m.product_id, Number(m.qty) || 0);
+  for (const p of made('stock.picking')) {
+    const ships = reachesCustomer(db, p);
+    // The pick step of a delivery in several steps: its push rules make the steps that follow.
+    for (const m of p.move_ids ?? []) if (ships || (p.picking_type === 'internal' && hasPushRule(db, p, m))) add(covered, m.product_id, Number(m.qty) || 0);
+  }
   for (const po of made('purchase.order').filter((x) => x.dropship_partner_id)) {
     for (const l of po.order_line ?? []) {
       const product = read(db, 'product', l.product_id);
@@ -64,7 +80,7 @@ const stable = (value) => JSON.stringify(value, (key, item) => (item && typeof i
 const taxIdsOf = (l) => (l.tax_ids?.length ? l.tax_ids : l.tax_id != null ? [l.tax_id] : []).map(Number);
 /** What totals and postings read from a line's tax snapshot: its component taxes and its own rate. */
 const readTaxes = (l) => stable([resolveLineTaxes(l).map((t) => resolveLineTaxes({ ...t, tax_breakdown: null })), resolveLineTaxes({ ...l, tax_breakdown: null })]);
-/** A line without a chosen tax may carry only a plain percentage (shipping, marketplace and reward lines). */
+/** A line without a chosen tax may carry only a plain percentage. */
 const plainRate = (l) => !l.tax_breakdown?.length && resolveLineTaxes(l).every((t) => t.tax_id == null && t.tax_type === 'percent' && t.tax >= 0
   && !t.tax_include && !t.tax_cash_basis && !t.tax_is_withholding && t.tax_group_id == null && !t.invoice_repartition_line_ids.length && !t.refund_repartition_line_ids.length);
 
@@ -87,13 +103,22 @@ function forgedTaxes(db, originalDb, before, r) {
   const linesOf = (o) => [...(o?.order_line ?? []), ...(o?.option_ids ?? [])].filter((l) => !isSectionOrNote(l));
   const keyOf = (l) => stable([taxIdsOf(l), readTaxes(l)]);
   const own = new Set(linesOf(before).map(keyOf));
+  const rates = (l) => resolveLineTaxes(l).map((t) => t.tax);
+  // A plain percentage is none, the product's own (products without tax records), or, on a discount or reward line, that of a line it discounts.
+  const plainAllowed = (l) => {
+    if (!plainRate(l)) return false;
+    const product = read(db, 'product', l.product_id);
+    const allowed = new Set([0, ...(product ? [r.fiscal_position_id, null].flatMap((fp) => rates(productTax(db, product, 'sale', fp, r.company_id ?? 1) ?? {})) : []),
+      ...(Number(l.price_unit) < 0 ? linesOf(r).filter((x) => !(Number(x.price_unit) < 0)).flatMap(rates) : [])]);
+    return rates(l).every((rate) => allowed.has(rate));
+  };
   let stored = null;
   return linesOf(r).some((l) => {
     const key = keyOf(l);
     if (own.has(key)) return false;
     const ids = taxIdsOf(l);
     const like = ids.length === 1 && bare(l) ? amountTaxes : readTaxes;
-    if (ids.length ? serverTaxes(db, r, ids).some((s) => like(s) === like(l)) : plainRate(l)) return false;
+    if (ids.length ? serverTaxes(db, r, ids).some((s) => like(s) === like(l)) : plainAllowed(l)) return false;
     // A copy of an earlier order, or a template priced before the tax changed, keeps what was stored then.
     stored ??= new Set((originalDb.records['sale.order'] ?? []).flatMap(linesOf).map(keyOf));
     return !stored.has(key);
@@ -116,10 +141,14 @@ const spentOnly = (uses) => stable((uses ?? []).map((u) => Object.fromEntries(Ob
  * Set to Quotation keeps them), and a quotation's tax snapshot must be the one of its taxes.
  */
 function moneyError(db, before, r, ctx) {
-  // Invoiced quantities follow the order's invoices, which only a change to one of them moves.
   const lineKey = (l, i) => (settled(before?.state) ? i : l.sale_line_key ?? `#${i}`);
   const invoiced = new Map((before?.order_line ?? []).map((l, i) => [lineKey(l, i), Number(l.qty_invoiced) || 0]));
-  if ((r.order_line ?? []).some((l, i) => (Number(l.qty_invoiced) || 0) !== (invoiced.get(lineKey(l, i)) ?? 0)) && !touched(db, ctx, 'account.move', r.id)) return INVOICED_ERROR;
+  const rebilled = (r.order_line ?? []).flatMap((l, i) => ((Number(l.qty_invoiced) || 0) !== (invoiced.get(lineKey(l, i)) ?? 0) ? [i] : []));
+  if (rebilled.length) {
+    const { lines, unlinked } = invoicedQtyParts(db, 'sale.order', r);
+    const due = linesWithAddedQty(db, { ...r, order_line: lines }, 'qty_invoiced', unlinked);
+    if (rebilled.some((i) => Math.abs((Number(r.order_line[i].qty_invoiced) || 0) - (Number(due[i].qty_invoiced) || 0)) > 1e-6)) return INVOICED_ERROR;
+  }
   if (!settled(before?.state)) return forgedTaxes(db, ctx.originalDb ?? db, before, r) ? TAX_ERROR : null;
   const changed = (field, empty = null) => stable(before[field] ?? empty) !== stable(r[field] ?? empty);
   // Cancel gives the rewards back, which removes only what confirming recorded on them.
@@ -146,20 +175,19 @@ function companyError(db, before, r) {
     const owner = id ? read(db, model, id)?.company_id : null;
     return owner != null && owner !== company;
   };
-  const taxesOf = (o) => [...(o?.order_line ?? []), ...(o?.option_ids ?? [])].flatMap(lineTaxIds);
-  const had = new Set(moved ? [] : taxesOf(before));
+  // A tax is exempt only on the line that already had it.
+  const taxesOf = (o) => [...(o?.order_line ?? []), ...(o?.option_ids ?? [])].flatMap((l) => lineTaxIds(l).map((id) => [id, `${l.sale_line_key ?? `product ${l.product_id}`}:${id}`]));
+  const had = new Set(moved ? [] : taxesOf(before).map(([, key]) => key));
   const wrong = LINKS.find(([key, model]) => (moved || before[key] !== r[key]) && foreign(model, r[key]))?.[2]
-    ?? (taxesOf(r).some((id) => !had.has(id) && foreign('account.tax', id)) ? 'Taxes' : null);
+    ?? (taxesOf(r).some(([id, key]) => !had.has(key) && foreign('account.tax', id)) ? 'Taxes' : null);
   return wrong ? `${wrong}: select a record shared with or belonging to this company` : null;
 }
 
 export function extendSaleOrderControl(base) {
-  const unlocked = base.form.unlockedFields;
   return {
     ...base,
     form: {
       ...base.form,
-      unlockedFields: (r, db) => [...((typeof unlocked === 'function' ? unlocked(r, db) : unlocked) ?? []), ...(r.state === 'cancel' ? ['signature'] : [])],
       // Odoo action_draft: a cancelled order is a quotation again, keeping what was delivered and invoiced.
       buttons: [...base.form.buttons, { label: 'Set to Quotation', when: (r) => r.state === 'cancel',
         run: (db, r) => ({ db: write(db, 'sale.order', r.id, { state: 'draft', signature: '', signed_by: '', signed_on: null }) }) }],

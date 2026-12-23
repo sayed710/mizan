@@ -149,3 +149,42 @@ test('W1: cancelling closes what is open, keeps what is done, and a written stat
   assert.equal(read(saved, 'sale.order', sold.id).state, 'cancel');
   assert.deepEqual(search(saved, 'account.move').filter((m) => m.sale_id === sold.id).map((m) => m.state), ['cancel']);
 });
+
+test('a confirmation counts what was really delivered and only transfers that ship to the customer', () => {
+  const quoted = order(seed());
+  const forged = forge(quoted.db, 'sale.order', quoted.id, (o) => ({ state: 'sale', order_line: o.order_line.map((l) => ({ ...l, qty_delivered: 2 })) }));
+  assert.throws(() => sync(quoted.db, forged), /no delivery|do not match its validated transfers/);
+  for (const picking_type of ['incoming', 'internal']) {
+    const other = create(quoted.db, 'stock.picking', { picking_type, sale_id: quoted.id, state: 'ready', move_ids: [{ product_id: 7, qty: 2 }] });
+    assert.throws(() => sync(quoted.db, forge(other.db, 'sale.order', quoted.id, { state: 'sale' }), { author: 'boss', isAdmin: true }), /no delivery/, picking_type);
+  }
+});
+
+test('an edited invoice does not excuse another invoiced quantity', () => {
+  const quoted = taxedQuote();
+  const billed = press(press(quoted.db, quoted.id, 'Confirm'), quoted.id, 'Create Invoice', { method: 'regular' });
+  const move = search(billed, 'account.move').find((m) => m.sale_id === quoted.id);
+  const edited = forge(forge(billed, 'account.move', move.id, { ref: 'PO 12' }), 'sale.order', quoted.id, lines({ qty_invoiced: 0 }));
+  assert.throws(() => sync(billed, edited, { author: 'boss', isAdmin: false }), /follows its invoices/);
+});
+
+test('a line without a tax record takes only the rate of its product, or of what it discounts', () => {
+  const plain = create(seed(), 'product', { name: 'Old rate', type: 'service', tax_id: null, taxes_id: [], sale_tax: 10 });
+  const quoted = create(plain.db, 'sale.order', { partner_id: 3, order_line: [{ product_id: 7, qty: 1, price_unit: 100, tax: 0 }] });
+  const plus = (line) => () => sync(quoted.db, forge(quoted.db, 'sale.order', quoted.id, (o) => ({ order_line: [...o.order_line, ...[].concat(line)] })));
+  const service = { product_id: plain.id, qty: 1, price_unit: 50, tax: 10 };
+  assert.ok(plus(service)());
+  assert.ok(plus([service, { product_id: 7, qty: 1, price_unit: -5, tax: 10 }])());
+  assert.throws(plus({ ...service, tax: 3 }), /do not match/);
+  assert.throws(plus({ product_id: 7, qty: 1, price_unit: -5, tax: 10 }), /do not match/);
+});
+
+test("another company's tax stays only on the line that had it", () => {
+  const other = create(seed(), 'res.company', { name: 'Other Co' });
+  const tax = create(other.db, 'account.tax', { name: 'Other tax', amount: 5, amount_type: 'percent', type_tax_use: 'sale' });
+  const line = models['sale.order'].fields.order_line.onchange({ product_id: 7, qty: 1, price_unit: 100, tax_ids: [tax.id] }, 'tax_ids', tax.db, { company_id: 1 });
+  const quoted = create(tax.db, 'sale.order', { partner_id: 3, order_line: [line] });
+  const db = forge(quoted.db, 'account.tax', tax.id, { company_id: other.id });
+  assert.ok(sync(db, forge(db, 'sale.order', quoted.id, lines({ qty: 2 }))));
+  assert.throws(() => sync(db, forge(db, 'sale.order', quoted.id, (o) => ({ order_line: [...o.order_line, { ...line, product_id: 1, sale_line_key: 'new' }] }))), /Taxes: select a record/);
+});
