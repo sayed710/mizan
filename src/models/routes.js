@@ -42,6 +42,8 @@ export function routeAction(db, product, line = {}) {
  */
 function ruleAction(db, product, route) {
   const rules = (db.records['stock.rule'] ?? []).filter((r) => r.route_id === route.id && r.active !== false);
+  // A one-step receipt route holds no rule of its own (stock-rules.js rulesDict): its warehouse serves from stock.
+  if (!rules.length && (db.records['stock.warehouse'] ?? []).some((w) => w.reception_route_id === route.id)) return 'stock';
   if (!rules.length) throw new Error('The selected route has no applicable rule');
   const usage = (id) => read(db, 'stock.location', id)?.usage;
   if (rules.some((r) => r.action === 'buy' && usage(r.location_dest_id) === 'customer')) return 'dropship';

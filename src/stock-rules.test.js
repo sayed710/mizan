@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { create, read, search, undeclaredFields, unlink, write } from './orm.js';
 import { menusFor, models } from './models/index.js';
 import { seed } from './seed.js';
@@ -502,4 +503,78 @@ test('a route an older client syncs with supply lines in rule_ids keeps them (Qo
   const after = edited.records['stock.route'].find((r) => r.id === id);
   assert.equal(after.name, 'Old client make');
   assert.deepEqual(after.supply_rule_ids.map((l) => l.action), ['mto_make']);
+});
+
+test('a route the user archived stays archived on a rename, and comes back with the current steps only (Qodo #458)', () => {
+  let db = seed();
+  const id = mainWh(db).id;
+  db = write(db, 'stock.warehouse', id, { delivery_steps: 'pick_ship' });
+  db = write(db, 'stock.warehouse', id, { delivery_steps: 'ship_only' });
+  const route = mainWh(db).delivery_route_id;
+  const oneStep = [['pull', 'WH/Stock', 'Customers', 'Delivery Orders', 'make_to_stock']];
+  db = write(db, 'stock.route', route, { active: false });
+  assert.deepEqual(shape(db, route), []);
+
+  // An edit that does not touch the steps leaves the user's choice, on the client and on the server.
+  const renamed = write(db, 'stock.warehouse', id, { name: 'Central' });
+  for (const after of [renamed, applyDiff(db, diffDb(db, renamed))]) {
+    assert.deepEqual([read(after, 'stock.route', route).name, read(after, 'stock.route', route).active], ['Central: Deliver in 1 step (ship)', false]);
+    assert.deepEqual(shape(after, route), []);
+  }
+  // The Pick rule a step change retired stays archived when the route comes back.
+  assert.deepEqual(shape(write(renamed, 'stock.route', route, { active: true }), route), oneStep);
+  // A step change reopens it, as in Odoo.
+  assert.equal(read(write(renamed, 'stock.warehouse', id, { delivery_steps: 'pick_ship' }), 'stock.route', route).active, true);
+});
+
+test('the MTO rule comes back with its warehouse, and rule names follow the warehouse code (Qodo #458)', () => {
+  let db = seed();
+  let id;
+  ({ db, id } = create(db, 'stock.warehouse', { name: 'Second', code: 'SEC', company_id: 1 }));
+  db = ensureWarehouseLocations(db, id);
+  const mto = () => read(db, 'stock.rule', read(db, 'stock.warehouse', id).mto_pull_id);
+  assert.equal(mto().active, true);
+  db = write(db, 'stock.warehouse', id, { active: false });
+  assert.equal(mto().active, false);
+  db = write(db, 'stock.warehouse', id, { active: true });
+  assert.equal(mto().active, true);
+  db = write(db, 'stock.warehouse', id, { code: 'NEW' });
+  const names = search(db, 'stock.rule', { includeArchived: true }).filter((r) => r.warehouse_id === id).map((r) => r.name);
+  assert.ok(names.length >= 4 && names.every((name) => name.startsWith('NEW: ')), names.join(' | '));
+});
+
+test('a warehouse links only its own rule of each global route, and loses the link when the route goes (Qodo #458)', () => {
+  let db = seed();
+  const wh = mainWh(db);
+  assert.throws(() => write(db, 'stock.warehouse', wh.id, { mto_pull_id: wh.buy_pull_id }), /rule belonging to this warehouse/);
+  let custom;
+  ({ db, id: custom } = create(db, 'stock.route', { name: 'Custom', company_id: 1 }));
+  db = write(db, 'stock.rule', wh.buy_pull_id, { route_id: custom });
+  db = unlink(db, 'stock.route', [custom]);
+  assert.equal(mainWh(db).buy_pull_id, null);
+});
+
+test('a category on a one-step receipt route still sells from stock (Qodo #458)', () => {
+  let db = seed();
+  const lamp = read(db, 'product', 4);
+  db = write(db, 'product.category', lamp.categ_id, { route_id: mainWh(db).reception_route_id });
+  assert.equal(routeAction(db, { ...lamp, route_id: null }), 'stock');
+  let empty;
+  ({ db, id: empty } = create(db, 'stock.route', { name: 'Empty', company_id: 1 }));
+  assert.throws(() => routeAction(db, { ...lamp, route_id: empty }), /no applicable rule/);
+});
+
+test('a Pull & Push rule explains both moves in Arabic (Qodo #458)', () => {
+  // The language is read once, when the page loads: a fresh process stands for an Arabic page.
+  const script = `
+    globalThis.localStorage = { getItem: (key) => (/lang/.test(key) ? 'ar' : null), setItem() {} };
+    const { models } = await import('./src/models/index.js');
+    const { seed } = await import('./src/seed.js');
+    const db = seed();
+    const wh = db.records['stock.warehouse'][0];
+    const message = models['stock.rule'].fields.rule_message;
+    process.stdout.write(JSON.stringify(message.format(message.compute({ action: 'pull_push', location_src_id: wh.lot_stock_id, location_dest_id: wh.lot_stock_id, picking_type_id: wh.in_type_id }, db)).split('\\n')));`;
+  const lines = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script], { cwd: new URL('..', import.meta.url), encoding: 'utf8' }));
+  assert.equal(lines.length, 2);
+  for (const line of lines) assert.match(line, /^عند /);
 });
