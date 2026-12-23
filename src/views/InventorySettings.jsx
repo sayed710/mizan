@@ -2,7 +2,7 @@ import { SettingRow } from './Settings.jsx';
 import { t } from '../i18n.js';
 import { commit, getDb } from '../store.js';
 import { applyInventoryFeatureSettings, inventoryFeature } from '../models/inventory-features.js';
-import { SHIPPING_POLICIES } from '../models/common.js';
+import { SHIPPING_POLICIES, STOCK_CONFIRMATION_TYPES } from '../models/common.js';
 import { ANNUAL_MONTH_OPTIONS } from '../models/inventory-schedule.js';
 
 /** Inventory configuration blocks rendered inside Settings after Purchase. */
@@ -18,6 +18,8 @@ export function InventorySection({ db, company, readOnly, onWriteCompany, onErro
   const lotsOn = inventoryFeature(db, 'group_stock_production_lot');
   const hasLandedProduct = (db.records?.product ?? []).some((p) => p.landed_cost_ok && p.active !== false && (!p.company_id || p.company_id === company?.id));
   const generalJournals = (db.records?.['account.journal'] ?? []).filter((j) => j.active !== false && j.type === 'general' && (!j.company_id || j.company_id === company?.id));
+  // Odoo offers the SMS templates of transfers; none chosen sends the default message (Odoo's own template).
+  const smsTemplates = (db.records?.['sms.template'] ?? []).filter((tpl) => tpl.model === 'stock.picking' && (!tpl.company_id || tpl.company_id === company?.id));
   const monthVal = company?.annual_inventory_month === undefined ? '12' : (company.annual_inventory_month ?? '');
   return (
     <section className="settings-inventory" aria-label={t('Inventory')}>
@@ -62,6 +64,23 @@ export function InventorySection({ db, company, readOnly, onWriteCompany, onErro
           <input id="stock_move_email_validation" type="checkbox" checked={Boolean(company?.stock_move_email_validation)} disabled={readOnly || !company}
             onChange={(e) => onWriteCompany({ stock_move_email_validation: e.target.checked })} />
         </SettingRow>
+        <SettingRow id="stock_text_confirmation" label="Text Confirmation" description="Send an automatic confirmation Text Message when Delivery Orders are done">
+          <input id="stock_text_confirmation" type="checkbox" checked={Boolean(company?.stock_text_confirmation)} disabled={readOnly || !company}
+            onChange={(e) => onWriteCompany({ stock_text_confirmation: e.target.checked })} />
+          {company?.stock_text_confirmation && (
+            <div className="row">
+              <select id="stock_confirmation_type" aria-label={t('Confirmation Type')} disabled={readOnly} value={company.stock_confirmation_type || 'sms'}
+                onChange={(e) => onWriteCompany({ stock_confirmation_type: e.target.value })}>
+                {STOCK_CONFIRMATION_TYPES.map(([code, label]) => <option key={code} value={code}>{t(label)}</option>)}
+              </select>
+              <select id="stock_sms_confirmation_template_id" aria-label={t('SMS Template')} disabled={readOnly} value={company.stock_sms_confirmation_template_id ?? ''}
+                onChange={(e) => onWriteCompany({ stock_sms_confirmation_template_id: e.target.value ? Number(e.target.value) : null })}>
+                <option value="">{t('Delivery: Send by SMS Text Message')}</option>
+                {smsTemplates.map((tpl) => <option key={tpl.id} value={tpl.id}>{tpl.name}</option>)}
+              </select>
+            </div>
+          )}
+        </SettingRow>
       </div>
       <div className="settings-block" data-block="inventory_traceability">
         <h3>{t('Traceability')}</h3>
@@ -69,6 +88,12 @@ export function InventorySection({ db, company, readOnly, onWriteCompany, onErro
           <input id="group_stock_production_lot" type="checkbox" checked={lotsOn} disabled={readOnly}
             onChange={(e) => toggleFeature('group_stock_production_lot', e.target.checked)} />
         </SettingRow>
+        {lotsOn && (
+          <SettingRow id="module_product_expiry" label="Expiration Dates" description="Set expiration dates on lots & serial numbers">
+            <input id="module_product_expiry" type="checkbox" checked={inventoryFeature(db, 'module_product_expiry')} disabled={readOnly}
+              onChange={(e) => toggleFeature('module_product_expiry', e.target.checked)} />
+          </SettingRow>
+        )}
         {lotsOn && (
           <SettingRow id="group_lot_on_delivery_slip" label="Display Lots & Serial Numbers on Delivery Slips" description="Lots & Serial numbers will appear on the delivery slip">
             <input id="group_lot_on_delivery_slip" type="checkbox" checked={inventoryFeature(db, 'group_lot_on_delivery_slip')} disabled={readOnly}

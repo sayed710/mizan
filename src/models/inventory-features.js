@@ -10,6 +10,9 @@ export const INVENTORY_FEATURE_DEFAULTS = {
   group_lot_on_invoice: false,
   group_stock_multi_locations: true,
   group_stock_adv_location: true,
+  // Odoo's "Expiration Dates" (module_product_expiry): off in a new Odoo database, on here so that databases saved
+  // before the setting keep the expiry dates they always showed.
+  module_product_expiry: true,
 };
 
 export const INVENTORY_FEATURE_KEYS = Object.keys(INVENTORY_FEATURE_DEFAULTS);
@@ -47,8 +50,14 @@ export function resolveInventoryFeaturePatch(db, patch, { checkWarehouses = true
   }
   const multi = next.group_stock_multi_locations ?? inventoryFeature(db, 'group_stock_multi_locations');
   if (!multi) next.group_stock_adv_location = false;
+  // Expiration dates are kept on lots: switching them on switches lots on (product_expiry's _enable_tracking_numbers),
+  // switching lots off switches them off (stock's _onchange_group_stock_production_lot).
+  if (next.module_product_expiry === true && next.group_stock_production_lot === undefined) next.group_stock_production_lot = true;
   const lots = next.group_stock_production_lot ?? inventoryFeature(db, 'group_stock_production_lot');
-  if (!lots) next.group_lot_on_delivery_slip = false;
+  if (!lots) {
+    next.group_lot_on_delivery_slip = false;
+    next.module_product_expiry = false;
+  }
   return next;
 }
 

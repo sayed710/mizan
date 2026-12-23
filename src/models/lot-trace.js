@@ -5,6 +5,7 @@ import { lotExpiryModels } from './lot-expiry.js';
 import { defaultStockLocationId } from './stock-location.js';
 import { lineDestination } from './putaway.js';
 import { moProductionLocation } from './production-location.js';
+import { lotRecallButton } from './lot-recall.js';
 
 const matchesLot = (lot, item) => item?.product_id === lot.product_id
   && (item.lot_id === lot.id || (Boolean(item.lot_name) && item.lot_name === lot.name));
@@ -144,6 +145,8 @@ export const lotTraceModels = {
       form: {
         ...base.form,
         tabs: [...(base.form.tabs ?? []), { label: 'Traceability', fields: ['traceability_lines'], readonly: true }],
+        // Odoo 20: Transfers button > select the delivery lines > Actions > Send email (the product recall template).
+        buttons: [...(base.form.buttons ?? []), lotRecallButton],
       },
     };
   },
