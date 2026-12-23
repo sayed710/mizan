@@ -455,7 +455,7 @@ const orderLines = (label, priceField = 'list_price') => {
     const updated = base.onchange(line, key, db, record);
     return priceField === 'list_price' && read(db, 'product', updated.product_id)?.type === 'combo'
       ? { ...updated, price_unit: 0, tax_id: null, tax_ids: [], ...replaceTaxSnapshot(taxSnapshot(null)) } : updated;
-  }, fields: { ...base.fields, invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true }, sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true }, qty_delivered: { type: 'float', label: 'Delivered', readonly: true }, qty_invoiced: { type: 'float', label: 'Invoiced', readonly: true }, route_id: { type: 'many2one', relation: 'stock.route', label: 'Route' }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, readonly: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true } } };
+  }, fields: { ...base.fields, invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true }, sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true }, qty_delivered: { type: 'float', label: 'Delivered', readonly: true }, qty_invoiced: { type: 'float', label: 'Invoiced', readonly: true }, route_id: { type: 'many2one', relation: 'stock.route', label: 'Route', domain: (route) => route.sale_selectable === true }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, readonly: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true } } };
 };
 const invoiceStatus = (r, confirmed) => {
   if (r.state !== confirmed) return 'no';
@@ -931,7 +931,7 @@ export const salesModels = {
       is_storable: { type: 'boolean', label: 'Track Inventory' },
       categ: { type: 'char', label: 'Category', optional: 'hide' },
       pos_categ_ids: { type: 'many2many', relation: 'pos.category', label: 'Point of Sale Categories' },
-      route_id: { type: 'many2one', relation: 'stock.route', label: 'Route', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_adv_location') && !r?.route_id },
+      route_id: { type: 'many2one', relation: 'stock.route', label: 'Route', domain: (route) => route.product_selectable !== false, hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_adv_location') && !r?.route_id },
       weight: { type: 'float', label: 'Weight (kg)' },
       volume: { type: 'float', label: 'Volume' },
       landed_cost_ok: { type: 'boolean', label: 'Landed Cost' },

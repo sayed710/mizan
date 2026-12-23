@@ -25,7 +25,8 @@ const categoryFields = {
   name: { type: 'char', label: 'Product Categories', required: true, placeholder: 'e.g. Lamps' },
   display_name: { type: 'char', label: 'Full Path', compute: (r, db) => categoryPath(db, r.id) },
   parent_id: { ...relation('product.category', 'Parent Category'), placeholder: 'None' },
-  route_id: relation('stock.route', 'Routes'),
+  // Odoo product.category route_ids domain: routes applicable on product categories.
+  route_id: { ...relation('stock.route', 'Routes'), domain: (route) => route.product_categ_selectable === true },
   company_id: relation('res.company', 'Company'),
   property_cost_method: costing,
   property_valuation: valuation,
