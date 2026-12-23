@@ -5,6 +5,16 @@
 
 const patterns = {
   'Delay on {1}': 'المهلة في {1}',
+  '{1} % discount on sales price': 'خصم {1} % على سعر البيع',
+  '{1} % surcharge on sales price': 'زيادة {1} % على سعر البيع',
+  '{1} % discount on product cost': 'خصم {1} % على تكلفة المنتج',
+  '{1} % surcharge on product cost': 'زيادة {1} % على تكلفة المنتج',
+  '{1} % discount on {2}': 'خصم {1} % على {2}',
+  '{1} % surcharge on {2}': 'زيادة {1} % على {2}',
+  '+ {1} extra fee': '+ رسم إضافي {1}',
+  '- {1} rebate': '- تخفيض {1}',
+  'Fixed price {1}': 'سعر ثابت {1}',
+  'Recursive pricelist rules detected: {1}': 'قواعد قوائم أسعار متكررة: {1}',
   'The account code can only contain alphanumeric characters, dots, and dashes. (account code: {1})': 'يمكن أن يحتوي رمز الحساب على أحرف وأرقام ونقاط وشرطات فقط. (رمز الحساب: {1})',
   'Check number {1} is already used on this journal': 'رقم الشيك {1} مستخدم بالفعل في دفتر اليومية',
   'Unknown model {1} in the backup': 'نموذج غير معروف {1} في النسخة الاحتياطية',
