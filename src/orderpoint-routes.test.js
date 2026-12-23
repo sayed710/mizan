@@ -10,6 +10,7 @@ import { companyRouteId, defaultOrderpointRouteId, orderpointKind, orderpointRou
 import { replenishRoutes, runReplenish } from './models/product-replenish.js';
 import { billLineOf } from './models/purchase-links.js';
 import { applyDiff, diffDb } from './sync.js';
+import { returnPicking } from './models/picking.js';
 import { translate } from './i18n.js';
 
 const OP = 'stock.warehouse.orderpoint';
@@ -293,4 +294,29 @@ test('a make-to-order resupply belongs to the sale: the delivery waits for it, c
   // Cancelled before anything moved: every transfer of the chain is cancelled.
   const cancelled = run(confirmed, 'sale.order', so.id, 'Cancel');
   assert.deepEqual(search(cancelled, 'stock.picking').filter((p) => p.sale_id === so.id).map((p) => p.state), ['cancel', 'cancel', 'cancel']);
+});
+
+test('a returned resupply no longer covers the delivery; returning that return covers it again', () => {
+  const { db, route, depot } = setup();
+  const routed = write(db, 'product', 7, { route_ids: [companyRouteId(db, 'mto'), route.id] });
+  const so = create(routed, 'sale.order', { partner_id: 1, warehouse_id: depot.id, order_line: [{ product_id: 7, qty: 3, price_unit: 10, tax: 0 }] });
+  let next = run(so.db, 'sale.order', so.id, 'Confirm');
+  const [ship, receive, delivery] = search(next, 'stock.picking').filter((p) => p.sale_id === so.id).sort((a, b) => a.id - b.id);
+  for (const step of [ship, receive]) next = run(next, 'stock.picking', step.id, 'Validate');
+  // The depot has other stock, so only the supply of this sale holds the delivery back.
+  const other = create(next, 'stock.picking', { picking_type: 'incoming', partner_id: 2, company_id: 1, picking_type_id: depot.in_type_id, location_dest_id: depot.lot_stock_id, move_ids: [{ product_id: 7, qty: 10, quantity: 10 }], state: 'ready' });
+  next = run(other.db, 'stock.picking', other.id, 'Validate');
+  assert.equal(search(next, 'stock.quant').find((q) => q.product_id === 7 && q.location_id === depot.lot_stock_id).quantity, 13);
+  const deliver = (d, qty) => run(write(d, 'stock.picking', delivery.id, { move_ids: read(d, 'stock.picking', delivery.id).move_ids.map((m) => ({ ...m, quantity: qty })) }), 'stock.picking', delivery.id, 'Validate');
+  const giveBack = (d, id, qty) => {
+    const back = returnPicking(d, read(d, 'stock.picking', id));
+    const lines = read(back.db, 'stock.picking', back.id).move_ids.map((m) => ({ ...m, qty, quantity: qty }));
+    return { db: run(write(back.db, 'stock.picking', back.id, { move_ids: lines }), 'stock.picking', back.id, 'Validate'), id: back.id };
+  };
+  const partly = giveBack(next, receive.id, 1);
+  assert.equal(read(partly.db, 'stock.picking', partly.id).state, 'done');
+  assert.throws(() => deliver(partly.db, 3), /replenishment must be received/);
+  assert.equal(read(deliver(partly.db, 2), 'stock.picking', delivery.id).state, 'done', 'what stayed ships');
+  const again = giveBack(partly.db, partly.id, 1);
+  assert.equal(read(deliver(again.db, 3), 'stock.picking', delivery.id).state, 'done');
 });

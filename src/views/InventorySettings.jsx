@@ -100,6 +100,12 @@ export function InventorySection({ db, company, readOnly, onWriteCompany, onErro
               onChange={(e) => toggleFeature('group_lot_on_delivery_slip', e.target.checked)} />
           </SettingRow>
         )}
+        {lotsOn && (
+          <SettingRow id="group_lot_on_invoice" label="Display Lots & Serial Numbers on Invoices" description="Lots & Serial numbers will appear on the invoice">
+            <input id="group_lot_on_invoice" type="checkbox" checked={inventoryFeature(db, 'group_lot_on_invoice')} disabled={readOnly}
+              onChange={(e) => toggleFeature('group_lot_on_invoice', e.target.checked)} />
+          </SettingRow>
+        )}
       </div>
       <div className="settings-block" data-block="inventory_warehouse">
         <h3>{t('Warehouse')}</h3>

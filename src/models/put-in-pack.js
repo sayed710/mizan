@@ -1,5 +1,8 @@
 import { create, getActiveCompany, read, write } from '../orm.js';
 import { inventoryFeature } from './inventory-features.js';
+import { lineDestination } from './putaway.js';
+import { effectivePickingType } from './stock-location.js';
+import { packageLabelLink } from './stock-print.js';
 import {
   isContainerPackage, isEmptyPackageTree, outermostAncestorId, packageLocationId,
 } from './package-tree.js';
@@ -94,8 +97,27 @@ function splitLineByPackageSize(db, line, { anyExplicit, package_size, package_i
   return { db: next, lines: out };
 }
 
-/** Pack loose move lines (or place already-packed packages into a container) of `picking`. */
-export function putInPack(db, picking, { package_type_id = null, package_id = null, package_size = null } = {}) {
+/** Where the loose lines Put in Pack would pack are going, each place once, in line order. */
+export function packDestinations(picking) {
+  const { unpacked, toPack } = looseLinesToPack(picking?.move_ids ?? []);
+  return unpacked.length ? [...new Set(toPack.map((m) => lineDestination(picking, m)).filter(Boolean))] : [];
+}
+
+/**
+ * Pack loose move lines (or place already-packed packages into a container) of `picking`. Lines going to different
+ * places cannot share a package: `location_dest_id` (Odoo's stock.package.destination wizard) sends them all to the
+ * one chosen among their destinations first.
+ */
+export function putInPack(db, picking, { package_type_id = null, package_id = null, package_size = null, location_dest_id = null } = {}) {
+  if (location_dest_id) {
+    const places = packDestinations(picking);
+    if (places.length > 1) {
+      if (!places.includes(location_dest_id)) throw new Error('Choose one of the destinations of the products to pack');
+      const { toPack } = looseLinesToPack(picking.move_ids ?? []);
+      const moving = new Set(toPack);
+      picking = { ...picking, move_ids: picking.move_ids.map((m) => (moving.has(m) ? { ...m, location_dest_id } : m)) };
+    }
+  }
   const company = picking.company_id ?? 1;
   const active = getActiveCompany();
   if (active && active !== company) throw new Error('Transfer is not accessible in this company');
@@ -150,16 +172,44 @@ const putInPackWizard = (db, picking) => {
   const { unpacked, anyExplicit, toPack } = looseLinesToPack(picking.move_ids ?? []);
   const single = unpacked.length > 0 && toPack.length === 1 ? toPack[0] : null;
   const defSize = single ? (anyExplicit ? (Number(single.quantity) || 0) : (Number(single.qty) || 0)) : null;
+  // Odoo asks first where products going to different places should all go (stock.package.destination).
+  const places = packDestinations(picking);
+  const destination = places.length > 1 ? [
+    { name: 'destination_warning', type: 'alerts', label: 'Choose destination location', default: [{ code: 'destinations', level: 'warning', message: 'You are trying to put products going to different locations into the same package' }] },
+    { name: 'location_dest_id', type: 'many2one', relation: 'stock.location', label: 'Where do you want to send the products?', required: true, default: places[0], domain: (loc) => places.includes(loc.id) },
+  ] : [];
   return {
     title: 'Put in Pack',
     fields: [
+      ...destination,
       { name: 'package_type_id', type: 'many2one', relation: 'stock.package.type', label: 'Package Type', domain: (pt) => (pt.company_id ?? 1) === company },
       { name: 'package_id', type: 'many2one', relation: 'stock.quant.package', label: 'Destination Package', domain: (pkg) => isEligibleDestPackage(db, picking, pkg) },
       ...(single ? [{ name: 'package_size', type: 'float', label: 'Package Size', default: defSize }] : []),
     ],
-    defaults: () => ({ package_type_id: null, package_id: null, ...(single ? { package_size: defSize } : {}) }),
+    defaults: () => ({ package_type_id: null, package_id: null, ...(places.length > 1 ? { location_dest_id: places[0] } : {}), ...(single ? { package_size: defSize } : {}) }),
   };
 };
+
+/** The packages Put in Pack filled with loose lines: those its lines now go into that they did not before. */
+function packedPackageIds(before, after, values) {
+  if (!(before.move_ids ?? []).some((m) => !m.result_package_id)) return [];
+  const had = new Set((before.move_ids ?? []).map((m) => m.result_package_id).filter(Boolean));
+  const ids = new Set((after?.move_ids ?? []).map((m) => m.result_package_id).filter((id) => id && !had.has(id)));
+  if (values?.package_id && (after?.move_ids ?? []).some((m) => m.result_package_id === values.package_id)) ids.add(values.package_id);
+  return [...ids];
+}
+
+/**
+ * Put in Pack from the form. An operation type that auto-prints the package label opens the label page of the
+ * packages just filled (Odoo stock.move.line _post_put_in_pack_hook; placing packages in a container prints none).
+ */
+export function runPutInPack(db, picking, values = {}) {
+  const next = putInPack(db, picking, values ?? {});
+  const type = effectivePickingType(db, picking);
+  if (!type?.auto_print_package_label) return { db: next };
+  const ids = packedPackageIds(picking, read(next, 'stock.picking', picking.id), values);
+  return ids.length ? { db: next, go: packageLabelLink(ids, type.package_label_to_print) } : { db: next };
+}
 
 const removeFromPackageWizard = (db, picking) => {
   const ids = new Set(transferPackageIds(db, picking));
@@ -206,7 +256,7 @@ export function extendPickingForPackages(pickingDef) {
     label: 'Put in Pack',
     when: (r, db) => inventoryFeature(db, 'group_stock_tracking_lot') && !['done', 'cancel'].includes(r?.state) && (r?.move_ids?.length ?? 0) > 0,
     wizard: putInPackWizard,
-    run: (db, r, values) => ({ db: putInPack(db, r, values ?? {}) }),
+    run: (db, r, values) => runPutInPack(db, r, values ?? {}),
   };
   const removeBtn = {
     label: 'Remove from Package',
