@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { read } from '../orm.js';
 import { useDb } from '../store.js';
 import { t } from '../i18n.js';
@@ -22,6 +22,7 @@ import {
   shortCode,
 } from '../models/labels.js';
 import { labelsToZpl, zplNeedsUnicodeFont } from '../models/zpl.js';
+import { safeLabelsNext } from '../models/stock-print.js';
 import { BarcodeSvg } from './BarcodeSvg.jsx';
 
 const ALLOWED_MODELS = new Set(['product', 'stock.lot', 'stock.location', 'stock.picking', 'stock.quant.package']);
@@ -232,6 +233,23 @@ export function buildLabelsData(db, model, ids, state) {
   }
 }
 
+/**
+ * Starting choices a link sets (an operation type's auto-print formats): kind, format, type, zpl, price and unit;
+ * a value the page does not offer is ignored.
+ */
+export function linkedLabelOptions(model, params) {
+  const get = (key) => params?.get?.(key) ?? null;
+  const out = {};
+  const kind = model === 'stock.picking' && ['products', 'lots'].includes(get('kind')) ? get('kind') : 'products';
+  if (model === 'stock.picking' && get('kind')) Object.assign(out, { kind, format: resolveStoredFormat(model, kind), zplSize: defaultZplSize(model, kind) });
+  if (formatsForModel(model, kind).includes(get('format'))) out.format = get('format');
+  if (LABEL_TYPES.some((item) => item.id === get('type'))) out.type = get('type');
+  if (get('zpl') && Object.hasOwn(ZPL_SIZES, get('zpl'))) out.zplSize = get('zpl');
+  if (['0', '1'].includes(get('price'))) out.withPrice = get('price') === '1';
+  if (['0', '1'].includes(get('unit'))) out.perUnit = get('unit') === '1';
+  return out;
+}
+
 /** Label preview, ZPL export and print page (`#/labels/<model>?ids=1,2`). */
 export function Labels({ model, params }) {
   const db = useDb();
@@ -247,6 +265,7 @@ export function Labels({ model, params }) {
     pricelistId: '',
     withPrice: true,
     extra: '',
+    ...linkedLabelOptions(model, params),
   }));
   const setState = (patch) => setAll((prev) => ({ ...prev, ...patch }));
 
@@ -254,11 +273,9 @@ export function Labels({ model, params }) {
   const ids = rawIds.map(Number);
   const validIds = ALLOWED_MODELS.has(model) && ids.length > 0 && ids.every((n) => Number.isInteger(n) && n > 0);
   const records = validIds ? ids.map((n) => read(db, model, n)).filter(Boolean) : [];
-  if (!validIds || records.length !== ids.length) {
-    return <main className="action"><p className="empty" role="alert">{t('Record not found.')}</p></main>;
-  }
+  const found = validIds && records.length === ids.length;
 
-  const { pages, zpl, needsUnicodeFont, qrCache, error } = buildLabelsData(db, model, ids, state);
+  const { pages, zpl, needsUnicodeFont, qrCache, error } = found ? buildLabelsData(db, model, ids, state) : { pages: [], zpl: '' };
   const actionDisabled = Boolean(error) || (state.format === 'zpl' ? !zpl : !pages.length);
   const handleAction = () => {
     if (actionDisabled) return;
@@ -268,6 +285,24 @@ export function Labels({ model, params }) {
       window.print();
     }
   };
+  // Opened by an operation type's auto-print (after validation or Put in Pack): print once as it opens, then go on to
+  // the next labels it prints. An ordinary visit waits for the Print button.
+  const autoPrint = found && params?.get?.('autoprint') === '1';
+  const next = safeLabelsNext(params?.get?.('next') ?? null);
+  const action = useRef(handleAction);
+  action.current = handleAction;
+  useEffect(() => {
+    if (!autoPrint) return undefined;
+    const timer = setTimeout(() => {
+      action.current();
+      if (next) window.location.hash = next;
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [autoPrint, next]);
+
+  if (!found) {
+    return <main className="action"><p className="empty" role="alert">{t('Record not found.')}</p></main>;
+  }
 
   return (
     <main className="print-page labels-page">

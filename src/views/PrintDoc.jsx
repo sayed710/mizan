@@ -12,6 +12,7 @@ import { invoiceQrPayload, invoiceQrSettingsForCompany, qrMatrix } from '../mode
 import { documentCompany, addressLines, documentTaxBreakdown, effectiveInvoicePdfReportId } from '../models/company.js';
 import { invoiceCompanyCurrencyTaxes, invoiceTotalInWords, prepareOrderPrintLines, preparePrintInvoiceLines, printableInvoiceSigner } from '../models/invoicePrint.js';
 import { moveDocumentTitle } from '../models/accounting.js';
+import { invoiceLotTable } from '../models/invoice-lots.js';
 import { invoiceTaxLegalNotes, lineTaxDisplay } from '../models/taxes.js';
 import { companyCurrencyRecord, documentCurrency, formatCurrency } from '../money.js';
 import { dueTermLinesError, installments, invoiceInstallments, invoiceTermNote, termScheduleError } from '../models/terms.js';
@@ -428,6 +429,25 @@ function DocumentPaper({ db, model, def, layout, rec, proforma = false, report =
           );
         })()}
       </dl>
+      {model === 'account.move' && (() => {
+        // Odoo stock_account report_invoice: the lots and serial numbers delivered for what this invoice bills.
+        const lots = invoiceLotTable(db, rec);
+        if (!lots.length) return null;
+        return (
+          <table className="paper-lines paper-lots" style={{ width: '50%' }}>
+            <thead><tr><th>{t('Product')}</th><th className="num">{t('Quantity')}</th><th className="num">{t('SN/LN')}</th></tr></thead>
+            <tbody>
+              {lots.map((row, i) => (
+                <tr key={`${row.lot_id ?? row.lot_name}-${i}`}>
+                  <td>{row.product_name}</td>
+                  <td className="num">{display(db, { type: 'float', digits: [0, 3] }, row.quantity)}{row.uom_name ? ` ${t(row.uom_name)}` : ''}</td>
+                  <td className="num"><bdi>{row.lot_name}</bdi></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        );
+      })()}
       {model === 'account.move' && totalWords && (
         <p className="paper-amount-words"><span>{t('Total amount in words')}:</span> <strong>{totalWords}</strong></p>
       )}

@@ -9,6 +9,8 @@ import { warehouseModels } from './warehouse.js';
 import { externalLocationId, nextPickingName, resolvePickingTypeId, transferWarehouse, transitEdgeCode, warehouseTypeField } from './stock-location.js';
 import { transitTransferError } from './resupply.js';
 import { autoBatchOrWave } from './wave.js';
+import { inventoryFeature } from './inventory-features.js';
+import { AUTO_PRINT_DEFAULTS, LOT_LABEL_FORMATS, PACKAGE_LABEL_FORMATS, PRODUCT_LABEL_FORMATS } from './stock-print.js';
 
 const m2o = (relation, label, extra = {}) => ({ type: 'many2one', relation, label, ...extra });
 const CODES = [['incoming', 'Receipt'], ['outgoing', 'Delivery'], ['internal', 'Internal Transfer'], ['dropship', 'Dropship']];
@@ -27,6 +29,8 @@ export const WAREHOUSE_TYPES = [
 ];
 
 const types = (db) => db.records['stock.picking.type'] ?? [];
+/** Odoo shows the Hardware tab for receipts, deliveries and internal transfers only. */
+const noHardware = (r) => !['incoming', 'outgoing', 'internal'].includes(r?.code);
 const pickings = (db) => db.records['stock.picking'] ?? [];
 
 /**
@@ -159,6 +163,9 @@ function pickingTypeGuard(db, before, r) {
   if (r.return_picking_type_id && (!back || (back.company_id ?? 1) !== company)) return 'Select a return operation type in the same company';
   if (!CODES.some(([c]) => c === r.code)) return 'Select a type of operation';
   if (!['at_confirm', 'manual', 'by_date'].includes(r.reservation_method ?? 'at_confirm') || !['ask', 'always', 'never'].includes(r.create_backorder ?? 'ask')) return 'Select a valid reservation method and backorder policy';
+  for (const [key, options] of [['product_label_format', PRODUCT_LABEL_FORMATS], ['lot_label_format', LOT_LABEL_FORMATS], ['package_label_to_print', PACKAGE_LABEL_FORMATS]]) {
+    if (r[key] != null && r[key] !== '' && !options.some(([value]) => value === r[key])) return 'Select a valid label format to auto-print';
+  }
   for (const key of ['batch_max_pickings', 'batch_max_lines']) {
     if (r[key] != null && r[key] !== '' && (!Number.isInteger(Number(r[key])) || Number(r[key]) < 0)) {
       return 'Batch limits must be nonnegative integers';
@@ -257,6 +264,16 @@ export const pickingTypeModels = {
       wave_location_ids: { type: 'many2many', relation: 'stock.location', label: 'Locations', widget: 'many2many_tags', domain: (loc, r) => loc.usage === 'internal' && (loc.company_id ?? 1) === (r?.company_id ?? 1), hideWhen: (r) => !r?.auto_batch || !r?.wave_group_by_location },
       batch_max_pickings: { type: 'integer', label: 'Maximum Transfers per Batch', hideWhen: (r) => !r?.auto_batch },
       batch_max_lines: { type: 'integer', label: 'Maximum Lines per Batch', hideWhen: (r) => !r?.auto_batch },
+      // Hardware tab: what validation (and Put in Pack) prints by itself (Odoo auto_print_* fields).
+      auto_print_delivery_slip: { type: 'boolean', label: 'Delivery Slip', help: 'If this checkbox is ticked, Odoo will automatically print the delivery slip of a picking when it is validated.', hideWhen: noHardware },
+      auto_print_return_slip: { type: 'boolean', label: 'Return Slip', help: 'If this checkbox is ticked, Odoo will automatically print the return slip of a picking when it is validated.', hideWhen: noHardware },
+      auto_print_product_labels: { type: 'boolean', label: 'Product Labels', help: 'If this checkbox is ticked, Odoo will automatically print the product labels of a picking when it is validated.', hideWhen: noHardware },
+      product_label_format: { type: 'selection', label: 'Product Label Format to auto-print', options: PRODUCT_LABEL_FORMATS, hideWhen: (r) => noHardware(r) || !r?.auto_print_product_labels },
+      auto_print_lot_labels: { type: 'boolean', label: 'Lot/SN Labels', help: 'If this checkbox is ticked, Odoo will automatically print the lot/SN labels of a picking when it is validated.', hideWhen: (r, db) => noHardware(r) || !inventoryFeature(db, 'group_stock_production_lot') },
+      lot_label_format: { type: 'selection', label: 'Lot Label Format to auto-print', options: LOT_LABEL_FORMATS, hideWhen: (r, db) => noHardware(r) || !r?.auto_print_lot_labels || !inventoryFeature(db, 'group_stock_production_lot') },
+      auto_print_packages: { type: 'boolean', label: 'Package Content', help: 'If this checkbox is ticked, Odoo will automatically print the packages and their contents of a picking when it is validated.', hideWhen: (r, db) => noHardware(r) || !inventoryFeature(db, 'group_stock_tracking_lot') },
+      auto_print_package_label: { type: 'boolean', label: 'Package Label', help: 'If this checkbox is ticked, Odoo will automatically print the package label when "Put in Pack" button is used.', hideWhen: (r, db) => noHardware(r) || !inventoryFeature(db, 'group_stock_tracking_lot') },
+      package_label_to_print: { type: 'selection', label: 'Print label as:', options: PACKAGE_LABEL_FORMATS, hideWhen: (r, db) => noHardware(r) || !r?.auto_print_package_label || !inventoryFeature(db, 'group_stock_tracking_lot') },
       count_picking_draft: count('Draft', (p) => p.state === 'draft'),
       count_picking_ready: count('Ready', (p) => p.state === 'ready'),
       count_picking_waiting: count('Waiting', (p) => p.state === 'waiting'),
@@ -265,7 +282,8 @@ export const pickingTypeModels = {
       count_picking: count('To Process', (p) => OPEN.includes(p.state)),
     },
     defaults: () => ({ code: 'incoming', active: true, sequence: 10, reservation_method: 'at_confirm', reservation_days_before: 0, reservation_days_before_priority: 0,
-      create_backorder: 'ask', use_create_lots: true, use_existing_lots: true, show_entire_packs: false, auto_batch: false, batch_group_by_partner: false, batch_group_by_destination: false, batch_group_by_src_loc: false, batch_group_by_dest_loc: false, batch_auto_confirm: true, wave_group_by_product: false, wave_group_by_category: false, wave_category_ids: [], wave_group_by_location: false, wave_location_ids: [], batch_max_pickings: 0, batch_max_lines: 0, color: 0 }),
+      create_backorder: 'ask', use_create_lots: true, use_existing_lots: true, show_entire_packs: false, auto_batch: false, batch_group_by_partner: false, batch_group_by_destination: false, batch_group_by_src_loc: false, batch_group_by_dest_loc: false, batch_auto_confirm: true, wave_group_by_product: false, wave_group_by_category: false, wave_category_ids: [], wave_group_by_location: false, wave_location_ids: [], batch_max_pickings: 0, batch_max_lines: 0, color: 0,
+      auto_print_delivery_slip: false, auto_print_return_slip: false, auto_print_product_labels: false, auto_print_lot_labels: false, auto_print_packages: false, auto_print_package_label: false, ...AUTO_PRINT_DEFAULTS }),
     prepareCreate: (db, vals) => ({ db, vals: vals?.move_type ? vals : { ...vals, move_type: read(db, 'res.company', vals?.company_id ?? 1)?.picking_policy || 'direct' } }),
     onchange: (r, key, db) => (key === 'code' || key === 'warehouse_id' ? codeDefaults(db, r) : {}),
     guard: pickingTypeGuard,
@@ -281,6 +299,7 @@ export const pickingTypeModels = {
       groups: [['code', 'sequence_code', 'warehouse_id', 'company_id'], ['default_location_src_id', 'default_location_dest_id', 'return_picking_type_id', 'barcode', 'active']],
       tabs: [
         { label: 'General', fields: ['reservation_method', 'reservation_days_before', 'reservation_days_before_priority', 'move_type', 'create_backorder', 'use_create_lots', 'use_existing_lots', 'show_entire_packs', 'auto_batch', 'batch_group_by_partner', 'batch_group_by_destination', 'batch_group_by_src_loc', 'batch_group_by_dest_loc', 'batch_auto_confirm', 'wave_group_by_product', 'wave_group_by_category', 'wave_category_ids', 'wave_group_by_location', 'wave_location_ids', 'batch_max_pickings', 'batch_max_lines'] },
+        { label: 'Hardware', when: (r) => !noHardware(r), fields: ['auto_print_delivery_slip', 'auto_print_return_slip', 'auto_print_product_labels', 'product_label_format', 'auto_print_lot_labels', 'lot_label_format', 'auto_print_packages', 'auto_print_package_label', 'package_label_to_print'] },
         { label: 'Overview', fields: ['count_picking_draft', 'count_picking_ready', 'count_picking_waiting', 'count_picking_late', 'count_picking_backorders', 'count_picking'] },
       ],
     },
