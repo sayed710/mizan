@@ -9,6 +9,7 @@ import { countryIdFor, countryReferenceError, stateIdFor } from './country.js';
 import { isMethodLineJournal, preferredPaymentMethodLineError } from './paymentmethod-helpers.js';
 import { isAuditedPartner } from './auditRules.js';
 import { models } from '../registry.js';
+import { companyFilter } from './company.js';
 import { applyStageWon, daysBetween, DEFAULT_PROBABILITY, finalizeLead, guardLead, inWonStage, prepareLead, proratedRevenue, stageOnchange } from './crm-lifecycle.js';
 
 const INVOICE_SENDING_METHODS = [['email', 'Email'], ['manual', 'Download']];
@@ -688,10 +689,13 @@ export function isWonLead(db, r) {
   return r.probability === 100;
 }
 
-/** Opportunities of a contact and its child contacts, archived (lost) ones included. */
+const isLostLead = (r) => r.active === false && (!!r.lost_reason_id || r.probability === 0);
+
+/** Opportunities of a contact and its child contacts in the allowed companies, the lost ones included. */
 function partnerOpportunities(db, partnerId) {
   const family = partnerDescendantIds(db, partnerId);
-  return search(db, 'crm.lead', { includeArchived: true }).filter((l) => l.type !== 'lead' && family.has(l.partner_id));
+  return companyFilter(db, search(db, 'crm.lead', { includeArchived: true }), 'crm.lead')
+    .filter((l) => l.type !== 'lead' && family.has(l.partner_id) && (l.active !== false || isLostLead(l)));
 }
 
 /** Lead → opportunity; creates the customer from the lead's company/contact when none is set. */
@@ -1334,7 +1338,7 @@ export const crmModels = {
         { id: 'ongoing', label: 'Ongoing', fn: (r) => r.active !== false && !r.is_won_stage },
         { id: 'overdue', label: 'Overdue', fn: (r) => r.active !== false && !r.is_won_stage && !r.date_closed && r.date_deadline && r.date_deadline < today() },
         { id: 'rotting', label: 'Rotting', fn: (r) => !!r.is_rotting },
-        { id: 'lost', label: 'Lost', includeArchived: true, fn: (r) => r.active === false && (!!r.lost_reason_id || r.probability === 0) },
+        { id: 'lost', label: 'Lost', includeArchived: true, fn: isLostLead },
       ],
       [
         { id: 'upcoming', label: 'Upcoming Closings', fn: (r) => !r.date_deadline || r.date_deadline >= `${today().slice(0, 7)}-01` },

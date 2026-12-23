@@ -179,6 +179,11 @@ test('reports count opportunities only; the contact button includes child contac
   const rec = read(db, 'res.partner', company.id);
   assert.equal(smart.value(db, rec), 2);
   assert.ok(smart.target(rec, db).includes(`rel=partner_id:${company.id},${child.id}`));
+  // The number is that of the list the button opens: not archived without being lost, not another company's.
+  const other = create(db, 'res.company', { name: 'Other Co' });
+  const foreign = create(other.db, 'crm.lead', { name: 'C', partner_id: company.id, company_id: other.id });
+  const kept = write(create(foreign.db, 'crm.lead', { name: 'D', partner_id: company.id, probability: 30 }).db, 'crm.lead', b.id, { active: false });
+  assert.equal(smart.value(kept, rec), 2);
   assert.ok(unlink(db, 'crm.lead', [b.id]));
 });
 
