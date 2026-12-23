@@ -1941,6 +1941,8 @@ const ar = {
   'To Receive': 'للاستلام', Remote: 'عن بُعد', 'Open Tasks': 'مهام مفتوحة', Late: 'متأخرة', 'My Tickets': 'تذاكري', Open: 'مفتوحة', Urgent: 'عاجلة',
   // fields
   Name: 'الاسم', Company: 'شركة', Email: 'البريد الإلكتروني', Phone: 'الهاتف', City: 'المدينة', Country: 'الدولة', 'Tax ID': 'الرقم الضريبي',
+  'This sales team has leads of another company: move them to another team first': 'يضم فريق المبيعات هذا عملاء محتملين من شركة أخرى: انقلهم إلى فريق آخر أولاً',
+  'This sales team belongs to another company': 'فريق المبيعات هذا يتبع شركة أخرى',
   Tags: 'الوسوم', Opportunity: 'الفرصة', Contact: 'جهة الاتصال', 'Expected Revenue': 'الإيراد المتوقع', 'Probability (%)': 'الاحتمالية (%)',
   Stage: 'المرحلة', Salesperson: 'مندوب المبيعات', 'Expected Closing': 'الإغلاق المتوقع', 'Created on': 'تاريخ الإنشاء', Priority: 'الأولوية',
   Notes: 'ملاحظات', 'Product Name': 'اسم المنتج', 'Internal Reference': 'المرجع الداخلي', 'Product Type': 'نوع المنتج', Category: 'الفئة',
@@ -2534,7 +2536,7 @@ const ar = {
   'Recovered Components': 'المكونات المستردة', 'Quantity Producing': 'الكمية قيد الإنتاج', 'Backorder of': 'طلب متأخر من',
   'The quantity to scrap must be positive': 'كمية الإتلاف يجب أن تكون موجبة', 'The quantity to unbuild must be positive': 'كمية التفكيك يجب أن تكون موجبة',
   'Sales Teams': 'فرق المبيعات', 'Sales Team': 'فريق المبيعات', 'Team Leader': 'قائد الفريق', 'Auto Assignment': 'التوزيع التلقائي',
-  'Country Rule': 'قاعدة الدولة', 'Tag Rule': 'قاعدة الوسم', 'Leads per 30 days (0 = unlimited)': 'العملاء المحتملون لكل 30 يومًا (0 = بلا حد)', 'Assign Leads': 'توزيع العملاء المحتملين',
+  'Country Rule': 'قاعدة الدولة', 'Tag Rule': 'قاعدة الوسم', 'Leads per 30 days (empty = no limit, 0 = out of rotation)': 'العملاء المحتملون لكل 30 يومًا (فارغ = بلا حد، 0 = خارج التوزيع)', 'Assign Leads': 'توزيع العملاء المحتملين',
   'Automated Probability (%)': 'الاحتمال التلقائي (%)', 'Assigned on': 'تاريخ التوزيع',
   'WhatsApp Templates': 'قوالب واتساب', 'WhatsApp Messages': 'رسائل واتساب', Templates: 'القوالب', Conversations: 'المحادثات',
   Utility: 'خدمية', Authentication: 'المصادقة', 'Applies to': 'ينطبق على', Header: 'الترويسة', Body: 'النص', Footer: 'التذييل',

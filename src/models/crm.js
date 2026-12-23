@@ -9,6 +9,7 @@ import { countryIdFor, countryReferenceError, stateIdFor } from './country.js';
 import { isMethodLineJournal, preferredPaymentMethodLineError } from './paymentmethod-helpers.js';
 import { isAuditedPartner } from './auditRules.js';
 import { models } from '../registry.js';
+import { leadTeamError } from './crmteams.js';
 
 const INVOICE_SENDING_METHODS = [['email', 'Email'], ['manual', 'Download']];
 const VALID_INVOICE_SENDING_METHODS = new Set(INVOICE_SENDING_METHODS.map(([k]) => k));
@@ -1314,6 +1315,7 @@ export const crmModels = {
     },
     defaults: () => ({ type: 'opportunity', probability: 10, user: 'Admin', priority: 0, tag_ids: [], create_date: today(), date_last_stage_update: today() }),
     createDefaults: (db, vals) => ({ stage_id: defaultStage(db, 'crm.stage', 'team_ids', vals.team_id) }),
+    guard: leadTeamError,
     filters: [
       [{ id: 'mine', label: 'My Pipeline', fn: (r) => r.user === 'Admin' }, { id: 'unassigned', label: 'Unassigned', fn: (r) => !r.user }],
       [
