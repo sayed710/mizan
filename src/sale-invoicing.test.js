@@ -182,7 +182,7 @@ test('delivery W2: a product added on the delivery becomes an order line, billed
   assert.throws(() => applyDiff(base, diffDb(base, forged), CLERK), /match|deliver/i);
   // The order stays locked for anything but the delivered lines: not a price of one's own, not an undelivered product.
   for (const change of [(l, i) => (i === 1 ? { ...l, price_unit: 1 } : l), (l, i) => (i === 1 ? { ...l, product_id: 4 } : l),
-    (l, i) => (i === 1 ? { ...l, name: 'Something else' } : l)]) {
+    (l, i) => (i === 1 ? { ...l, name: 'Something else' } : l), (l) => ({ ...l, sale_line_key: 'same' })]) {
     const bad = write(db, 'sale.order', order.id, { order_line: lines.map(change) });
     assert.throws(() => applyDiff(base, diffDb(base, bad), CLERK), /locked|match/i);
   }

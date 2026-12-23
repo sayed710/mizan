@@ -151,6 +151,9 @@ export function linesAddedByDelivery(db, before, r) {
   const known = before.order_line?.length ?? 0;
   const added = (r.order_line ?? []).slice(known);
   if (!added.length || new Set(added.map((l) => l.product_id)).size !== added.length) return false;
+  // A key of its own, or none yet: with another line's, its invoices would count for that line.
+  const keys = r.order_line.map((l) => l.sale_line_key).filter(Boolean);
+  if (new Set(keys).size !== keys.length) return false;
   const delivered = new Set((db.records['stock.picking'] ?? [])
     .filter((p) => p.sale_id === r.id && p.state === 'done' && ['outgoing', 'dropship'].includes(p.picking_type) && !reversesFlow(db, p))
     .flatMap((p) => (p.move_ids ?? []).map((m) => m.product_id)));
