@@ -200,7 +200,7 @@ export const timesheetPlusModels = {
         { label: 'Reset to Draft', admin: true, when: (r) => isTimesheet(r) && r.validated, run: (db, r) => {
           // Un-validated hours stop counting as delivered on the sales order.
           const reset = write(db, model, r.id, { validated: false, validated_by: '', validated_on: null });
-          return { db: r.so_id ? syncDelivered(reset, r.so_id, [r.so_line_index]) : reset };
+          return { db: r.so_id ? syncDelivered(reset, r.so_id, r.billable === 'billable_time' ? [r.so_line_index] : []) : reset };
         } },
         { label: 'Start Timer', when: (r) => isTimesheet(r) && !r.validated && !r.timer_start, run: (db, r) => ({ db: write(db, model, r.id, { timer_start: new Date().toISOString(), amount: cost(db, r) }) }) },
         { label: 'Stop Timer', when: (r) => isTimesheet(r) && !!r.timer_start, run: (db, r) => ({ db: stopTimer(db, r.id, new Date().toISOString()) }) },

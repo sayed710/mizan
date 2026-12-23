@@ -157,9 +157,10 @@ export function linesAddedByDelivery(db, before, r) {
   return added.every((line) => {
     if (!delivered.has(line.product_id)) return false;
     const expected = withDeliveredProducts(db, before, [{ product_id: line.product_id, qty: line.qty_delivered }]).order_line[known];
-    // The whole line is the generated one, apart from its key and its quantities, which other rules check.
+    // The whole line is the generated one, apart from its key, its quantities, which other rules check, and the lead time
+    // the product had when it was delivered.
     const filled = (v) => (!v || (typeof v === 'object' && !Object.keys(v).length) ? null : v);
-    return Boolean(expected) && Object.keys({ ...expected, ...line }).filter((k) => !['sale_line_key', 'qty_delivered', 'qty_invoiced'].includes(k))
+    return Boolean(expected) && Object.keys({ ...expected, ...line }).filter((k) => !['sale_line_key', 'qty_delivered', 'qty_invoiced', 'customer_lead'].includes(k))
       .every((k) => stableValue(filled(line[k])) === stableValue(filled(expected[k])));
   });
 }
@@ -354,7 +355,7 @@ const deliveryClosed = (db, order, line) => {
  */
 const manualDelivery = (db, order, line, index) => !line.expense_id && !line.is_reward && !line.is_delivery
   && read(db, 'product', line.product_id)?.type === 'service'
-  && !(db.records['account.analytic.line'] ?? []).some((t) => !t.move_id && t.validated && t.billable === 'billable_time' && t.so_id === order.id && t.so_line_index === index);
+  && !(db.records['account.analytic.line'] ?? []).some((t) => !t.move_id && (!t.category || t.category === 'timesheet') && t.validated && t.billable === 'billable_time' && t.so_id === order.id && t.so_line_index === index);
 function setDelivered(db, order, values = {}) {
   const order_line = order.order_line.map((l, i) => {
     const typed = values[`line_${i}`];

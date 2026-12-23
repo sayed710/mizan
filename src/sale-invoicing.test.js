@@ -213,6 +213,12 @@ test('delivery W7: a service no other source counts takes its delivered quantity
   assert.equal(delivered(valid), 3);
   const reset = models['account.analytic.line'].form.buttons.find((b) => b.label.startsWith('Reset'));
   assert.equal(delivered(reset.run(valid, read(valid, 'account.analytic.line', time.id)).db), 0);
+  // Time that is not billed by the hour, and other analytic lines, never made the quantity: it stays typed by hand.
+  for (const vals of [{ billable: 'non_billable' }, { billable: 'billable_time', category: 'other' }]) {
+    const other = create(db, 'account.analytic.line', { date: today(), employee_id: 1, project_id: 1, unit_amount: 3, so_id: order.id, so_line_index: 0, validated: true, ...vals });
+    assert.equal(models['sale.order'].form.buttons.find((b) => b.label === 'Delivered Quantities').when(read(other.db, 'sale.order', order.id), other.db), true);
+    if (!vals.category) assert.equal(delivered(reset.run(other.db, read(other.db, 'account.analytic.line', other.id)).db), 4);
+  }
 });
 
 test('the flow measured on Odoo: down payment, regular invoice, then what a partial delivery adds', () => {
