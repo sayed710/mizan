@@ -8,6 +8,8 @@ import { invoiceTaxGroups } from './ledger.js';
 
 /** Odoo's picking_policy / move_type. */
 export const SHIPPING_POLICIES = [['direct', 'As soon as possible, with back orders'], ['one', 'When all products are ready']];
+/** Odoo res.company stock_confirmation_type: how a done delivery is confirmed by text (stock_sms adds SMS). */
+export const STOCK_CONFIRMATION_TYPES = [['sms', 'SMS']];
 
 /** Landed cost split methods; keys stay fixed for stored records and 'value' displays as By Current Cost. */
 export const LANDED_SPLIT_METHODS = [
