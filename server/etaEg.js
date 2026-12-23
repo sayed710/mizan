@@ -35,6 +35,7 @@ export function etaConfig(env = process.env) {
     clientSecret: clean(env?.MIZAN_ETA_CLIENT_SECRET),
     taxpayerId: clean(env?.MIZAN_ETA_TAXPAYER_ID),
     signerUrl: clean(env?.MIZAN_ETA_SIGNER_URL),
+    signerToken: clean(env?.MIZAN_ETA_SIGNER_TOKEN),
     unsignedTest: clean(env?.MIZAN_ETA_UNSIGNED_TEST) === '1',
     idUrl: trimSlash(clean(env?.MIZAN_ETA_ID_URL) || DEFAULT_ID_URL),
     apiUrl: trimSlash(clean(env?.MIZAN_ETA_API_URL) || DEFAULT_API_URL),
@@ -64,9 +65,12 @@ function isEtaTestAddress(url) {
   }
 }
 
+/** Credentials and documents go to the configured address only: a redirect is an error answer, not a new address. */
+const etaFetch = (url, init) => globalThis.fetch(url, { ...init, redirect: 'manual' });
+
 function sanitize(text, cfg, extraSecrets = []) {
   let out = String(text ?? '');
-  for (const secret of [cfg.clientSecret, cfg.clientId, ...extraSecrets]) {
+  for (const secret of [cfg.clientSecret, cfg.clientId, cfg.signerToken, ...extraSecrets]) {
     if (secret) out = out.replaceAll(secret, '[redacted]');
   }
   return out;
@@ -144,7 +148,7 @@ async function signSerialized(cfg, serialized, fetchFn) {
   try {
     res = await fetchFn(cfg.signerUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', ...(cfg.signerToken ? { Authorization: `Bearer ${cfg.signerToken}` } : {}) },
       body: serialized,
       signal: AbortSignal.timeout(ETA_TIMEOUT_MS),
     });
@@ -467,7 +471,7 @@ export async function submitEtaDocument(env, store, { id }) {
   const serialized = serializeEta(docToSign);
   const parties = etaParties(docToSign);
   const attemptId = randomUUID();
-  const fetchFn = globalThis.fetch;
+  const fetchFn = etaFetch;
   const existingMeta = parseAttemptMeta(move0.eta_attempt_meta);
   const priorUuids = [...new Set([
     ...(existingMeta?.priorUuids ?? []),
@@ -804,7 +808,7 @@ export async function refreshEtaStatus(env, store, { id }) {
   const priorUuids = attemptMeta?.priorUuids ?? [];
   const priorSubmissionUuids = attemptMeta?.priorSubmissionUuids ?? [];
 
-  const fetchFn = globalThis.fetch;
+  const fetchFn = etaFetch;
   let token = await fetchToken(cfg, fetchFn);
   let recoveredLongId = null;
   let recoveredSubUuid = null;

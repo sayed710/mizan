@@ -420,6 +420,21 @@ test('ETA submit: secrets never appear in thrown errors or in the db', async () 
   assert.ok(!serializedDb.includes('BEARER-SECRET-TOKEN-5544'));
 });
 
+test('no ETA call follows a redirect, and the signer gets its token', async () => {
+  const ctx = egSetup();
+  const id = postInvoice(ctx);
+  const calls = mockEtaFetch({
+    tokenHandler: () => jsonResponse({ access_token: 'T', expires_in: 3600 }),
+    signerHandler: () => new Response('SIG', { status: 200 }),
+    submitHandler: () => new Response('', { status: 307, headers: { location: 'https://elsewhere.example/' } }),
+  });
+  await submitEtaDocument(baseEnv({ MIZAN_ETA_SIGNER_TOKEN: 'shared-signer-secret' }), makeStore(ctx), { id }).catch(() => {});
+  assert.equal(calls.submit.length, 1);
+  for (const { url, init } of [...calls.token, ...calls.signer, ...calls.submit]) assert.equal(init.redirect, 'manual', url);
+  assert.equal(calls.signer[0].init.headers.Authorization, 'Bearer shared-signer-secret');
+  assert.notEqual(read(ctx.db, 'account.move', id).eta_state, 'submitted');
+});
+
 test('ETA config & integrationStatus: eta is false when any required env var is missing, and unconfirmed options are configurable', () => {
   const full = baseEnv();
   assert.equal(integrationStatus(full).eta, true);

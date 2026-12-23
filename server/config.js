@@ -34,6 +34,7 @@ export const CONFIG = [
   { name: 'MIZAN_ETA_CLIENT_SECRET', kind: 'secret', about: 'ETA e-invoicing client secret.' },
   { name: 'MIZAN_ETA_TAXPAYER_ID', kind: 'text', about: 'Registration number the ETA credentials belong to; other issuers are refused.' },
   { name: 'MIZAN_ETA_SIGNER_URL', kind: 'text', about: 'Local signing service that uses the ETA USB token and returns a CAdES-BES signature; `scripts/eta-signer.ps1` is one for Windows.' },
+  { name: 'MIZAN_ETA_SIGNER_TOKEN', kind: 'secret', about: 'Shared random text sent to the signing service as a bearer token; `scripts/eta-signer.ps1` requires it (16 characters or more).' },
   { name: 'MIZAN_ETA_UNSIGNED_TEST', kind: 'flag', about: '`1` files unsigned version 0.9 documents, which need no signer or USB token; refused outside the ETA test environment.' },
   { name: 'MIZAN_ETA_ID_URL', kind: 'text', default: 'https://id.preprod.eta.gov.eg', about: 'ETA identity (token) service base URL.' },
   { name: 'MIZAN_ETA_API_URL', kind: 'text', default: 'https://api.preprod.invoicing.eta.gov.eg', about: 'ETA invoicing API base URL.' },
