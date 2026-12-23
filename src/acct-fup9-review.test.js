@@ -325,7 +325,7 @@ test('Finding 2: scheduled runs retain pending manual letter on email+letter and
   });
   const pSms = create(smsLetterLvl.db, 'res.partner', {
     name: 'SMS Letter Customer',
-    mobile: '+201001234567',
+    phone: '+201001234567',
     customer_rank: 1,
   });
   smsDb = makeOverdueInvoice(pSms.db, { partnerId: pSms.id, dueDate: due, amount: 120 }).db;
@@ -579,7 +579,7 @@ test('Finding 6: live follow-up actions ignore historical/future report dates on
   }).db;
   const p = create(clientDb, 'res.partner', {
     name: 'Historical Action Customer',
-    mobile: '+201001234567',
+    phone: '+201001234567',
     customer_rank: 1,
   });
   clientDb = makeOverdueInvoice(p.db, { partnerId: p.id, dueDate: '2025-01-01', amount: 100 }).db;

@@ -341,7 +341,7 @@ test('pcl: tax unit return submit updates tax_lock_date across all member compan
   const c2Type = create(db, 'account.return.type', {
     name: 'VAT Member',
     company_id: c2.id,
-    periodicity: 'monthly',
+    deadline_periodicity: 'monthly',
     tax_payable_account_id: read(db, 'res.company', c2.id).account_default_payable_id,
     tax_receivable_account_id: read(db, 'res.company', c2.id).account_default_receivable_id,
     payment_partner_id: type.payment_partner_id,

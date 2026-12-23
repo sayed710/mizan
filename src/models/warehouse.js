@@ -15,7 +15,7 @@ import { receiptChain, ruleChain, stepForecast } from './rule-steps.js';
 import { packageRouteIds } from './stock-rule-search.js';
 import { productSupplyKind } from './product-routes.js';
 import { addDays, today } from './common.js';
-import { plannedPushes, pushDoneLines, pushedFeeding, reportPlannedPush, takesLine, validateThenPush, withTransparentPushes } from './push-steps.js';
+import { hasPushRule, plannedPushes, pushDoneLines, pushedFeeding, takesLine, validateThenPush, withTransparentPushes } from './push-steps.js';
 
 export { mainWarehouse };
 
@@ -336,10 +336,11 @@ export function validateWarehousePicking(db, picking, options = {}) {
   // pushed, or a pull step waiting for this one at its destination. The other lines (another route, a product added by
   // hand) are pushed by their own rules. A return is not pushed here: it brings goods back to where they were taken from.
   // `options.push === false`: the server repeating a client's validation, whose pushed steps come with the client's data.
+  // Automatic push rules only change this transfer's own destination, so they apply there too.
   const linked = search(db, 'stock.picking').filter((step) => step.move_orig_picking_id === r.id);
   const taken = (line) => linked.some((step) => takesLine(db, r, step, line));
   const mayPush = options.push !== false && !r.return_of;
-  const sent = mayPush ? withTransparentPushes(db, r, (line) => !taken(line)) : r;
+  const sent = r.return_of ? r : withTransparentPushes(db, r, (line) => !taken(line));
   const start = sent === r ? db : write(db, 'stock.picking', r.id, { location_dest_id: sent.location_dest_id, move_ids: sent.move_ids });
   const before = new Set(search(db, 'stock.picking').map((p) => p.id));
   const baseValidate = salesModels['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
@@ -419,7 +420,10 @@ export function validateWarehousePicking(db, picking, options = {}) {
     // _assign_picking); the other lines are pushed; a step that takes none waits for the pushed step that feeds it.
     const kept = done.filter(taken);
     const takers = kept.length ? waitingFor(next, r.id).filter((step) => kept.some((line) => takesLine(next, r, step, line))) : [];
-    if (takers.length) next = settle(next, takers, kept, false);
+    // A line no step asked for and no push rule takes on goes with the lines of the first step served, as long as the
+    // automatic rules left it where this transfer was going.
+    const strays = takers.length && sent === r ? rest.filter((line) => !hasPushRule(next, validated, line)) : [];
+    if (takers.length) next = settle(next, takers, [...kept, ...strays], false);
     ({ db: next, ids: pushed } = pushDoneLines(next, validated, rest, { date: pushDate, release: releaseStep }));
     const others = waitingFor(next, r.id).filter((step) => !pushed.includes(step.id) && !takers.some((t) => t.id === step.id));
     if (others.length) next = settle(next, others, rest, true);
@@ -514,8 +518,7 @@ export const warehouseModels = {
     form: { ...base.form, groups: [...base.form.groups, ['warehouse_id', 'move_orig_picking_id']],
       buttons: base.form.buttons.map((b) => b.label === 'Validate' ? { ...b, run: (db, r, answers, options) => r.warehouse_route || r.picking_type === 'internal'
         ? { db: validateWarehousePicking(db, r, options) }
-        : options?.push === false ? reportPlannedPush(r, b.run(db, r, answers, options), options, releaseStep)
-          : validateThenPush(db, r, (d, rec) => b.run(d, rec, answers, options), { release: releaseStep, date: options?.date }) } : !b.run || b.label === 'Cancel' ? b : { ...b, run: (db, r) => {
+        : validateThenPush(db, r, (d, rec) => b.run(d, rec, answers, options), { release: releaseStep, date: options?.date, push: options?.push !== false, plannedPush: options?.plannedPush }) } : !b.run || b.label === 'Cancel' ? b : { ...b, run: (db, r) => {
         if (r.move_orig_picking_id && read(db, 'stock.picking', r.move_orig_picking_id)?.state !== 'done') throw new Error('Validate the preceding transfer first');
         return b.run(db, r);
       } }),

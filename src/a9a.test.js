@@ -134,7 +134,6 @@ test('asset modification guards: enforces valid states, dates, configured accoun
     method_number: 5,
     method_period: '12',
     account_asset_id: accountId(db, '151000'),
-    account_loss_id: accountId(db, '690300'),
   });
   db = confirmAsset(asset.db, read(asset.db, 'account.asset', asset.id));
   db = postDepreciation(db, read(db, 'account.asset', asset.id), '2027-12-31'); // 2 periods posted = 1800
@@ -151,7 +150,7 @@ test('asset modification guards: enforces valid states, dates, configured accoun
     ...db,
     records: {
       ...db.records,
-      'account.asset': db.records['account.asset'].map((rec) => (rec.id === a.id ? { ...rec, account_asset_id: null, account_loss_id: null } : rec)),
+      'account.asset': db.records['account.asset'].map((rec) => (rec.id === a.id ? { ...rec, account_asset_id: null } : rec)),
     },
   };
   assert.throws(() => modifyAsset(unconfigured, read(unconfigured, 'account.asset', a.id), { date: '2028-01-01', value_change: -100 }), /fixed asset account/i);
@@ -159,7 +158,7 @@ test('asset modification guards: enforces valid states, dates, configured accoun
     ...db,
     records: {
       ...db.records,
-      'account.asset': db.records['account.asset'].map((rec) => (rec.id === a.id ? { ...rec, account_loss_id: null, account_depreciation_expense_id: null } : rec)),
+      'account.asset': db.records['account.asset'].map((rec) => (rec.id === a.id ? { ...rec, account_depreciation_expense_id: null } : rec)),
     },
   };
   assert.throws(() => modifyAsset(noLoss, read(noLoss, 'account.asset', a.id), { date: '2028-01-01', value_change: -100 }), /loss or expense account/i);

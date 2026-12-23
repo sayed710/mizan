@@ -10,7 +10,7 @@ test('quotation buttons ask through a wizard and run with the entered values, ne
   const saved = globalThis.prompt;
   globalThis.prompt = () => { throw new Error('prompt() must not be used'); };
   try {
-    const made = create(seed(), 'sale.order.template', { name: 'Standard', number_of_days: 30, lines: [] });
+    const made = create(seed(), 'sale.order.template', { name: 'Standard', number_of_days: 30, line_ids: [] });
     const db0 = made.db;
     const template = read(db0, 'sale.order.template', made.id);
     const { db, id } = create(db0, 'sale.order', { partner_id: 3, order_line: [] });
