@@ -168,10 +168,12 @@ export function invoiceFrom(db, order, moveType, originField, options = {}) {
     journal_id: journal ?? null,
     move_type: moveType,
     partner_id: order.partner_invoice_id ?? order.partner_id,
-    invoice_date: today(),
     invoice_payment_term_id: term?.id ?? null,
-    // No payment term: due on the invoice date (Odoo account.move).
-    invoice_date_due: term ? dueDate(term, today()) : today(),
+    // Odoo: a draft made from a sales order has no date; posting sets the date, the due date and the currency rate.
+    ...(moveType === 'out_invoice'
+      ? { invoice_date: null, invoice_date_due: null }
+      // No payment term: due on the invoice date (Odoo account.move).
+      : { invoice_date: today(), invoice_date_due: term ? dueDate(term, today()) : today() }),
     invoice_origin: order.name,
     fiscal_position_id: order.fiscal_position_id ?? null,
     ...(order.incoterm_id ? { incoterm_id: order.incoterm_id } : {}),
