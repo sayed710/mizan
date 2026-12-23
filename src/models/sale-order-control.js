@@ -134,7 +134,7 @@ function touched(db, ctx, model, id) {
     || after.some((x) => stable(x) !== stable(before.find((y) => y.id === x.id)));
 }
 
-const spentOnly = (uses) => stable((uses ?? []).map((u) => Object.fromEntries(Object.entries(u).filter(([k]) => !k.startsWith('consumed_')))));
+const spentOnly = (uses) => stable((uses ?? []).filter((u) => !u.earn).map((u) => Object.fromEntries(Object.entries(u).filter(([k]) => k !== 'earned' && !k.startsWith('consumed_')))));
 
 /**
  * The hidden money fields of an order: a salesperson's client may not change them once it is confirmed (or cancelled, as

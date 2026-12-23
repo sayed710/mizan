@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, search, unlink } from './orm.js';
 import { models, modelsForApps, readOnlyForApps, writableModelsForApps } from './models/index.js';
+import { cancelOrder } from './models/sales.js';
 import { seed } from './seed.js';
 import { applyDiff, diffDb } from './sync.js';
 
@@ -69,6 +70,16 @@ test('W4: hidden money fields of a confirmed order cannot be changed by a client
   assert.throws(() => sync(saved, forge(saved, 'sale.order', quoted.id, lines({ qty_invoiced: 0 }))), /follows its invoices/);
   // Another hidden key would cut the line from its invoice.
   assert.throws(() => sync(saved, forge(saved, 'sale.order', quoted.id, lines({ qty_invoiced: 0, sale_line_key: 'other' }))), /cannot change/);
+});
+
+test('W4: a cancel may take back only what confirming recorded on the codes', () => {
+  const sold = confirmedOrder();
+  const uses = [{ programId: 1, spent: 5, consumed_points: 5, earned: 2 }, { programId: 2, earn: true, earned: 10 }];
+  const db = forge(sold.db, 'sale.order', sold.id, { loyalty_uses: uses });
+  const cancel = (loyalty_uses) => () => sync(db, forge(cancelOrder(db, 'sale.order', read(db, 'sale.order', sold.id)), 'sale.order', sold.id, { loyalty_uses }));
+  assert.equal(read(cancel([{ programId: 1, spent: 5 }])(), 'sale.order', sold.id).state, 'cancel');
+  assert.throws(cancel([]), /cannot change/);
+  assert.throws(cancel([{ programId: 1, spent: 1 }]), /cannot change/);
 });
 
 test('W4: a quotation tax snapshot must be the one of its taxes', () => {
