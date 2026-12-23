@@ -99,12 +99,15 @@ export function orderFigures(db, order) {
   return { margin, percent: untaxed ? Number((margin / untaxed).toFixed(4)) : 0 };
 }
 
-/** The unit price whose tax-excluded amount is `excluded`: price-included taxes are put back on (Odoo _set_price_incl_taxes). */
+/**
+ * The unit price whose tax-excluded amount is `excluded`: price-included taxes are put back on (Odoo _set_price_incl_taxes).
+ * Null when no price changes that amount.
+ */
 function priceWithIncludedTaxes(line, excluded) {
   const untaxed = (price_unit) => computeLineTaxes({ ...line, qty: 1, discount: 0, price_unit }).untaxed;
   const low = untaxed(1000);
   const slope = (untaxed(2000) - low) / 1000; // the base is an affine function of the price
-  return slope ? 1000 + (excluded - low) / slope : excluded;
+  return slope ? 1000 + (excluded - low) / slope : null;
 }
 
 /** The line after `key` changed: a new product or unit takes its cost; a typed margin or margin % sets the price. */
@@ -125,7 +128,9 @@ function marginOnchange(changed, key, db, order) {
   if (!factor) throw new Error('You cannot change the margin of a line with a 100% discount.');
   const excluded = key === 'margin' ? typed / figures.qty + figures.cost : figures.cost / (1 - typed);
   // ponytail: kept to 6 decimals, not Odoo's product price precision, so the typed margin reads back unchanged.
-  const price = priceWithIncludedTaxes(line, excluded) / factor;
+  const included = priceWithIncludedTaxes(line, excluded);
+  if (included == null) throw new Error('You cannot change the margin of a line whose price is all tax.');
+  const price = included / factor;
   return Number.isFinite(price) ? { ...line, price_unit: Number(price.toFixed(6)) } : line;
 }
 

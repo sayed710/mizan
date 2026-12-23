@@ -4590,6 +4590,7 @@ const ar = {
   'Margin': 'الهامش',
   'Margin (%)': 'الهامش (%)',
   'You cannot change the margin of a line with a 100% discount.': 'لا يمكنك تغيير هامش بند خصمه 100%.',
+  'You cannot change the margin of a line whose price is all tax.': 'لا يمكنك تغيير هامش بند سعره كله ضريبة.',
   'If the cost is not 0, it is not possible to set the margin to 100%': 'إذا لم تكن التكلفة صفرًا فلا يمكن ضبط الهامش على 100%',
   'Invoice Number': 'رقم الفاتورة',
   'Invalid statement: starting balance does not match the previous statement ending balance.': 'كشف حساب غير صالح: الرصيد الافتتاحي لا يطابق الرصيد النهائي لكشف الحساب السابق.',

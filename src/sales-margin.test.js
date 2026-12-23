@@ -161,6 +161,15 @@ test('a margin of zero is shown, and a margin % can be typed on a line without a
   assert.equal(change(db, order, { ...free, purchase_price: 0 }, 'margin_percent', 0.25).price_unit, 0);
 });
 
+test('a margin cannot be typed on a line whose price is all tax', () => {
+  const { db: start, product } = goods();
+  const { db, id } = sell(start, { product_id: product, tax: 100, tax_include: true, tax_type: 'division' });
+  const order = read(db, 'sale.order', id);
+  for (const [key, value] of [['margin', 5], ['margin_percent', 0.25]]) {
+    assert.throws(() => change(db, order, order.order_line[0], key, value), /price is all tax/);
+  }
+});
+
 test('a new order date takes its exchange rate for the cost of a foreign-currency order only', () => {
   const { db: start, product } = goods();
   const eur = create(start, 'res.currency', { name: 'XTS', symbol: 'X', rate_ids: [{ date: '2020-01-01', rate: 2 }, { date: '2030-01-01', rate: 4 }] });
