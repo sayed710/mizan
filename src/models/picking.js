@@ -192,15 +192,19 @@ function ordersOfSale(db, model, saleId) {
 
 /**
  * What the sale's own resupply chain brought into its warehouse's stock for an order line: the done steps of that
- * chain (transfers of the sale whose moves of the line take the supplier's stock) that end in the stock.
+ * chain (transfers of the sale whose moves of the line take the supplier's stock) that end in the stock, less what
+ * their returns took back out (a return of a return brings it in again).
  */
 function resuppliedQty(db, order, line) {
   const wh = read(db, 'stock.warehouse', order.warehouse_id) ?? mainWarehouse(db, order.company_id ?? 1);
   if (!wh?.lot_stock_id) return 0;
   const stock = childLocationIds(db, wh.lot_stock_id);
-  return ordersOfSale(db, 'stock.picking', order.id).filter((p) => p.state === 'done' && !p.return_of && stock.has(p.location_dest_id) && !stock.has(p.location_id))
-    .flatMap((p) => p.move_ids ?? []).filter((m) => m.so_line === line.so_line && m.product_id === line.product_id && m.procurement_route === 'stock')
+  const done = ordersOfSale(db, 'stock.picking', order.id).filter((p) => p.state === 'done');
+  const moved = (p, counts = () => true) => (p.move_ids ?? []).filter((m) => m.so_line === line.so_line && m.product_id === line.product_id && counts(m))
     .reduce((sum, m) => sum + (Number(m.qty) || 0), 0);
+  const returned = (p) => done.filter((r) => r.return_of === p.id).reduce((sum, r) => sum + moved(r) - returned(r), 0);
+  return done.filter((p) => !p.return_of && stock.has(p.location_dest_id) && !stock.has(p.location_id))
+    .reduce((sum, p) => { const qty = moved(p, (m) => m.procurement_route === 'stock'); return qty ? sum + qty - returned(p) : sum; }, 0);
 }
 
 /** Quantities on MTO moves must be supplied by this sale's own procurement. */
