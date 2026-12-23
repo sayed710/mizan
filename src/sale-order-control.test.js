@@ -82,3 +82,34 @@ test('W4: a quotation tax snapshot must be the one of its taxes', () => {
   const product = models['sale.order'].fields.order_line.onchange({ product_id: 1, qty: 1 }, 'product_id', quoted.db, { company_id: 1 });
   assert.ok(sync(quoted.db, forge(quoted.db, 'sale.order', quoted.id, (o) => ({ order_line: [...o.order_line, product] }))));
 });
+
+test("W12: an order links only its own company's records, or shared ones", () => {
+  let db = seed();
+  const own = (model, vals) => {
+    const made = create(db, model, vals);
+    db = made.db;
+    return made.id;
+  };
+  const other = own('res.company', { name: 'Other Co', currency_id: read(db, 'res.company', 1).currency_id });
+  const foreign = {
+    warehouse_id: own('stock.warehouse', { name: 'Other WH', code: 'OTH' }),
+    payment_term_id: own('account.payment.term', { name: 'Other term' }),
+    fiscal_position_id: own('account.fiscal.position', { name: 'Other position' }),
+    carrier_id: own('delivery.carrier', { name: 'Other carrier' }),
+    pricelist_id: own('product.pricelist', { name: 'Other list' }),
+  };
+  const taxId = own('account.tax', { name: 'Other tax', amount: 5, amount_type: 'percent', type_tax_use: 'sale' });
+  for (const [key, model] of [['warehouse_id', 'stock.warehouse'], ['payment_term_id', 'account.payment.term'], ['fiscal_position_id', 'account.fiscal.position'], ['carrier_id', 'delivery.carrier'], ['pricelist_id', 'product.pricelist']]) {
+    db = forge(db, model, foreign[key], { company_id: other });
+  }
+  db = forge(db, 'account.tax', taxId, { company_id: other });
+  const quoted = order(db);
+  for (const [key, id] of Object.entries(foreign)) {
+    assert.throws(() => sync(quoted.db, forge(quoted.db, 'sale.order', quoted.id, { [key]: id })), /belonging to this company/, key);
+  }
+  const line = models['sale.order'].fields.order_line.onchange({ product_id: 7, qty: 2, price_unit: 100, tax_ids: [taxId] }, 'tax_ids', quoted.db, { company_id: other });
+  assert.throws(() => sync(quoted.db, forge(quoted.db, 'sale.order', quoted.id, { order_line: [line] })), /Taxes: select a record/);
+  // Shared records pass.
+  const shared = forge(quoted.db, 'account.payment.term', foreign.payment_term_id, { company_id: null });
+  assert.ok(sync(shared, forge(shared, 'sale.order', quoted.id, { payment_term_id: foreign.payment_term_id })));
+});

@@ -2,7 +2,7 @@
 // `ctx`; local writes do not), so a modified client cannot skip what the buttons do.
 import { read } from '../orm.js';
 import { lineTaxSnapshots } from './purchase-order-control.js';
-import { isSectionOrNote, resolveLineTaxes, taxBreakdown, taxSnapshot } from './taxes.js';
+import { isSectionOrNote, lineTaxIds, resolveLineTaxes, taxBreakdown, taxSnapshot } from './taxes.js';
 import { lineToStockQty } from './uom.js';
 
 const confirmed = (state) => state === 'sale' || state === 'done';
@@ -124,11 +124,34 @@ function moneyError(db, before, r, ctx) {
   return (changed('amount_paid', 0) || changed('payment_state')) && !touched(db, ctx, 'account.payment', r.id) ? SETTLED_ERROR : null;
 }
 
+const LINKS = [
+  ['warehouse_id', 'stock.warehouse', 'Warehouse'],
+  ['payment_term_id', 'account.payment.term', 'Payment Terms'],
+  ['fiscal_position_id', 'account.fiscal.position', 'Fiscal Position'],
+  ['carrier_id', 'delivery.carrier', 'Delivery Method'],
+  ['pricelist_id', 'product.pricelist', 'Pricelist'],
+];
+
+/** Odoo's _check_company: what an order links belongs to its company or to none. Only changes are checked, so older orders stay editable. */
+function companyError(db, before, r) {
+  const company = r.company_id ?? 1;
+  const moved = !before || (before.company_id ?? 1) !== company;
+  const foreign = (model, id) => {
+    const owner = id ? read(db, model, id)?.company_id : null;
+    return owner != null && owner !== company;
+  };
+  const taxesOf = (o) => [...(o?.order_line ?? []), ...(o?.option_ids ?? [])].flatMap(lineTaxIds);
+  const had = new Set(moved ? [] : taxesOf(before));
+  const wrong = LINKS.find(([key, model]) => (moved || before[key] !== r[key]) && foreign(model, r[key]))?.[2]
+    ?? (taxesOf(r).some((id) => !had.has(id) && foreign('account.tax', id)) ? 'Taxes' : null);
+  return wrong ? `${wrong}: select a record shared with or belonging to this company` : null;
+}
+
 export function extendSaleOrderControl(base) {
   return {
     ...base,
     guard: (db, before, r, ctx, vals) => base.guard?.(db, before, r, ctx, vals)
-      ?? (ctx ? transitionError(db, before, r, ctx) ?? (ctx.isAdmin === false ? moneyError(db, before, r, ctx) : null) : null),
+      ?? (ctx ? transitionError(db, before, r, ctx) ?? companyError(db, before, r) ?? (ctx.isAdmin === false ? moneyError(db, before, r, ctx) : null) : null),
     // Odoo _unlink_except_draft_or_cancel.
     protectDelete: (db, r, ...rest) => base.protectDelete?.(db, r, ...rest) ?? (['draft', 'cancel'].includes(r.state ?? 'draft') ? null : DELETE_ERROR),
   };
