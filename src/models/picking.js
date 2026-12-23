@@ -180,6 +180,15 @@ function allocateReservations(db, productId, company, { exceptPickingId = null, 
   return { reserved, unmet };
 }
 
+const SALE_INDEX = new WeakMap();
+/** The purchase orders, manufacturing orders or transfers of a sale; indexed once per table state, as transfer lists ask for every row. */
+function ordersOfSale(db, model, saleId) {
+  const rows = db.records[model];
+  if (!rows) return [];
+  if (!SALE_INDEX.has(rows)) SALE_INDEX.set(rows, Map.groupBy(rows, (r) => r.sale_id));
+  return SALE_INDEX.get(rows).get(saleId) ?? [];
+}
+
 /**
  * What the sale's own resupply chain brought into its warehouse's stock for an order line: the done steps of that
  * chain (transfers of the sale whose moves of the line take the supplier's stock) that end in the stock.
@@ -188,7 +197,7 @@ function resuppliedQty(db, order, line) {
   const wh = read(db, 'stock.warehouse', order.warehouse_id) ?? mainWarehouse(db, order.company_id ?? 1);
   if (!wh?.lot_stock_id) return 0;
   const stock = childLocationIds(db, wh.lot_stock_id);
-  return (db.records['stock.picking'] ?? []).filter((p) => p.sale_id === order.id && p.state === 'done' && !p.return_of && stock.has(p.location_dest_id) && !stock.has(p.location_id))
+  return ordersOfSale(db, 'stock.picking', order.id).filter((p) => p.state === 'done' && !p.return_of && stock.has(p.location_dest_id) && !stock.has(p.location_id))
     .flatMap((p) => p.move_ids ?? []).filter((m) => m.so_line === line.so_line && m.product_id === line.product_id && m.procurement_route === 'stock')
     .reduce((sum, m) => sum + (Number(m.qty) || 0), 0);
 }
@@ -203,10 +212,10 @@ function procurementAvailable(db, picking, line) {
   if (!saleLine || !['mto_buy', 'mto_make', 'mto_resupply'].includes(route)) return Infinity;
   const supplied = route === 'mto_resupply' ? resuppliedQty(db, order, line)
     : route === 'mto_buy'
-    ? (db.records['purchase.order'] ?? []).filter((po) => po.sale_id === order.id && po.state === 'purchase').flatMap((po) => po.order_line ?? [])
+    ? ordersOfSale(db, 'purchase.order', order.id).filter((po) => po.state === 'purchase').flatMap((po) => po.order_line ?? [])
       .filter((l) => l.so_line === line.so_line && l.product_id === product.id)
       .reduce((sum, l) => sum + lineToStockQty(db, { ...l, qty: Number(l.qty_delivered) || 0 }, product), 0)
-    : (db.records['mrp.production'] ?? []).filter((mo) => mo.sale_id === order.id && mo.so_line === line.so_line && mo.state === 'done').reduce((sum, mo) => sum + Number(mo.product_qty || 0), 0);
+    : ordersOfSale(db, 'mrp.production', order.id).filter((mo) => mo.so_line === line.so_line && mo.state === 'done').reduce((sum, mo) => sum + Number(mo.product_qty || 0), 0);
   const delivered = lineToStockQty(db, { ...saleLine, qty: Number(saleLine.qty_delivered) || 0 }, product);
   return Math.max(0, supplied - delivered);
 }
