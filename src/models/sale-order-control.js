@@ -150,6 +150,8 @@ function moneyError(db, before, r, ctx) {
     if (rebilled.some((i) => Math.abs((Number(r.order_line[i].qty_invoiced) || 0) - (Number(due[i].qty_invoiced) || 0)) > 1e-6)) return INVOICED_ERROR;
   }
   if (!settled(before?.state)) return forgedTaxes(db, ctx.originalDb ?? db, before, r) ? TAX_ERROR : null;
+  // The key ties a line to its invoices: with another one, what was invoiced would be due again.
+  if ((before.order_line ?? []).some((l, i) => l.sale_line_key && r.order_line?.[i]?.sale_line_key !== l.sale_line_key)) return SETTLED_ERROR;
   const changed = (field, empty = null) => stable(before[field] ?? empty) !== stable(r[field] ?? empty);
   // Cancel gives the rewards back, which removes only what confirming recorded on them.
   const loyalty = r.state === 'cancel' && before.state !== 'cancel' ? spentOnly(before.loyalty_uses) !== spentOnly(r.loyalty_uses) : changed('loyalty_uses', []);

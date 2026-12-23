@@ -67,6 +67,8 @@ test('W4: hidden money fields of a confirmed order cannot be changed by a client
   const saved = sync(db, billed, { author: 'boss', isAdmin: false });
   assert.equal(read(saved, 'sale.order', quoted.id).order_line[0].qty_invoiced, 2);
   assert.throws(() => sync(saved, forge(saved, 'sale.order', quoted.id, lines({ qty_invoiced: 0 }))), /follows its invoices/);
+  // Another hidden key would cut the line from its invoice.
+  assert.throws(() => sync(saved, forge(saved, 'sale.order', quoted.id, lines({ qty_invoiced: 0, sale_line_key: 'other' }))), /cannot change/);
 });
 
 test('W4: a quotation tax snapshot must be the one of its taxes', () => {
