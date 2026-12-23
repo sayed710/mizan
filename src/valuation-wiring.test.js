@@ -6,6 +6,7 @@ import { seed } from './seed.js';
 import { salesModels, moveStock } from './models/sales.js';
 import { postMove } from './models/accounting.js';
 import { accountId, invoiceLines, isBalanced, journalItems } from './models/ledger.js';
+import { billLineOf } from './models/purchase-links.js';
 import { receive, deliver, valuationReport } from './models/valuation.js';
 import { payOrder, refundOrder, sessionTotals, startSession } from './models/pos.js';
 import { payWithMethods } from './models/posplus.js';
@@ -74,7 +75,7 @@ test('duplicate PO product lines keep their individual purchase costs through pa
   db = run(db, 'stock.picking', rest.id, 'Validate');
   assert.deepEqual(layers(db, f.id).at(-1).unit_cost, 17);
   assert.equal(qty(db, f.id), 5);
-  const bill = create(db, 'account.move', { move_type: 'in_invoice', partner_id: 2, invoice_line_ids: read(db, 'purchase.order', po.id).order_line.map(({ purchase_method, qty_delivered, ...l }) => l) });
+  const bill = create(db, 'account.move', { move_type: 'in_invoice', partner_id: 2, invoice_line_ids: read(db, 'purchase.order', po.id).order_line.map(billLineOf) });
   assert.equal(delta(f.db, postMove(bill.db, bill.id), '110200'), 0);
 });
 

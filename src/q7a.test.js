@@ -81,7 +81,6 @@ test('6. Mixed-discount invoices with multiple distinct tax groups match the pos
   const partner = search(db, 'res.partner')[0];
   const saleJournal = search(db, 'account.journal').find((j) => j.type === 'sale');
   const incomeAcc = search(db, 'account.account').find((a) => a.code === '400000');
-  const taxAcc = search(db, 'account.account').find((a) => a.code === '251000');
 
   // Create a mixed early-payment discount payment term (2% discount -> factor 0.98).
   let termId;
@@ -113,7 +112,7 @@ test('6. Mixed-discount invoices with multiple distinct tax groups match the pos
     invoice_date: '2026-04-01',
     invoice_payment_term_id: termId,
     invoice_line_ids: [
-      ...taxSnapshots.map((tax) => ({ account_id: incomeAcc.id, qty: 1, price_unit: 1.00, ...tax, tax_account_id: taxAcc.id })),
+      ...taxSnapshots.map((tax) => ({ account_id: incomeAcc.id, qty: 1, price_unit: 1.00, ...tax })),
     ],
   }));
 

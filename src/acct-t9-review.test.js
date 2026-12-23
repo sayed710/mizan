@@ -20,8 +20,8 @@ test('tax breakdown matches the stored tax under global rounding for rate-only l
   const taxAcc = search(db, 'account.account').find((a) => a.code === '251000').id;
   // Lines from before taxes had records keep only a rate, so their 0.5% and 1.5% taxes share one grouping key.
   const { move } = invoice(db, [
-    { product_id: 1, qty: 1, price_unit: 1, tax: 0.5, tax_account_id: taxAcc },
-    { product_id: 1, qty: 1, price_unit: 1, tax: 1.5, tax_account_id: taxAcc },
+    { product_id: 1, qty: 1, price_unit: 1, tax: 0.5, invoice_repartition_line_ids: [{ repartition_type: 'tax', factor_percent: 100, account_id: taxAcc }] },
+    { product_id: 1, qty: 1, price_unit: 1, tax: 1.5, invoice_repartition_line_ids: [{ repartition_type: 'tax', factor_percent: 100, account_id: taxAcc }] },
   ]);
   const totals = invoiceTaxTotals(db, move);
   assert.equal(breakdownTax(totals), move.amount_tax);
