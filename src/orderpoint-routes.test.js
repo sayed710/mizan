@@ -10,7 +10,7 @@ import { companyRouteId, defaultOrderpointRouteId, orderpointKind, orderpointRou
 import { replenishRoutes, runReplenish } from './models/product-replenish.js';
 import { billLineOf } from './models/purchase-links.js';
 import { applyDiff, diffDb } from './sync.js';
-import { returnPicking } from './models/picking.js';
+import { pickingDisplayState, reserveDueTransfers, reservePicking, returnPicking } from './models/picking.js';
 import { translate } from './i18n.js';
 
 const OP = 'stock.warehouse.orderpoint';
@@ -286,6 +286,7 @@ test('a make-to-order resupply belongs to the sale: the delivery waits for it, c
   // The resupply steps are not held back; once they are done the delivery ships.
   let done = confirmed;
   for (const step of chain.slice(0, 2)) done = run(done, 'stock.picking', step.id, 'Validate');
+  assert.ok(!read(done, 'sale.order', so.id).order_line[0].qty_delivered, 'the resupply steps deliver nothing to the customer');
   const ready = read(done, 'stock.picking', delivery.id);
   assert.equal(ready.state, 'ready', 'the arrival is reserved for the delivery');
   done = run(write(done, 'stock.picking', ready.id, { move_ids: ready.move_ids.map((m) => ({ ...m, quantity: 3 })) }), 'stock.picking', delivery.id, 'Validate');
@@ -319,4 +320,40 @@ test('a returned resupply no longer covers the delivery; returning that return c
   assert.equal(read(deliver(partly.db, 2), 'stock.picking', delivery.id).state, 'done', 'what stayed ships');
   const again = giveBack(partly.db, partly.id, 1);
   assert.equal(read(deliver(again.db, 3), 'stock.picking', delivery.id).state, 'done');
+});
+
+test('a transfer ordered through a make-to-order pull takes only what its order brings (scheduler, other arrivals, check availability)', () => {
+  const { db: base, wh } = setup();
+  const { db, shelf, route } = mtoShelf(base, wh);
+  const receive = (d, product_id, qty) => {
+    const other = create(d, 'stock.picking', { picking_type: 'incoming', partner_id: 2, company_id: 1, picking_type_id: wh.in_type_id, location_dest_id: wh.lot_stock_id, move_ids: [{ product_id, qty, quantity: qty }], state: 'ready' });
+    return run(other.db, 'stock.picking', other.id, 'Validate');
+  };
+  const ordered = (product_id) => {
+    const op = rule(db, { product_id, location_id: shelf, route_id: route });
+    const next = receive(orderOrderpoints(op.db, [op.id]), product_id, 30);
+    const transfer = search(next, 'stock.picking').find((p) => p.location_dest_id === shelf);
+    return { next, id: transfer.id };
+  };
+  const stays = (d, id) => {
+    assert.equal(pickingDisplayState(d, read(d, 'stock.picking', id)), 'waiting_another');
+    assert.equal(read(reserveDueTransfers(d, '2099-01-01'), 'stock.picking', id).state, 'waiting', 'the scheduler leaves it');
+    assert.equal(read(reservePicking(d, read(d, 'stock.picking', id)), 'stock.picking', id).state, 'waiting');
+  };
+  const bought = ordered(9);
+  stays(bought.next, bought.id);
+  const po = search(bought.next, 'purchase.order').at(-1);
+  const confirmed = run(bought.next, 'purchase.order', po.id, 'Confirm Order');
+  stays(confirmed, bought.id);
+  const receipt = search(confirmed, 'stock.picking').find((p) => p.purchase_id === po.id);
+  assert.equal(read(run(confirmed, 'stock.picking', receipt.id, 'Validate'), 'stock.picking', bought.id).state, 'ready', 'its receipt fills it');
+  // Without its order the transfer waits for stock like any other.
+  const dropped = write(confirmed, 'stock.picking', receipt.id, { state: 'cancel' });
+  assert.equal(read(reserveDueTransfers(dropped, '2099-01-01'), 'stock.picking', bought.id).state, 'ready');
+
+  const made = ordered(2);
+  stays(made.next, made.id);
+  const mo = search(made.next, 'mrp.production').at(-1);
+  assert.equal(mo.move_dest_picking_id, made.id);
+  assert.equal(read(reserveDueTransfers(write(made.next, 'mrp.production', mo.id, { state: 'cancel' }), '2099-01-01'), 'stock.picking', made.id).state, 'ready');
 });

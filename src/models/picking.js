@@ -426,8 +426,31 @@ function partlyReserved(line, chunks, isSerial) {
   return [...splitReservedLine(line, chunks, isSerial).map(held), ...(rest > EPS ? [{ ...line, quantity: 0, auto_qty: 0, qty: rest }] : [])];
 }
 
-/** Whether the transfer that brings this one its goods is still to be validated. */
-const awaitsStep = (db, picking) => picking.move_orig_picking_id != null && readStoredField(db, 'stock.picking', picking.move_orig_picking_id, 'state') !== 'done';
+const SUPPLY_INDEX = new WeakMap();
+/** The rows of a table by the transfer they were ordered for (`move_dest_picking_id`); indexed once per table state. */
+function suppliesOf(db, model, linksOf, pickingId) {
+  const rows = db.records[model];
+  if (!rows) return [];
+  if (!SUPPLY_INDEX.has(rows)) SUPPLY_INDEX.set(rows, Map.groupBy(rows.flatMap((row) => linksOf(row).filter((l) => l.move_dest_picking_id).map((link) => ({ row, link }))), ({ link }) => link.move_dest_picking_id));
+  return SUPPLY_INDEX.get(rows).get(pickingId) ?? [];
+}
+
+/**
+ * Whether the purchase or manufacturing order made for this transfer (supplyThroughPulls) has still to bring its goods:
+ * Odoo's make-to-order move takes only what its origin move brings. A cancelled order, or one whose receipts were
+ * cancelled, brings nothing more: the transfer then takes what there is in stock.
+ */
+function awaitsSupply(db, picking) {
+  const bought = suppliesOf(db, 'purchase.order', (po) => po.order_line ?? [], picking.id);
+  const made = suppliesOf(db, 'mrp.production', (mo) => [mo], picking.id);
+  if (bought.some(({ link }) => Number(link.qty_delivered) > 0) || made.some(({ row }) => row.state === 'done')) return false;
+  return made.some(({ row }) => row.state !== 'cancel') || bought.some(({ row }) => row.state !== 'cancel'
+    && (row.state !== 'purchase' || (db.records['stock.picking'] ?? []).some((p) => p.purchase_id === row.id && !['done', 'cancel'].includes(p.state))));
+}
+
+/** Whether the transfer, or the order, that brings this one its goods is still to be done. */
+const awaitsStep = (db, picking) => (picking.move_orig_picking_id != null
+  ? readStoredField(db, 'stock.picking', picking.move_orig_picking_id, 'state') !== 'done' : awaitsSupply(db, picking));
 
 /**
  * Odoo's state of one open line (stock.move): `waiting` ("Waiting Another Move") while the step before it or the order's
