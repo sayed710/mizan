@@ -35,9 +35,9 @@ test('dmx1: mixed early-payment discount rounds each tax separately (3 x 0.12 = 
     invoice_date: '2026-04-01',
     invoice_payment_term_id: termId,
     invoice_line_ids: [
-      { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax A 12%', tax_account_id: taxAcc.id },
-      { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax B 12%', tax_account_id: taxAcc.id },
-      { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax C 12%', tax_account_id: taxAcc.id },
+      { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax A 12%', invoice_repartition_line_ids: [{ repartition_type: 'tax', factor_percent: 100, account_id: taxAcc.id }] },
+      { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax B 12%', invoice_repartition_line_ids: [{ repartition_type: 'tax', factor_percent: 100, account_id: taxAcc.id }] },
+      { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax C 12%', invoice_repartition_line_ids: [{ repartition_type: 'tax', factor_percent: 100, account_id: taxAcc.id }] },
     ],
   }));
 
@@ -100,9 +100,9 @@ test('dmx1: included and excluded modes preserve their standard tax calculations
       invoice_date: '2026-04-01',
       invoice_payment_term_id: termId,
       invoice_line_ids: [
-        { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax A 12%', tax_account_id: taxAcc.id },
-        { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax B 12%', tax_account_id: taxAcc.id },
-        { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax C 12%', tax_account_id: taxAcc.id },
+        { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax A 12%', invoice_repartition_line_ids: [{ repartition_type: 'tax', factor_percent: 100, account_id: taxAcc.id }] },
+        { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax B 12%', invoice_repartition_line_ids: [{ repartition_type: 'tax', factor_percent: 100, account_id: taxAcc.id }] },
+        { account_id: incomeAcc.id, qty: 1, price_unit: 1.00, tax: 12, tax_name: 'Tax C 12%', invoice_repartition_line_ids: [{ repartition_type: 'tax', factor_percent: 100, account_id: taxAcc.id }] },
       ],
     }));
 
