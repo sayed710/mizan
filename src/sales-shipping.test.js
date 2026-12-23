@@ -4,6 +4,7 @@ import { create, read, search, write } from './orm.js';
 import { models } from './models/index.js';
 import { orderWeight, shippingPrice } from './models/logistics.js';
 import { applyDiff, diffDb } from './sync.js';
+import { cartTotals, websiteCarriers } from './models/shop.js';
 import { seed } from './seed.js';
 import { quoteShipping } from '../server/integrations.js';
 
@@ -212,4 +213,16 @@ test('W5: a blanket order price links the RFQ to the agreement', () => {
   assert.equal(rfq.requisition_id, agreement.id);
   assert.equal(rfq.order_line[0].price_unit, 70);
   assert.deepEqual(read(after, 'purchase.requisition', agreement.id).purchase_ids.map((p) => p.purchase_id), [rfq.id]);
+});
+
+test('the website ships with the carrier product and hides carriers of other companies', () => {
+  const own = create(seed(), 'product', { name: 'Courier fee', type: 'service', tax_id: null, sale_tax: 10 });
+  const standard = carrier(own.db, 'Standard Delivery');
+  const db = write(own.db, 'delivery.carrier', standard.id, { product_id: own.id, is_published: true });
+  const line = cartTotals(db, [{ product_id: 1, qty: 1 }], { carrierId: standard.id }).orderLines.at(-1);
+  assert.deepEqual([line.product_id, line.is_delivery, line.tax], [own.id, true, 10]);
+  assert.ok(websiteCarriers(db).some((c) => c.id === standard.id));
+  const other = create(db, 'res.company', { name: 'Other' });
+  const foreign = write(other.db, 'delivery.carrier', standard.id, { company_id: other.id });
+  assert.ok(!websiteCarriers(foreign).some((c) => c.id === standard.id));
 });

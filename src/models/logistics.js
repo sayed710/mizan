@@ -27,7 +27,7 @@ export const orderWeight = (db, lines = []) => round(lines.reduce((sum, line) =>
   return sum + lineToStockQty(db, line, product) * (Number(product.weight) || 0);
 }, 0));
 
-const shippingService = (db) => search(db, 'product').find((p) => p.default_code === 'SHIP');
+const shippingService = (db) => search(db, 'product', { includeArchived: true }).find((p) => p.default_code === 'SHIP');
 
 /** The carrier's own delivery product; a carrier without one uses the service with reference SHIP. */
 export const deliveryProduct = (db, carrier) => (carrier?.product_id ? read(db, 'product', carrier.product_id) : shippingService(db));

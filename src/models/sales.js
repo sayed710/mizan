@@ -1148,7 +1148,7 @@ export const salesModels = {
       pricelist_id: { type: 'many2one', relation: 'product.pricelist', label: 'Pricelist' },
       payment_term_id: { type: 'many2one', relation: 'account.payment.term', label: 'Payment Terms' },
       fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Fiscal Position' },
-      carrier_id: { type: 'many2one', relation: 'delivery.carrier', label: 'Delivery Method' },
+      carrier_id: { type: 'many2one', relation: 'delivery.carrier', label: 'Delivery Method', domain: (c, r) => c.active !== false && (!c.company_id || c.company_id === (r?.company_id ?? 1)) },
       incoterm_id: { type: 'many2one', relation: 'account.incoterm', label: 'Incoterm', domain: (r) => r.active !== false },
       incoterm_location: { type: 'char', label: 'Incoterm Location' },
       picking_policy: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, help: 'It specifies goods to be delivered partially or all at once' },

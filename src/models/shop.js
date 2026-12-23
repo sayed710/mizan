@@ -1,7 +1,7 @@
 // Pure eCommerce logic shared by the public site (on the data the server publishes) and the server (on the real db).
 import { read, search } from '../orm.js';
 import { amounts, subtotal } from './common.js';
-import { shippingPrice } from './logistics.js';
+import { deliveryProduct, shippingPrice } from './logistics.js';
 import { priceFor } from './pricelist.js';
 import { autoFiscalPosition, lineTaxOf, productTax } from './taxes.js';
 import { round } from '../money.js';
@@ -84,14 +84,15 @@ export function shopLine(db, productId, qty, { pricelistId = null, fiscalPositio
   return { product_id: productId, qty, price_unit, discount: 0, ...(productTax(db, product, 'sale', fiscalPositionId, companyId) ?? { tax: 0 }) };
 }
 
-/** Delivery line on the shipping service product (reference SHIP) when it exists. */
-export function deliveryLine(db, price, fiscalPositionId = null, companyId = db.settings?.current_company_id ?? 1) {
-  const ship = search(db, 'product', { includeArchived: true }).find((p) => p.default_code === 'SHIP');
-  return { product_id: ship?.id ?? null, qty: 1, price_unit: round(price), discount: 0, ...(productTax(db, ship, 'sale', fiscalPositionId, companyId) ?? { tax: 0 }) };
+/** The carrier's delivery line, with its delivery product and that product's taxes (as addShipping on an order). */
+export function deliveryLine(db, carrier, price, fiscalPositionId = null, companyId = db.settings?.current_company_id ?? 1) {
+  const product = deliveryProduct(db, carrier);
+  return { product_id: product?.id ?? null, qty: 1, price_unit: round(price), discount: 0, ...(productTax(db, product, 'sale', fiscalPositionId, companyId) ?? { tax: 0 }), is_delivery: true };
 }
 
-/** Carriers offered on the website: published and priced locally (API carriers need the server integration). */
-export const websiteCarriers = (db) => search(db, 'delivery.carrier').filter((c) => c.is_published && c.delivery_type !== 'api');
+/** Carriers offered on the website: published, of the website's company or shared, and priced locally (API carriers need the server integration). */
+export const websiteCarriers = (db, companyId = db.settings?.current_company_id ?? 1) => search(db, 'delivery.carrier')
+  .filter((c) => c.is_published && c.delivery_type !== 'api' && (!c.company_id || c.company_id === companyId));
 
 /**
  * Cart summary with server-side prices: pricelist, product taxes (after the buyer address's fiscal position) and delivery.
@@ -103,7 +104,7 @@ export function cartTotals(db, lines, { pricelistId = null, carrierId = null, pa
   const untaxed = amounts(productLines).untaxed;
   const carrier = carrierId ? read(db, 'delivery.carrier', carrierId) : null;
   const delivery = carrier ? round(shippingPrice(db, carrier, { amount_untaxed: untaxed, order_line: productLines })) : 0;
-  const orderLines = carrier ? [...productLines, deliveryLine(db, delivery, fiscalPositionId, companyId)] : productLines;
+  const orderLines = carrier ? [...productLines, deliveryLine(db, carrier, delivery, fiscalPositionId, companyId)] : productLines;
   const all = amounts(orderLines);
   return {
     lines: productLines.map((l) => ({ product_id: l.product_id, qty: l.qty, price_unit: l.price_unit, subtotal: round(subtotal(l)), tax: round(lineTaxOf(l)) })),
