@@ -11,6 +11,7 @@ import { childLocationIds } from './location-strategy.js';
 import { freeTakenReservations } from './free-reservation.js';
 import { moveQuantStock } from './quant.js';
 import { consigned, consignmentOn, ownerError, sameOwner } from './consignment.js';
+import { stockUnitName } from './line-unit.js';
 
 function lotByName(db, productId, name, company) {
   if (!productId || !name) return null;
@@ -226,7 +227,7 @@ export const scrapModels = {
     fields: {
       name: { type: 'char', label: 'Reference', readonly: true },
       product_id: { type: 'many2one', relation: 'product', label: 'Product', required: true },
-      scrap_qty: { type: 'float', label: 'Quantity' },
+      scrap_qty: { type: 'float', label: 'Quantity', suffix: (r, db) => stockUnitName(db, r?.product_id) },
       lot_id: {
         type: 'many2one',
         relation: 'stock.lot',
