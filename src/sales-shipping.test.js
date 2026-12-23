@@ -160,3 +160,56 @@ test('API carrier quote: free above applies, and only a quotation takes a shippi
     await assert.rejects(quoteShipping({}, confirmed, { id: made.id }), /only be added to a quotation/);
   } finally { globalThis.fetch = realFetch; }
 });
+
+const buyOnOrder = (db, vals = {}) => goods(db, { route: 'mto_buy', vendor_id: 2, cost: 100, qty_available: 0, tax_id: null, ...vals });
+const sell = (db, productId, qty = 5) => create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: productId, qty, price_unit: 300, tax: 14 }] });
+const confirm = (made) => run(made.db, 'sale.order', made.id, 'Confirm');
+const rfqs = (db, saleId) => search(db, 'purchase.order').filter((p) => p.sale_id === saleId);
+const pricelist = (db, productId, vals) => create(db, 'product.supplierinfo', { partner_id: 2, product_id: productId, price: 60, min_qty: 0, ...vals }).db;
+
+test('W5: the RFQ a sale raises takes the vendor price, currency and purchase taxes', () => {
+  let db = seed();
+  const eur = search(db, 'res.currency').find((c) => c.name === 'EUR').id;
+  const five = create(db, 'account.tax', { name: 'Input 5%', amount: 5, type_tax_use: 'purchase' });
+  const item = buyOnOrder(five.db, { supplier_taxes_id: [five.id], supplier_tax_id: five.id });
+  const made = sell(pricelist(item.db, item.id, { currency_id: eur, price: 60 }), item.id);
+  const [rfq] = rfqs(confirm(made), made.id);
+  assert.equal(rfq.currency_id, eur);
+  assert.deepEqual(rfq.order_line.map((l) => [l.qty, l.price_unit, l.tax]), [[5, 60, 5]]);
+});
+
+test('W5: without a pricelist line the cost is used, never a fixed 14% tax', () => {
+  const item = buyOnOrder(seed(), { route: 'dropship', supplier_taxes_id: [], supplier_tax_id: null });
+  const made = sell(item.db, item.id);
+  const [rfq] = rfqs(confirm(made), made.id);
+  assert.deepEqual(rfq.order_line.map((l) => [l.price_unit, l.tax]), [[100, 0]]);
+  assert.equal(rfq.dropship_partner_id, 1);
+});
+
+test('W5: two currencies of one vendor make two RFQs, and a missing rate never blocks the sale', () => {
+  const base = seed();
+  const eur = search(base, 'res.currency').find((c) => c.name === 'EUR').id;
+  const a = buyOnOrder(base);
+  const b = buyOnOrder(a.db);
+  const made = create(pricelist(b.db, b.id, { currency_id: eur }), 'sale.order', { partner_id: 1, order_line: [a.id, b.id].map((product_id) => ({ product_id, qty: 1, price_unit: 300, tax: 14 })) });
+  assert.deepEqual(rfqs(confirm(made), made.id).map((r) => [r.currency_id ?? null, r.order_line[0].price_unit]), [[null, 100], [eur, 60]]);
+
+  const unrated = create(base, 'res.currency', { name: 'XTS', symbol: 'X' });
+  const c = buyOnOrder(unrated.db);
+  const order = sell(pricelist(c.db, c.id, { currency_id: unrated.id }), c.id);
+  const [rfq] = rfqs(confirm(order), order.id);
+  assert.equal(rfq.currency_id ?? null, null);
+  assert.deepEqual([rfq.order_line[0].price_unit, rfq.order_line[0].price_pending], [100, true]);
+});
+
+test('W5: a blanket order price links the RFQ to the agreement', () => {
+  const item = buyOnOrder(seed());
+  const agreement = create(item.db, 'purchase.requisition', { type: 'blanket', vendor_id: 2, line_ids: [{ product_id: item.id, product_qty: 100, price_unit: 70 }] });
+  // Confirming the blanket order publishes its vendor price.
+  const made = sell(run(agreement.db, 'purchase.requisition', agreement.id, 'Confirm'), item.id);
+  const after = confirm(made);
+  const [rfq] = rfqs(after, made.id);
+  assert.equal(rfq.requisition_id, agreement.id);
+  assert.equal(rfq.order_line[0].price_unit, 70);
+  assert.deepEqual(read(after, 'purchase.requisition', agreement.id).purchase_ids.map((p) => p.purchase_id), [rfq.id]);
+});
