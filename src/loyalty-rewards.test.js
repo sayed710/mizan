@@ -6,7 +6,7 @@ import { amounts } from './models/common.js';
 import { seed } from './seed.js';
 import { duplicateValues } from './duplicate.js';
 import { cancelOrder } from './models/sales.js';
-import { computeRewardLines, discountLines } from './models/loyalty.js';
+import { computeRewardLines, discountLines, generateCoupons } from './models/loyalty.js';
 
 const vat14 = { tax_id: 1, tax_ids: [1], tax: 14, tax_type: 'percent', tax_name: 'VAT 14%' };
 const zero = { tax_id: 2, tax_ids: [2], tax: 0, tax_type: 'percent', tax_name: 'VAT 0%' };
@@ -146,4 +146,15 @@ test('W7: points spent on a reward and points earned by the same order land on o
   assert.equal(read(db, 'loyalty.program', points.id).usage_count, 1);
   db = cancelOrder(db, 'sale.order', read(db, 'sale.order', made.id));
   assert.equal(read(db, 'loyalty.card', held.id).points, 30);
+});
+
+test('M5: a program or card of another company is unknown; one without a company is shared', () => {
+  const other = promo(seed(), 'Other', { discount: 10 }, { trigger: 'with_code', code: 'OTHER', company_id: 2 });
+  const shared = promo(other.db, 'Shared', { discount: 5 }, { trigger: 'with_code', code: 'ALL', company_id: null });
+  const gifts = program(shared.db, { program_type: 'gift_card', company_id: 2 });
+  const made = order(generateCoupons(gifts.db, gifts.id, { count: 1, points: 20, codeFn: () => 'GIFT2' }), [line(100)]);
+  assert.equal(made.db.records['loyalty.card'].at(-1).company_id, 2, 'a card belongs to its program company');
+  assert.throws(() => press(made.db, 'Apply Coupon', made.id, 'OTHER'), /Unknown promotion code/);
+  assert.throws(() => press(made.db, 'Apply Coupon', made.id, 'GIFT2'), /Unknown promotion code/);
+  assert.deepEqual(prices(press(made.db, 'Apply Coupon', made.id, 'ALL'), made.id), [100, -5]);
 });

@@ -10,6 +10,8 @@ const randomCode = () => globalThis.crypto.randomUUID().slice(0, 12).toUpperCase
 const cardsOf = (db) => db.records['loyalty.card'] ?? [];
 const programsOf = (db) => db.records['loyalty.program'] ?? [];
 const cardFor = (db, code) => cardsOf(db).find((card) => card.code === code);
+// A program or card without a company is shared by every company.
+const inCompanyOf = (record, order) => !record?.company_id || record.company_id === (order?.company_id ?? 1);
 const orderCurrency = (db, order) => (db.records['res.currency'] ?? []).find((c) => c.id === order?.currency_id) ?? findCompanyCurrencyRecord(db, order?.company_id ?? 1);
 /** The marker every reward line carries (program fixtures without an id are not stored programs). */
 const rewardLine = (program, line) => (program?.id != null ? { ...line, is_reward: true, program_id: program.id } : line);
@@ -131,6 +133,7 @@ export function generateCoupons(db, programId, { count, partnerIds = [], points 
       program_id: programId,
       partner_id,
       code,
+      company_id: program.company_id ?? null,
       points: numeric(points),
       expiration_date: expiration ?? null,
       state: 'active',
@@ -144,7 +147,7 @@ export function applicablePrograms(db, order, { lines, code, date, channel = 'sa
   const orderLines = linesOf(order, lines);
   const on = date ?? order?.date_order ?? today();
   return programsOf(db).filter((program) => {
-    if (!programDateAndChannel(program, on, channel)) return false;
+    if (!inCompanyOf(program, order) || !programDateAndChannel(program, on, channel)) return false;
     if (program.trigger === 'with_code' && String(code ?? '') !== String(program.code ?? '')) return false;
     return programRulesMatch(program, orderLines);
   });
@@ -226,7 +229,7 @@ export function applyCode(db, order, code, { channel = 'sale', date = today() } 
   const value = String(code ?? '').trim();
   if (!value) throw new Error('Unknown promotion code');
   const orderLines = linesOf(order);
-  const program = programsOf(db).find((item) => String(item.code ?? '') === value);
+  const program = programsOf(db).find((item) => String(item.code ?? '') === value && inCompanyOf(item, order));
   if (program) {
     if (!assertProgramForOrder(db, program, order, orderLines, { channel, date, code: value })) {
       throw new Error('This promotion code is not valid for this order');
@@ -235,11 +238,12 @@ export function applyCode(db, order, code, { channel = 'sale', date = today() } 
     return { lines: [...orderLines, ...added], programId: program.id, pointsSpent: 0 };
   }
 
-  const card = cardsOf(db).find((item) => item.code === value);
+  const card = cardsOf(db).find((item) => item.code === value && inCompanyOf(item, order));
   if (!card) throw new Error('Unknown promotion code or coupon/gift card code');
   assertAvailableCard(card, date);
   const linkedProgram = read(db, 'loyalty.program', card.program_id);
   if (!linkedProgram) throw new Error('This card is not linked to a loyalty program');
+  if (!inCompanyOf(linkedProgram, order)) throw new Error('Unknown promotion code or coupon/gift card code');
   if (card.partner_id != null && order.partner_id != null && card.partner_id !== order.partner_id) {
     throw new Error('This code belongs to another customer');
   }
@@ -289,7 +293,7 @@ export function rewardState(db, order, { uses = liveUses(db, order), added = [],
   const found = [...uses.filter((use) => use.marked), ...added].flatMap((use) => {
     const program = read(db, 'loyalty.program', use.programId);
     const card = use.cardCode ? cardFor(db, use.cardCode) : null;
-    if (!program || (use.cardCode && (!card || card.state === 'used' || card.state === 'expired' || (card.expiration_date && dateOf(date) > dateOf(card.expiration_date))))) return [];
+    if (!program || !inCompanyOf(program, order) || (use.cardCode && (!inCompanyOf(card, order) || (!card || card.state === 'used' || card.state === 'expired' || (card.expiration_date && dateOf(date) > dateOf(card.expiration_date)))))) return [];
     // A code that has run out is refused, not silently dropped; an automatic promotion just stops applying.
     if (!use.auto) assertUsageAvailable(program);
     if (!programDateAndChannel(program, date, channel) || (!use.gift && !programRulesMatch(program, base))) return [];
@@ -403,7 +407,7 @@ export function confirmProgramUsage(db, programId, { cardCode, pointsSpent = 0, 
       if (partnerId == null) throw new Error('A customer is required to create a loyalty card');
       const code = randomCode();
       if (cardsOf(db).some((item) => item.code === code)) throw new Error(`Coupon code ${code} already exists`);
-      next = create(next, 'loyalty.card', { program_id: programId, partner_id: partnerId, code, points: earned, state: 'active' }).db;
+      next = create(next, 'loyalty.card', { program_id: programId, partner_id: partnerId, code, points: earned, state: 'active', company_id: program.company_id ?? null }).db;
     } else if (loyaltyCard) {
       next = write(next, 'loyalty.card', loyaltyCard.id, {
         points: round(numeric(loyaltyCard.points) - spent + earned),
@@ -500,6 +504,7 @@ export function giftCardPay(db, code, amount) {
   return { db: next, used };
 }
 
+const companyField = { type: 'many2one', relation: 'res.company', label: 'Company', multiCompanyOnly: true, placeholder: 'Visible to all' };
 const programTypeOptions = [
   ['coupons', 'Coupons'], ['promotion', 'Promotion'], ['discount_code', 'Discount Code'],
   ['loyalty', 'Loyalty'], ['gift_card', 'Gift Card'], ['buy_x_get_y', 'Buy X Get Y'],
@@ -548,6 +553,7 @@ export const loyaltyModels = {
       usage_count: { type: 'integer', label: 'Uses', readonly: true },
       pos_ok: { type: 'boolean', label: 'Available in POS' },
       sale_ok: { type: 'boolean', label: 'Available in Sales' },
+      company_id: companyField,
       rule_ids: rulesField,
       reward_ids: rewardsField,
     },
@@ -572,7 +578,7 @@ export const loyaltyModels = {
           return { db: generateCoupons(db, record.id, { count }) };
         },
       }],
-      groups: [['program_type', 'applies_on', 'trigger', 'code'], ['date_from', 'date_to', 'active', 'pos_ok', 'sale_ok'], ['limit_usage', 'max_usage', 'usage_count']],
+      groups: [['program_type', 'applies_on', 'trigger', 'code'], ['date_from', 'date_to', 'active', 'pos_ok', 'sale_ok'], ['limit_usage', 'max_usage', 'usage_count', 'company_id']],
       tabs: [{ label: 'Rules', fields: ['rule_ids'] }, { label: 'Rewards', fields: ['reward_ids'] }],
       chatter: true,
     },
@@ -587,6 +593,7 @@ export const loyaltyModels = {
       points: { type: 'float', label: 'Points / Balance' },
       expiration_date: { type: 'date', label: 'Expiration Date' },
       state: { type: 'selection', label: 'Status', options: [['active', 'Active'], ['used', 'Used'], ['expired', 'Expired']] },
+      company_id: companyField,
     },
     defaults: () => ({ partner_id: null, points: 1, expiration_date: null, state: 'active' }),
     guard: (db, before, after) => {
@@ -596,6 +603,6 @@ export const loyaltyModels = {
     kanban: { title: 'code', lines: ['program_id', 'partner_id', 'points', 'expiration_date'], badge: 'state' },
     list: ['code', 'program_id', 'partner_id', 'points', 'expiration_date', 'state'],
     views: ['list', 'kanban'],
-    form: { title: 'code', groups: [['program_id', 'partner_id', 'state'], ['points', 'expiration_date']], chatter: true },
+    form: { title: 'code', groups: [['program_id', 'partner_id', 'state'], ['points', 'expiration_date', 'company_id']], chatter: true },
   },
 };

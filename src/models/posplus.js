@@ -125,7 +125,7 @@ export function applyLoyaltyToOrder(db, orderId, code) {
   if (code) {
     const applied = applyCode(db, order, code, { channel: 'pos' });
     lines = applied.lines;
-    const program = applied.card ? read(db, 'loyalty.program', applied.card.program_id) : search(db, 'loyalty.program').find((p) => p.code === String(code).trim());
+    const program = read(db, 'loyalty.program', applied.programId);
     const gift = program.program_type === 'gift_card';
     const spent = !applied.card ? 0 : gift ? round(amounts(order.lines).total - amounts(lines).total) : applied.pointsSpent;
     uses = [{ programId: program.id, cardCode: applied.card?.code, gift, spent }];
