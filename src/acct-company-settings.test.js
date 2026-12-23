@@ -227,7 +227,7 @@ test('the migration moves old global locks to company 1', () => {
   };
 
   const migrated = migrate(legacyDb);
-  assert.equal(migrated.schema_version, 116);
+  assert.equal(migrated.schema_version, 117);
 
   // Company 1 received the legacy global locks.
   const comp1 = read(migrated, 'res.company', 1);

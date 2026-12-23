@@ -43,6 +43,7 @@ import { isValidCompanyAccount, isValidCompanyJournal } from './models/company.j
 import { ensureIndirectCashFlowTags } from './models/cashFlowIndirect.js';
 import { ensureWarehousePickingTypes } from './models/picking-type.js';
 import { migrateStockRules } from './models/stock-rules.js';
+import { migrateProductRoutes } from './models/product-routes.js';
 
 export function migrateStages(db) {
   const next = db;
@@ -3155,6 +3156,9 @@ MIGRATIONS.push({ version: 115, name: 'stock-line-count-date', up: (db) => {
 // MTO, Buy and Manufacture routes from its current steps, resupply routes get their transit rules, and the supply lines
 // routes kept before (rule_ids) move to supply_rule_ids, so procurement behaves as before.
 MIGRATIONS.push({ version: 116, name: 'stock-rules', up: migrateStockRules });
+// Products and categories carry Odoo's route_ids: a product's old supply selection becomes the global routes that supply
+// that way (Replenish on Order with Buy or Manufacture, or Dropship) with its single route, a category's route its routes.
+MIGRATIONS.push({ version: 117, name: 'product-route-ids', up: migrateProductRoutes });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

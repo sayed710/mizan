@@ -282,8 +282,8 @@ test('canonical income/expense accounts resolve invoice lines and COGS after mig
   };
 
   const migrated = migrate(legacyDb);
-  assert.equal(SCHEMA_VERSION, 116);
-  assert.equal(migrated.schema_version, 116);
+  assert.equal(SCHEMA_VERSION, 117);
+  assert.equal(migrated.schema_version, 117);
   assert.equal(migrate(migrated), migrated, 'migration 48 is idempotent');
 
   const cat = read(migrated, 'product.category', 950);
