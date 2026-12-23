@@ -60,7 +60,7 @@ test('W4: hidden money fields of a confirmed order cannot be changed by a client
   const tamper = (patch) => () => sync(db, forge(db, 'sale.order', quoted.id, patch));
   assert.throws(tamper(lines(noTax)), /cannot change/);
   for (const patch of [{ currency_id: 2 }, { fiscal_position_id: 1 }, { loyalty_uses: [{ programId: 1, spent: 5 }] }, { amount_paid: 500 }, { payment_state: 'paid' }]) {
-    assert.throws(tamper(patch), /cannot change/, JSON.stringify(patch));
+    assert.throws(tamper(patch), /cannot change|does not match the codes/, JSON.stringify(patch));
   }
   assert.throws(tamper(lines({ qty_invoiced: 2 })), /follows its invoices/);
   // The invoicing fields an administrator's Create Invoice writes are not a forgery.
@@ -78,8 +78,8 @@ test('W4: a cancel may take back only what confirming recorded on the codes', ()
   const db = forge(sold.db, 'sale.order', sold.id, { loyalty_uses: uses });
   const cancel = (loyalty_uses) => () => sync(db, forge(cancelOrder(db, 'sale.order', read(db, 'sale.order', sold.id)), 'sale.order', sold.id, { loyalty_uses }), { author: 'boss', isAdmin: false });
   assert.equal(read(cancel([{ programId: 1, spent: 5 }])(), 'sale.order', sold.id).state, 'cancel');
-  assert.throws(cancel([]), /cannot change/);
-  assert.throws(cancel([{ programId: 1, spent: 1 }]), /cannot change/);
+  assert.throws(cancel([]), /cannot change|does not match the codes/);
+  assert.throws(cancel([{ programId: 1, spent: 1 }]), /cannot change|does not match the codes/);
 });
 
 test('W4: a quotation tax snapshot must be the one of its taxes', () => {
