@@ -6501,6 +6501,7 @@ const ar = {
   'Alert Date Reached': 'تم بلوغ تاريخ التنبيه',
   'The alert date has been reached for this lot/serial number': 'تم بلوغ تاريخ التنبيه لهذه الدفعة/الرقم التسلسلي',
   'This user will be responsible of the next activities related to logistic operations for this product.': 'سيكون هذا المستخدم مسؤولاً عن الأنشطة التالية المتعلقة بالعمليات اللوجستية لهذا المنتج.',
+  'Forecasted Location': 'الموقع المتوقع',
 };
 
 /** Arabic for a label, never an inherited object member such as `constructor`. */

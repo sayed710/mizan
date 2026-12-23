@@ -355,8 +355,9 @@ test('10-12: putaway, print, label, list/filter, settings hidden, lots/serials, 
   assert.equal(read(db, 'stock.quant.package', cont2.id).weight > 0, true);
 
   db = createOrderTransfers(db, { type: 'outgoing', warehouse_id: e.wh.id, origin: '2StepCont', lines: [{ product_id: e.lotProd, qty: 5 }, { product_id: e.serProd, qty: 1 }] });
-  const [pick, ship] = search(db, 'stock.picking').filter((p) => p.origin === '2StepCont');
+  const [pick] = search(db, 'stock.picking').filter((p) => p.origin === '2StepCont');
   db = validate(db, pick.id);
+  const ship = search(db, 'stock.picking').find((p) => p.origin === '2StepCont' && p.move_orig_picking_id === pick.id);
   assert.equal(read(db, 'stock.quant.package', pLot.id).package_dest_id, cont2.id);
   db = validate(db, ship.id);
   assert.equal(read(db, 'stock.quant.package', pLot.id).parent_package_id, cont2.id);

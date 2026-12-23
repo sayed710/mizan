@@ -20,6 +20,15 @@ const shown = (db, ids) => ids.map((id) => read(db, 'stock.picking', id).display
 const stored = (db, ids) => ids.map((id) => db.records['stock.picking'].find((p) => p.id === id).state);
 const typeId = (db, name) => search(db, 'stock.picking.type').find((t) => t.name === name).id;
 const card = (db, name) => inventoryOverview(db).find((c) => c.type.name === name);
+/**
+ * A pick, pack and ship warehouse whose deliveries are planned with every step up front, as Mizan planned them before
+ * push steps waited for the step before (the planner's fixed path, the delivery route's push rules archived): their
+ * later steps exist and wait for another operation. Transfers made that way keep working as they were made.
+ */
+const upFront = (db) => {
+  const wh = read(db, 'stock.warehouse', whId(db));
+  return search(db, 'stock.rule').filter((r) => r.route_id === wh.delivery_route_id && r.action === 'push').reduce((acc, r) => write(acc, 'stock.rule', r.id, { active: false }), db);
+};
 
 function sale(db, lines) {
   const so = create(db, 'sale.order', { partner_id: 1, order_line: lines.map(([product_id, qty]) => ({ product_id, qty, price_unit: 50, tax: 0 })) });
@@ -37,7 +46,7 @@ test('the transfer form shows Odoo states: Waiting Another Operation only on suc
 
 test('three-step delivery: pack and ship wait for another operation, a manual pack then waits for stock, then is ready; replayed on the server', () => {
   const start = seed();
-  let db = write(start, 'stock.warehouse', whId(start), { delivery_steps: 'pick_pack_ship' });
+  let db = upFront(write(start, 'stock.warehouse', whId(start), { delivery_steps: 'pick_pack_ship' }));
   db = write(db, 'stock.picking.type', typeId(db, 'Pack'), { reservation_method: 'manual' });
   const product = 7;
   assert.ok(freeQty(db, product) >= 6);
@@ -68,7 +77,7 @@ test('three-step delivery: pack and ship wait for another operation, a manual pa
 
 test('a short pick waits for stock while the later steps wait for it, and becomes ready once stock arrives', () => {
   let db = seed();
-  db = write(db, 'stock.warehouse', whId(db), { delivery_steps: 'pick_pack_ship' });
+  db = upFront(write(db, 'stock.warehouse', whId(db), { delivery_steps: 'pick_pack_ship' }));
   const product = 7;
   const so = sale(db, [[product, freeQty(db, product) + 5]]);
   db = so.db;
@@ -92,7 +101,7 @@ test('a one-step delivery without stock waits for it (Waiting), and the Waiting 
   assert.equal(pickingDisplayState(db, delivery), 'waiting');
   assert.equal(def.form.ribbon(delivery), 'Waiting');
   const waitingFilter = def.filters.flat().find((f) => f.id === 'waiting');
-  db = write(db, 'stock.warehouse', whId(db), { delivery_steps: 'pick_pack_ship' });
+  db = upFront(write(db, 'stock.warehouse', whId(db), { delivery_steps: 'pick_pack_ship' }));
   const third = sale(db, [[product, 1]]);
   db = third.db;
   const chained = bySale(db, third.id);
@@ -133,7 +142,7 @@ test('with a line waiting on its purchase and one waiting for stock, the shippin
 
 test('Inventory Overview and operation types count both waiting states as Waiting, apart from Ready and Late', () => {
   let db = seed();
-  db = write(db, 'stock.warehouse', whId(db), { delivery_steps: 'pick_pack_ship' });
+  db = upFront(write(db, 'stock.warehouse', whId(db), { delivery_steps: 'pick_pack_ship' }));
   const before = { pick: card(db, 'Pick'), pack: card(db, 'Pack'), out: card(db, 'Delivery Orders') };
   const product = 7;
   const so = sale(db, [[product, 2]]);
@@ -152,7 +161,7 @@ test('Inventory Overview and operation types count both waiting states as Waitin
 
 test('Moves History labels a line waiting for another operation and keeps it under To Do and Waiting', () => {
   let db = seed();
-  db = write(db, 'stock.warehouse', whId(db), { delivery_steps: 'pick_pack_ship' });
+  db = upFront(write(db, 'stock.warehouse', whId(db), { delivery_steps: 'pick_pack_ship' }));
   const so = sale(db, [[7, 2]]);
   db = so.db;
   const [, pack] = bySale(db, so.id);
@@ -165,7 +174,7 @@ test('Moves History labels a line waiting for another operation and keeps it und
 
 test('the waiting check runs only where the status is shown: lazy on lookups, once per group and per transfer in Moves History', () => {
   let db = seed();
-  db = write(db, 'stock.warehouse', whId(db), { delivery_steps: 'pick_pack_ship' });
+  db = upFront(write(db, 'stock.warehouse', whId(db), { delivery_steps: 'pick_pack_ship' }));
   const so = sale(db, [[7, 2], [8, 1]]);
   db = so.db;
   const [, pack] = bySale(db, so.id);

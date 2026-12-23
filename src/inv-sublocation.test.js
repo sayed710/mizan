@@ -168,10 +168,13 @@ test('pick then ship: shelves are picked, and the shipment leaves from Output', 
   let { db } = receive(e, e.db, [{ qty: 4, location_dest_id: e.b }, { qty: 3, location_dest_id: e.a1 }]);
   db = write(db, 'stock.warehouse', e.wh.id, { delivery_steps: 'pick_ship' });
   db = createOrderTransfers(db, { type: 'outgoing', partner_id: 1, origin: 'T', lines: [{ product_id: e.p, qty: 7 }], warehouse_id: e.wh.id });
-  const [first, second] = search(db, 'stock.picking').filter((x) => x.origin === 'T').sort((x, y) => x.id - y.id);
+  const [first, ...later] = search(db, 'stock.picking').filter((x) => x.origin === 'T').sort((x, y) => x.id - y.id);
+  assert.deepEqual(later, [], 'the shipment is pushed once the pick is done');
   assert.deepEqual(places(db, first.id), [['B', 4], ['A1', 3]]);
   db = write(db, 'stock.picking', first.id, { move_ids: first.move_ids.map((l) => ({ ...l, quantity: 2 })) });
   db = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, pick(db, first.id), undefined, { backorder: true }).db;
+  const second = search(db, 'stock.picking').find((x) => x.move_orig_picking_id === first.id);
+  assert.equal(second.location_id, e.wh.wh_output_stock_loc_id);
   assert.deepEqual(pick(db, second.id).move_ids.map(({ qty, location_id }) => [qty, location_id]), [[4, undefined]]);
   db = validate(db, second.id);
   assert.deepEqual(at(db, e.p), { B: 2, A1: 1 });

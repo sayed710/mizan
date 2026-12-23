@@ -6,6 +6,7 @@ import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { cancelPicking, unreservePicking } from './models/picking-actions.js';
 import { freeQty } from './models/picking.js';
+import { ensureWarehouseLocations } from './models/warehouse.js';
 import { addDays, today } from './models/common.js';
 
 const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
@@ -19,6 +20,16 @@ const byPurchase = (db, id) => search(db, 'stock.picking').filter((p) => p.purch
 const bySale = (db, id) => search(db, 'stock.picking').filter((p) => p.sale_id === id);
 const layers = (db) => search(db, 'stock.valuation.layer').length;
 const entries = (db) => search(db, 'account.move').length;
+/**
+ * Warehouses whose orders are planned with every step up front, as Mizan planned them before push steps waited for the
+ * step before (the planner's fixed path, the reception and delivery routes' push rules archived). Transfers made that
+ * way keep working as they were made: these tests cancel their waiting later steps (push-steps.test.js covers the steps
+ * pushed once the step before is done).
+ */
+const upFront = (db) => {
+  const routes = new Set(search(db, 'stock.warehouse').flatMap((w) => [w.reception_route_id, w.delivery_route_id]));
+  return search(db, 'stock.rule').filter((r) => r.action === 'push' && routes.has(r.route_id)).reduce((acc, r) => write(acc, 'stock.rule', r.id, { active: false }), db);
+};
 
 function sale(db, product, qty, vals = {}) {
   const so = create(db, 'sale.order', { partner_id: 1, order_line: [{ product_id: product, qty, price_unit: 50, tax: 0 }], ...vals });
@@ -88,7 +99,7 @@ test('Cancel and Unreserve on a one-step delivery: the reservation goes back to 
 test('two- and three-step receipts in a foreign currency: cancelling a step cancels the later steps waiting for it, without valuation', () => {
   const eur = search(seed(), 'res.currency').find((c) => c.name === 'EUR');
   let start = seed();
-  let db = write(start, 'stock.warehouse', whId(start), { reception_steps: 'two_steps' });
+  let db = upFront(write(start, 'stock.warehouse', whId(start), { reception_steps: 'two_steps' }));
   const goods = create(db, 'product', { name: 'Imported lamp', type: 'goods', cost: 40 });
   const po = create(goods.db, 'purchase.order', { partner_id: 2, currency_id: eur.id, date_planned: addDays(today(), 5), order_line: [{ product_id: goods.id, qty: 10, price_unit: 30, tax: 0 }] });
   db = run(po.db, 'purchase.order', po.id, 'Confirm Order');
@@ -107,7 +118,7 @@ test('two- and three-step receipts in a foreign currency: cancelling a step canc
 
   // Three steps, partial receipt: the receipt backorder carries its own later steps; cancelling it leaves the received part.
   start = seed();
-  db = write(start, 'stock.warehouse', whId(start), { reception_steps: 'three_steps' });
+  db = upFront(write(start, 'stock.warehouse', whId(start), { reception_steps: 'three_steps' }));
   const g3 = create(db, 'product', { name: 'Checked lamp', type: 'goods', cost: 40 });
   const po3 = create(g3.db, 'purchase.order', { partner_id: 2, currency_id: eur.id, order_line: [{ product_id: g3.id, qty: 10, price_unit: 30, tax: 0 }] });
   db = run(po3.db, 'purchase.order', po3.id, 'Confirm Order');
@@ -142,7 +153,7 @@ test('two- and three-step receipts in a foreign currency: cancelling a step canc
 
 test('three-step delivery: cancelling a pick backorder cancels its pack and ship, Unreserve frees the pick, the rest still ships', () => {
   const start = seed();
-  let db = write(start, 'stock.warehouse', whId(start), { delivery_steps: 'pick_pack_ship' });
+  let db = upFront(write(start, 'stock.warehouse', whId(start), { delivery_steps: 'pick_pack_ship' }));
   const product = 7;
   const free = freeQty(db, product);
   const so = sale(db, product, 6);
@@ -185,7 +196,7 @@ test('buy on order: cancelling the receipt releases the sale delivery to stock, 
   const procure = (steps = 'one_step') => {
     start = seed();
     let db = write(start, 'product', 4, { route: 'mto_buy', vendor_id: 2 });
-    db = write(db, 'stock.warehouse', whId(db), { reception_steps: steps });
+    db = upFront(write(db, 'stock.warehouse', whId(db), { reception_steps: steps }));
     const so = sale(db, 4, 5);
     const rfq = search(so.db, 'purchase.order').find((p) => p.sale_id === so.id);
     return { db: so.db, so: so.id, rfq };
@@ -238,6 +249,7 @@ test('a second company: cancelling its routed receipt touches only its own trans
   ({ db, id: company } = create(db, 'res.company', { name: 'Other Company', currency_id: read(db, 'res.company', 1).currency_id }));
   db = write(db, 'res.company', company, Object.fromEntries(['account_stock_valuation_id', 'account_stock_input_id', 'account_stock_output_id', 'account_cogs_id', 'account_price_difference_id', 'account_production_id'].map((f) => [f, read(db, 'res.company', 1)[f]])));
   ({ db, id: wh } = create(db, 'stock.warehouse', { name: 'Other Warehouse', code: 'OTHER', company_id: company, reception_steps: 'two_steps', delivery_steps: 'pick_ship' }));
+  db = upFront(ensureWarehouseLocations(db, wh));
   ({ db, id: product } = create(db, 'product', { name: 'Company MTO', type: 'goods', route: 'mto_buy', vendor_id: 2, qty_available: 0, cost: 20 }));
   ({ db, id: so } = create(db, 'sale.order', { company_id: company, partner_id: 1, order_line: [{ product_id: product, qty: 3, price_unit: 40, tax: 0 }] }));
   db = run(db, 'sale.order', so, 'Confirm');

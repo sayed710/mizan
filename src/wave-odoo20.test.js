@@ -467,7 +467,7 @@ test('split of lot line, packed line, and reserved line keeps reservations ident
   assert.equal(read(db, 'product', lotProd.id).qty_available, 5);
 });
 
-test('multi-step routes (pick_pack_ship): splitting pick releases exact right quantity for pack and ship', () => {
+test('multi-step routes (pick_pack_ship): splitting pick pushes exact right quantity for pack and ship', () => {
   const { db: base, w, pA, pB } = setupWarehouseAndProducts();
   let db = write(base, 'stock.warehouse', w.id, { delivery_steps: 'pick_pack_ship' });
   const so = create(db, 'sale.order', {
@@ -495,12 +495,12 @@ test('multi-step routes (pick_pack_ship): splitting pick releases exact right qu
   assert.equal(wavePack.state, 'ready');
   assert.deepEqual(wavePack.move_ids.map((m) => [m.product_id, m.qty]), [[pA, 4]]);
 
-  // Original pick's pack still waits with pB 3, and becomes ready with pB 3 when original pick validates.
-  const origPack = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === pick.id);
-  assert.equal(origPack.state, 'waiting');
-  assert.deepEqual(origPack.move_ids.map((m) => [m.product_id, m.qty]), [[pB, 3]]);
+  // The original pick (pB 3) pushes its own pack once validated, ready with pB 3.
+  assert.equal(search(db, 'stock.picking').find((p) => p.move_orig_picking_id === pick.id), undefined);
   db = run(db, 'stock.picking', pick.id, 'Validate').db;
-  assert.equal(read(db, 'stock.picking', origPack.id).state, 'ready');
+  const origPack = search(db, 'stock.picking').find((p) => p.move_orig_picking_id === pick.id);
+  assert.equal(origPack.state, 'ready');
+  assert.deepEqual(origPack.move_ids.map((m) => [m.product_id, m.qty]), [[pB, 3]]);
 
   // Complete both packs and ships.
   db = run(db, 'stock.picking', wavePack.id, 'Validate').db;

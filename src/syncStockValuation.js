@@ -18,6 +18,7 @@ const SHARED_COST = 'Stock of {1} in another company must be revalued too; ask a
 const OPEN = ['draft', 'waiting', 'ready'];
 
 const FORGED_DELIVERY = 'Delivered quantities of {1} do not match its validated transfers';
+const MISSING_PUSH = 'Transfer {1} is synced without the next step its push rules create';
 const round = (value, digits) => Math.round((Number(value) || 0) * 10 ** digits) / 10 ** digits;
 const sortJson = (rows) => rows.map((row) => JSON.stringify(row)).sort();
 const remaining = (layer) => [round(layer.remaining_qty, 4), round(layer.remaining_value, 2)];
@@ -195,7 +196,7 @@ function withRecord(db, model, rec) {
 // The client's date counts only within a day of the server's, which covers time zones and nothing more.
 const nearToday = (date) => date >= addDays(today(), -1) && date <= addDays(today(), 1);
 
-/** Validate one transfer of the diff again on `db`. */
+/** Validate one transfer of the diff again on `db`. Returns the data and the moves its push rules would add. */
 function validateAgain(db, original, staged, rec, date) {
   const validate = models['stock.picking'].form.buttons.find((button) => button.label === 'Validate');
   const before = read(original, 'stock.picking', rec.id);
@@ -207,7 +208,11 @@ function validateAgain(db, original, staged, rec, date) {
   const pending = { ...(before ?? rec), state: before?.state === 'waiting' ? 'waiting' : 'ready', date_done: null, move_ids };
   const list = db.records['stock.picking'] ?? [];
   const seeded = { ...db, records: { ...db.records, 'stock.picking': before ? list.map((item) => (item.id === rec.id ? pending : item)) : [...list, pending] } };
-  return validate.run(seeded, pending, undefined, { date, confirmExpired: true }).db;
+  // The steps the client's push rules added come with the diff (and the done ones are repeated in turn): the server
+  // repeats the validation without pushing its own copies, and notes what pushing would add, to check them.
+  let pushes = [];
+  const out = validate.run(seeded, pending, undefined, { date, confirmExpired: true, push: false, plannedPush: (planned) => { pushes = planned.map((move) => ({ ...move, from: rec })); } }).db;
+  return { db: out, pushes };
 }
 
 /**
@@ -220,14 +225,70 @@ function replayTransfer(db, original, staged, rec, bills) {
   const layersOf = (source) => JSON.stringify(sortJson((source.records['stock.valuation.layer'] ?? []).filter((layer) => layer.picking_id === rec.id).map((layer) => [layer.product_id, lotKey(source, layer), layer.kind, round(layer.quantity, 4), round(layer.value, 2), round(layer.price_difference, 2)])));
   const expected = layersOf(staged);
   const first = validateAgain(db, original, staged, rec, date);
-  if (layersOf(first) === expected) return { db: first, bills };
+  if (layersOf(first.db) === expected) return { ...first, bills };
   let shown = db;
   for (const [index, bill] of bills.entries()) {
     shown = withRecord(shown, 'account.move', bill);
     const next = validateAgain(shown, original, staged, rec, date);
-    if (layersOf(next) === expected) return { db: next, bills: bills.slice(index + 1) };
+    if (layersOf(next.db) === expected) return { ...next, bills: bills.slice(index + 1) };
   }
-  return { db: first, bills };
+  return { ...first, bills };
+}
+
+/**
+ * The first transfer whose pushed moves the diff does not bring, or null. The server repeats a client's validation
+ * without pushing (the client's pushed steps come with the diff), so each move pushing would add must be in the diff,
+ * in a step that follows that very transfer: a transfer the diff creates with it as the step before, or a transfer of
+ * the same order (sale, purchase or reordering rule) the moves were added to, as pushed moves join one (push-steps.js
+ * joinable), open before the diff or created in it by another transfer it validates. The step must have the same places
+ * and operation type, and its added moves of that product must bring at least the pushed quantity. Less is accepted
+ * only when that step was itself validated in the diff and the server repeated and verified its validation (`replayed`:
+ * done for less, without a backorder); a staged done state alone proves nothing. A cancelled step still counts: the
+ * user may cancel it. Each step's moves are counted for one validated transfer only.
+ */
+function missingPush(original, staged, pushes, replayed) {
+  const keyOf = (move) => JSON.stringify([move.location_id, move.location_dest_id, move.picking_type_id ?? null, move.product_id]);
+  const needs = new Map();
+  for (const move of pushes) {
+    const key = JSON.stringify([move.from.id, keyOf(move)]);
+    const entry = needs.get(key) ?? { from: move.from, product: keyOf(move), qty: 0 };
+    needs.set(key, { ...entry, qty: entry.qty + move.qty });
+  }
+  if (!needs.size) return null;
+  const orderOf = (p) => [p.sale_id ?? null, p.purchase_id ?? null, p.orderpoint_id ?? null];
+  const pushed = new Set(pushes.map((move) => move.from.id));
+  const pools = [];
+  for (const picking of staged.records['stock.picking'] ?? []) {
+    const before = read(original, 'stock.picking', picking.id);
+    // Pushed moves join only an open transfer; a done or cancelled one stays as it was.
+    if (before && !OPEN.includes(before.state)) continue;
+    const added = new Map();
+    for (const line of (picking.move_ids ?? []).slice(before ? (before.move_ids ?? []).length : 0)) {
+      const qty = Number(line.qty) || 0;
+      if (!(qty > 0)) continue;
+      const key = keyOf({ ...line, location_id: picking.location_id, location_dest_id: picking.location_dest_id, picking_type_id: picking.picking_type_id });
+      added.set(key, (added.get(key) ?? 0) + qty);
+    }
+    const order = orderOf(before ?? picking);
+    const joins = (from) => from.id !== picking.id && order.some((ref) => ref != null) && JSON.stringify(order) === JSON.stringify(orderOf(read(original, 'stock.picking', from.id) ?? from));
+    const follows = (from) => (before ? joins(from) : picking.move_orig_picking_id === from.id || (pushed.has(picking.move_orig_picking_id) && joins(from)));
+    const settled = picking.state === 'done' && replayed.has(picking.id);
+    for (const [key, qty] of added) pools.push({ key, qty, follows, settled });
+  }
+  for (const { from, product, qty } of needs.values()) {
+    if (!(qty > 1e-6)) continue;
+    let left = qty;
+    let settled = false;
+    for (const pool of pools) {
+      if (pool.key !== product || !pool.follows(from)) continue;
+      settled ||= pool.settled;
+      const used = Math.min(pool.qty, left);
+      pool.qty -= used;
+      left -= used;
+    }
+    if (left > 1e-6 && !settled) return from;
+  }
+  return null;
 }
 
 /** The transfers a diff completes and the server must value again. */
@@ -237,6 +298,11 @@ const completedTransfers = (original, staged, changed) => changed
   .filter((rec) => {
     const before = read(original, 'stock.picking', rec.id);
     if (before) return OPEN.includes(before.state);
+    // A step created after the step before it was validated (a push rule's step, a backorder's later step) is validated
+    // in turn: the steps after it wait for it.
+    if (rec.move_orig_picking_id != null) return true;
+    // So is an internal transfer made by hand whose pushed step comes with the diff: that step waits for it.
+    if (rec.picking_type === 'internal' && (staged.records['stock.picking'] ?? []).some((step) => step.move_orig_picking_id === rec.id)) return true;
     // A transfer created done carries no valuation of its own (scraps are repeated from their own order) unless it is a count.
     return rec.picking_type !== 'internal' && !isCountAdjustment(staged, rec);
   });
@@ -245,6 +311,7 @@ const completedTransfers = (original, staged, changed) => changed
 function replayAll(start, original, staged, { pickings, edits, bills, layers }, late) {
   let db = start;
   let hidden = bills;
+  const pushes = [];
   let queue = edits.map((edit) => ({ edit, at: editPosition(edit, late) })).sort((a, b) => a.at - b.at);
   const runEdits = (until) => {
     const due = queue.filter((item) => item.at < until);
@@ -260,10 +327,12 @@ function replayAll(start, original, staged, { pickings, edits, bills, layers }, 
   try {
     for (const rec of pickings) {
       runEdits(Math.min(...layers.filter((layer) => layer.picking_id === rec.id).map((layer) => layer.id), Number.MAX_SAFE_INTEGER));
-      ({ db, bills: hidden } = replayTransfer(db, original, staged, rec, hidden));
+      let planned;
+      ({ db, bills: hidden, pushes: planned } = replayTransfer(db, original, staged, rec, hidden));
+      pushes.push(...planned);
     }
     runEdits(Infinity);
-    return db;
+    return { db, pushes };
   } catch {
     return null;
   }
@@ -324,11 +393,14 @@ export function verifySyncedValuation(original, staged, changed, { companies = n
   const hasUnplaced = [...edits, ...corrections, ...landedCosts].some((edit) => !edit.layer);
   const replays = (hasUnplaced && pickings.length ? [false, true] : [false])
     .map((placedLate) => replayAll(start, original, staged, { pickings, edits: [...edits, ...counts, ...scraps, ...landedCosts, ...corrections, ...valueEdits], bills, layers }, placedLate));
-  const replay = replays.find((item) => item && valuationOutcome(item, original, scope) === expected && (!corrections.length || correctionOutcome(item, corrections) === expectedCorr));
-  if (!replay) {
-    const shared = costed.size && replays[0] && missesCompany(replays[0], original, costed, companies);
+  const found = replays.find((item) => item && valuationOutcome(item.db, original, scope) === expected && (!corrections.length || correctionOutcome(item.db, corrections) === expectedCorr));
+  if (!found) {
+    const shared = costed.size && replays[0] && missesCompany(replays[0].db, original, costed, companies);
     return { error: shared ? SHARED_COST.replace('{1}', name(read(staged, 'product', [...costed][0]))) : mismatch, verified };
   }
+  const unpushed = missingPush(original, staged, found.pushes, ids);
+  if (unpushed) return { error: MISSING_PUSH.replace('{1}', name(unpushed)), verified };
+  const replay = found.db;
   for (const layer of layers) if (layer.move_id && inScope(staged, layer, scope)) verified.add(layer.move_id);
   for (const { landed } of landedCosts) for (const id of landed.account_move_ids ?? []) if (!read(original, 'account.move', id)) verified.add(id);
   return { error: null, verified, replay };
