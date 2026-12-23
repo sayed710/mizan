@@ -68,9 +68,13 @@ function orderToInvoice(db, order, invoices) {
   const { lines, unlinked } = invoicedQtyParts({ ...db, records: { ...db.records, 'account.move': posted } }, 'sale.order', { ...order, order_line: order.order_line ?? [] });
   const remaining = linesWithAddedQty(db, { ...order, order_line: lines }, 'qty_invoiced', unlinked)
     .map((l) => ({ ...l, qty: (Number(l.qty) || 0) - (Number(l.qty_invoiced) || 0) }));
+  // An invoice linked only by its header (none of its lines is one of the order's) covers the order by its amount.
+  const known = new Set((order.order_line ?? []).flatMap((l) => [l.sale_line_key, l.product_id]).filter(Boolean));
+  const ofOrder = (l) => l.down_payment_key || known.has(l.sale_line_key || l.product_id);
   const advances = posted.reduce((sum, m) => {
     const own = documentCurrency(db, m);
-    const amount = amounts((m.invoice_line_ids ?? []).filter((l) => l.down_payment_key), own).total;
+    const billed = m.invoice_line_ids ?? [];
+    const amount = amounts(billed.some(ofOrder) ? billed.filter((l) => l.down_payment_key) : billed, own).total;
     const inOrderCurrency = own.id === currency.id ? amount : amount * rateAt(db, currency.id, invoiceConversionDate(m), companyId) / invoiceCurrencyRate(db, m);
     return sum + (m.move_type === 'out_refund' ? -1 : 1) * inOrderCurrency;
   }, 0);
