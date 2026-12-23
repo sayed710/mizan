@@ -224,3 +224,40 @@ test('portal credit note with nonzero residual labels remaining credit and credi
   assert.doesNotMatch(html, /Amount due/);
   assert.doesNotMatch(html, /Pay online/);
 });
+
+test('a quotation that does not ask for online signature cannot be signed from its link', async (t) => {
+  const f = await fixture(t);
+  f.set(write(f.db(), 'sale.order', f.id, { require_signature: false }));
+  assert.ok(!(await (await f.get(f.url)).text()).includes('Sign and accept'));
+  const before = f.db();
+  assert.equal((await f.post('sign', { name: 'Sara', signature: 'Sara' })).status, 303);
+  assert.equal(f.db(), before);
+});
+
+test('signed, cancelled and confirmed quotations refuse signing, paying and adding options', async (t) => {
+  const f = await fixture(t, { MIZAN_DEMO_PAYMENTS: '1' });
+  const open = write(f.db(), 'sale.order', f.id, { require_payment: true, prepayment_percent: 50 });
+  for (const vals of [{ state: 'cancel' }, { state: 'sale' }, { signature: 'Sara', require_payment: false }]) {
+    f.set(force(open, 'sale.order', f.id, vals));
+    const before = f.db();
+    for (const [action, body] of [['sign', { name: 'Sara', signature: 'Sara' }], ['pay', {}], ['option', { option: '0' }]]) {
+      assert.equal((await f.post(action, body)).status, 303);
+    }
+    assert.equal(f.db(), before, JSON.stringify(vals));
+    const html = await (await f.get(f.url)).text();
+    assert.doesNotMatch(html, /Sign and accept|Pay with demo provider|name="option"/);
+  }
+});
+
+test('the page still opens when payment is asked and there is nothing to charge yet', async (t) => {
+  const f = await fixture(t, { MIZAN_DEMO_PAYMENTS: '1' });
+  f.set(write(f.db(), 'sale.order', f.id, { order_line: [], require_signature: false, require_payment: true }));
+  const response = await f.get(f.url);
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.match(html, /name="option"/);
+  assert.doesNotMatch(html, /Pay with demo provider/);
+  const before = f.db();
+  await f.post('pay');
+  assert.equal(f.db(), before);
+});

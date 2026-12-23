@@ -30,17 +30,20 @@ const optionsOf = (r) => r.option_ids ?? [];
 const optionAdded = (r, o) => o.is_present || (r.order_line ?? []).some((l) => l.product_id === o.product_id);
 const editable = (r) => ['draft', 'sent'].includes(r.state) && !r.is_expired && (!r.validity_date || r.validity_date >= today());
 const assertEditable = (r) => { if (!editable(r)) throw new Error('This quotation is closed or expired'); };
-/** Adapter contract: prepaymentAmount(order) -> number. */
-export function portalPrepaymentAmount(r, db = null) {
+/** Odoo _has_to_be_signed: only an open quotation that asks for online signature and has none. */
+const signaturePending = (r) => editable(r) && Boolean(r.require_signature) && !r.signature;
+/** The prepayment the customer still has to make; 0 when none is asked, it is covered or there is nothing to charge. */
+function paymentDue(db, r) {
+  if (!editable(r) || !r.require_payment || r.payment_state === 'paid') return 0;
   const amount = quotePlus.prepaymentAmount(r, db);
-  if (!Number.isFinite(amount) || amount <= 0 || amount > Number(r.amount_total)) throw new Error('Invalid quotation prepayment amount');
-  return amount;
+  return amount > 0 && amount <= Number(r.amount_total) && !(Number(r.amount_paid) >= amount) ? amount : 0;
 }
 
 /** Adapter contract: signQuote(db, orderId, { name, signature }) -> db. */
 export function portalSignQuote(db, r, { name, signature }) {
   assertEditable(r);
   if (r.signature) throw new Error('This quotation is already signed');
+  if (!signaturePending(r)) throw new Error('This quotation does not require a signature');
   if (!name?.trim() || name.trim().length > 120 || !signature?.trim() || signature.trim().length > 2000) throw new Error('Enter your name and typed signature');
   return quotePlus.signQuote(db, r.id, { name: name.trim(), signature: signature.trim() });
 }
@@ -52,7 +55,8 @@ export function portalPayQuote(db, r, env = process.env) {
   if (!r.require_payment) throw new Error('This quotation does not require online payment');
   if (r.require_signature && !r.signature) throw new Error('Sign the quotation before paying');
   if (r.payment_state === 'paid') throw new Error('This quotation is already paid');
-  const amount = portalPrepaymentAmount(r, db);
+  const amount = paymentDue(db, r);
+  if (!amount) throw new Error('There is nothing to pay on this quotation');
   const booked = quotePlus.payQuote(db, r.id, amount, { journal: 'BNK1' });
   const next = write(booked, ORDER, r.id, { payment_state: 'paid', payment_provider: 'demo', amount_paid: amount });
   return postNote(next, ORDER, r.id, `Demo prepayment recorded: ${amount.toFixed(2)} (no real payment)`);
@@ -105,9 +109,10 @@ function documentPage(db, model, r, url, query, env) {
   let controls = '';
   if (isOrder && editable(r) && !printing) {
     if (!r.signature && r.payment_state !== 'paid') controls += optionsOf(r).map((o, index) => optionAdded(r, o) ? '' : form(url, 'option', token, `<input type="hidden" name="option" value="${index}"><span>${escape(o.name || read(db, 'product', o.product_id)?.name)} — ${documentMoney(o.price_unit)}</span> <button type="submit">Add</button>`)).join('');
-    if (!r.signature) controls += form(url, 'sign', token, '<h2>Sign quotation</h2><label>Your name <input name="name" autocomplete="name" required maxlength="120"></label><label>Typed signature <input name="signature" required maxlength="2000"></label><button type="submit">Sign and accept</button>');
-    if (r.require_payment && r.payment_state !== 'paid') {
-      controls += `<h2>Payment required</h2><p>Prepayment: ${documentMoney(portalPrepaymentAmount(r, db))}</p>`;
+    if (signaturePending(r)) controls += form(url, 'sign', token, '<h2>Sign quotation</h2><label>Your name <input name="name" autocomplete="name" required maxlength="120"></label><label>Typed signature <input name="signature" required maxlength="2000"></label><button type="submit">Sign and accept</button>');
+    const due = paymentDue(db, r);
+    if (due) {
+      controls += `<h2>Payment required</h2><p>Prepayment: ${documentMoney(due)}</p>`;
       controls += demoPaymentsAllowed(env) ? form(url, 'pay', token, '<p>Demo only: no real money is transferred.</p><button type="submit">Pay with demo provider</button>') : `<p>Pay by bank transfer. ${escape(search(db, 'payment.provider').find((p) => p.code === 'wire' && p.state === 'enabled')?.pending_msg || 'Contact us for bank details and use the document number as your payment reference.')}</p>`;
     }
   }
