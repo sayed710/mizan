@@ -19,7 +19,7 @@ async function fixture(t, env = {}, access = {}) {
   const attempts = new Map();
   const services = { sql, getDb: () => db, commitDb: (next) => { db = next; },
     sessionUser: (req) => req.headers.cookie === 'staff=1' ? { name: 'Staff', apps: null } : null,
-    allowedFor: () => null, clientIp: () => 'test', tooMany: (key) => (attempts.get(key) ?? 0) >= 10,
+    allowedFor: () => null, clientIp: () => 'test', tooMany: (key, max = 10) => (attempts.get(key) ?? 0) >= max,
     recordFailure: (key) => attempts.set(key, (attempts.get(key) ?? 0) + 1), readRaw, env,
     securityHeaders: { 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'" }, ...access,
   };
@@ -157,9 +157,18 @@ test('cross-site posts, wrong origins, missing form tokens and oversized bodies 
   assert.equal(f.db(), before);
 });
 
-test('all portal POST attempts count toward the per-client rate limit', async (t) => {
+test('guessed tokens are limited after ten tries while a customer can keep using the page', async (t) => {
   const f = await fixture(t);
   for (let i = 0; i < 10; i++) assert.equal((await f.post('sign', { access_token: 'wrong' })).status, 404);
+  assert.equal((await f.post('sign', { access_token: 'wrong' })).status, 429);
+  assert.equal((await f.get(`/my/orders/${f.id}?access_token=wrong`)).status, 429);
+  assert.equal((await f.post('sign', { name: 'Sara', signature: 'Sara' })).status, 303);
+  assert.equal(read(f.db(), 'sale.order', f.id).state, 'sale');
+});
+
+test('form posts from one client stop at one hundred in a window', async (t) => {
+  const f = await fixture(t);
+  for (let i = 0; i < 100; i++) assert.equal((await f.post('sign', { name: '', signature: '' })).status, 303);
   assert.equal((await f.post('sign', { name: 'Sara', signature: 'Sara' })).status, 429);
   assert.equal(read(f.db(), 'sale.order', f.id).state, 'draft');
 });

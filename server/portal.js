@@ -11,6 +11,9 @@ import { demoPaymentsAllowed } from './api.js';
 const ORDER = 'sale.order';
 const INVOICE = 'account.move';
 const paths = { __proto__: null, [ORDER]: 'orders', [INVOICE]: 'invoices' };
+// Form posts one client may send in a window: a customer adding options, or an office behind one address. Guessed
+// tokens keep the host limiter's own, much smaller, allowance.
+const POSTS_PER_WINDOW = 100;
 export const escape = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const money = (v, currency) => escape(formatCurrency(v, currency, ''));
 const tokenFor = (secret, model, r) => createHmac('sha256', secret).update(`${model}:${r.id}:${r.partner_id}`).digest('hex');
@@ -155,9 +158,9 @@ export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, ca
     return true;
   };
   const error = (res, status, text) => send(res, status, page(text, `<h1>${escape(text)}</h1>`));
-  const limited = (req, res, prefix) => {
+  const limited = (req, res, prefix, max) => {
     const key = `${prefix}:${clientIp(req)}`;
-    if (tooMany(key)) { error(res, 429, 'Too many requests, try again later'); return true; }
+    if (tooMany(key, max)) { error(res, 429, 'Too many requests, try again later'); return true; }
     recordFailure(key);
     return false;
   };
@@ -195,7 +198,7 @@ export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, ca
     }
     let input = url.searchParams;
     if (req.method === 'POST') {
-      if (limited(req, res, 'portalpost')) return true;
+      if (limited(req, res, 'portalpost', POSTS_PER_WINDOW)) return true;
       if (!sameOrigin(req)) return error(res, 403, 'Cross-site request refused');
       if (String(req.headers['content-type']).split(';')[0] !== 'application/x-www-form-urlencoded') return error(res, 415, 'Submit the portal form');
       if (Number(req.headers['content-length']) > 8192) { req.resume(); return error(res, 413, 'Request too large'); }
@@ -207,7 +210,7 @@ export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, ca
     const db = getDb();
     const r = documentOf(db, model, Number(route[2]));
     if (!r || !tokenMatches(secret, model, r, input.get('access_token'))) {
-      if (req.method === 'GET' && limited(req, res, 'portalauth')) return true;
+      if (limited(req, res, 'portalauth')) return true;
       return error(res, 404, 'Document not found');
     }
     const back = urlFor(model, r);

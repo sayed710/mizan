@@ -580,7 +580,7 @@ const PAYMENT_WEBHOOKS_PER_WINDOW = 600;
 const ACCOUNT_FAILURES_PER_WINDOW = 50;
 const VENDOR_BILL_MAIL_PER_WINDOW = 60;
 const hits = (k) => sql.prepare('SELECT COUNT(*) AS n FROM rate_events WHERE key = ? AND at > ?').get(k, Date.now() - WINDOW).n;
-const tooMany = (k) => hits(k) >= 10;
+const tooMany = (k, max = 10) => hits(k) >= max;
 const recordFailure = (k) => writeSql('INSERT INTO rate_events (key, at) VALUES (?, ?)', k, Date.now());
 const pruneRateEvents = () => {
   try { writeSql('DELETE FROM rate_events WHERE at <= ?', Date.now() - WINDOW); }
