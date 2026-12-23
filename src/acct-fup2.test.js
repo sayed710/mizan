@@ -64,7 +64,7 @@ async function mountView(renderElement, initialDb) {
 }
 
 function fixture(phone = '+201001112233', due = '2026-01-01') {
-  const partner = create(seed(), 'res.partner', { name: 'SMS customer', email: 'sms@example.test', mobile: phone });
+  const partner = create(seed(), 'res.partner', { name: 'SMS customer', email: 'sms@example.test', phone: phone });
   const invoice = create(partner.db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, invoice_date: addDays(due, -31), invoice_date_due: due, invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 100, tax: 0 }] });
   const level = create(postMove(invoice.db, invoice.id), 'account.followup.level', { delay: 19, send_email: true, send_sms: true, sms_message: 'Please pay' });
   return { db: level.db, partner: partner.id, level: level.id };
@@ -138,7 +138,7 @@ test('SMS failure does not advance the level or resend a successful email after 
   const line = read(db, 'res.partner', f.partner).followup_lines.find((l) => l.company_id === 1);
   assert.equal(line.followup_delivery_outcome, 'failed');
   assert.notEqual(line.followup_level, f.level);
-  db = write(db, 'res.partner', f.partner, { mobile: '+201001112233' });
+  db = write(db, 'res.partner', f.partner, { phone: '+201001112233' });
   db = await runFollowUps(db, '2026-01-20', () => { emails++; return { status: 'sent' }; });
   assert.equal(emails, 1);
   assert.ok(search(db, 'sms.trace').some((t) => t.res_id === f.partner));
@@ -185,7 +185,7 @@ test('Finding 3: missing phone number does not flood duplicate notes on repeated
   const notesCount2 = db.messages.filter((m) => m.res_id === f.partner && m.delivery_channel === 'sms').length;
   assert.equal(notesCount2, 1);
   // When phone is corrected, retry succeeds and queues SMS
-  db = write(db, 'res.partner', f.partner, { mobile: '+201001112233' });
+  db = write(db, 'res.partner', f.partner, { phone: '+201001112233' });
   db = await runFollowUps(db, '2026-01-20', () => ({ status: 'sent' }));
   assert.ok(search(db, 'sms.trace').some((t) => t.res_id === f.partner && t.state === 'outgoing'));
 });
@@ -236,7 +236,7 @@ test('accounting SMS permission validates current follow-up data for every campa
   const reject = (next) => assert.throws(() => accept(next), /No access to sms\.(campaign|trace)/);
   reject(write(manual, 'sms.campaign', campaign.id, { body: 'Custom promotion' }));
   reject(write(manual, 'sms.trace', trace.id, { phone: '+201999999999' }));
-  const other = create(f.db, 'res.partner', { name: 'No overdue invoice', mobile: '+201111111111' });
+  const other = create(f.db, 'res.partner', { name: 'No overdue invoice', phone: '+201111111111' });
   const otherManual = logManualFollowUp(other.db, f.partner, today(), { channel: 'sms' });
   const otherTrace = search(otherManual, 'sms.trace').find((t) => t.res_id === f.partner);
   const forged = write(otherManual, 'sms.trace', otherTrace.id, { res_id: other.id, phone: '+201111111111' });
@@ -257,7 +257,7 @@ test('Finding 4: dual-channel level provides levelChannels and distinct SMS manu
   let db = seed();
   db = { ...db, records: { ...db.records, 'account.followup.level': [], 'account.move': [] } };
   const lvl = create(db, 'account.followup.level', { delay: 10, reminder_timing: 'after', send_email: true, send_sms: true, sms_message: 'Pay now' });
-  const partner = create(lvl.db, 'res.partner', { name: 'Dual Customer', email: 'dual@example.test', mobile: '+20123456789' });
+  const partner = create(lvl.db, 'res.partner', { name: 'Dual Customer', email: 'dual@example.test', phone: '+20123456789' });
   const due = addDays(today(), -15);
   const inv = create(partner.db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: partner.id, invoice_date: addDays(due, -10), invoice_date_due: due, invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 100, tax: 0 }] });
   db = postMove(inv.db, inv.id);
@@ -298,7 +298,8 @@ test('Code Review Finding 1: accounting diffs cannot forge SMS delivery state, a
   assert.equal(isFollowUpSmsDiff(diffDb(f.db, notPending), f.db), false);
 
   // 3. Newly created trace with unpermitted field is rejected
-  const extraField = write(manual, 'sms.trace', trace.id, { unpermitted_field: 'hack' });
+  // Forged outside the ORM, which refuses undeclared fields under MIZAN_STRICT_FIELDS.
+  const extraField = { ...manual, records: { ...manual.records, 'sms.trace': manual.records['sms.trace'].map((t) => (t.id === trace.id ? { ...t, unpermitted_field: 'hack' } : t)) } };
   assert.equal(isFollowUpSmsDiff(diffDb(f.db, extraField), f.db), false);
 
   // 4. An existing trace in db cannot have its state forged to 'sent'
@@ -340,7 +341,7 @@ test('Code Review Finding 2: dual-channel manual confirmation uses phone or lett
   }
 
   // Customer with NEITHER email NOR phone: confirms letter, Send SMS button NOT rendered
-  const letterPartner = create(db, 'res.partner', { name: 'Letter Only', email: '', phone: '', mobile: '', followup_reminder_type: 'manual' });
+  const letterPartner = create(db, 'res.partner', { name: 'Letter Only', email: '', phone: '', followup_reminder_type: 'manual' });
   const inv2 = create(letterPartner.db, 'account.move', { move_type: 'out_invoice', company_id: 1, partner_id: letterPartner.id, invoice_date: addDays(due, -10), invoice_date_due: due, invoice_line_ids: [{ product_id: 5, qty: 1, price_unit: 50, tax: 0 }] });
   db = postMove(inv2.db, inv2.id);
 

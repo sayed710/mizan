@@ -325,9 +325,8 @@ test('compset1: account_return_reminder_day drives tax return deadline & reminde
   const accts2 = findAccounts(db, c2.id);
   const vatType2 = create(db, 'account.return.type', {
     name: 'VAT Return C2',
-    code: 'vat_c2',
     company_id: c2.id,
-    periodicity: vatType1.periodicity || 'monthly',
+    deadline_periodicity: vatType1.deadline_periodicity || 'monthly',
     deadline_days_delay: 10,
     tax_payable_account_id: accts2.taxPayable.id,
     tax_receivable_account_id: accts2.taxReceivable.id,
@@ -392,9 +391,8 @@ test('compset1: account_tax_return_journal_id directs tax closing move when set,
   const accts2 = findAccounts(db, c2.id);
   const vatType2 = create(db, 'account.return.type', {
     name: 'VAT Return TaxJ',
-    code: 'vat_txj',
     company_id: c2.id,
-    periodicity: 'monthly',
+    deadline_periodicity: 'monthly',
     tax_payable_account_id: accts2.taxPayable.id,
     tax_receivable_account_id: accts2.taxReceivable.id,
     payment_partner_id: partner.id,
@@ -751,7 +749,6 @@ test('compset1: batch payment sequence prefix numbers new batches per company an
     journal_id: bankJ.id,
     batch_type: 'inbound',
     company_id: c2.id,
-    amount: 100,
     lines: [{ payment_id: p1.id, amount: 100 }],
   });
   db = postBatch(b1.db, read(b1.db, 'account.batch.payment', b1.id));
@@ -768,7 +765,6 @@ test('compset1: batch payment sequence prefix numbers new batches per company an
     journal_id: bankJ.id,
     batch_type: 'inbound',
     company_id: c2.id,
-    amount: 200,
     lines: [{ payment_id: p2.id, amount: 200 }],
   });
   db = b2.db;
@@ -789,7 +785,6 @@ test('compset1: batch payment sequence prefix numbers new batches per company an
     journal_id: bankJ.id,
     batch_type: 'inbound',
     company_id: c2.id,
-    amount: 300,
     lines: [{ payment_id: p3.id, amount: 300 }],
   });
   const after3 = postBatch(b3.db, read(b3.db, 'account.batch.payment', b3.id));
@@ -1466,7 +1461,6 @@ test('finding 9: generateReturns does not assign foreign employees and company-l
   const monthStart = `${today().slice(0, 7)}-01`;
   const vatType2 = create(db, 'account.return.type', {
     name: 'VAT C2 Queue',
-    code: 'vat_c2q',
     company_id: c2.id,
     deadline_periodicity: 'monthly',
     deadline_start_date: monthStart,
@@ -1542,7 +1536,6 @@ test('finding 9: generateReturns does not assign foreign employees and company-l
   // Subsequent generation for Company 2 assigns the accounting employee of Company 2
   const vatType2b = create(db, 'account.return.type', {
     name: 'VAT C2 Queue B',
-    code: 'vat_c2qb',
     company_id: c2.id,
     deadline_periodicity: 'monthly',
     deadline_start_date: monthStart,
@@ -1566,9 +1559,8 @@ test('finding 10: submitReturn completes system filing reminder, resetReturnToDr
   const partner = search(db, 'res.partner')[0];
   const vatType2 = create(db, 'account.return.type', {
     name: 'VAT Lifecycle',
-    code: 'vat_life',
     company_id: c2.id,
-    periodicity: 'monthly',
+    deadline_periodicity: 'monthly',
     deadline_days_delay: 10,
     tax_payable_account_id: accts2.taxPayable.id,
     tax_receivable_account_id: accts2.taxReceivable.id,
@@ -1626,9 +1618,8 @@ test('finding 11: sync rejects new tax closings using an outdated journal while 
 
   const vatType2 = create(db, 'account.return.type', {
     name: 'VAT Journal Sync',
-    code: 'vat_jsync',
     company_id: c2.id,
-    periodicity: 'monthly',
+    deadline_periodicity: 'monthly',
     tax_payable_account_id: accts2.taxPayable.id,
     tax_receivable_account_id: accts2.taxReceivable.id,
     payment_partner_id: partner.id,

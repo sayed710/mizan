@@ -361,7 +361,7 @@ test('account.bank.statement list columns match Odoo 20 view_bank_statement_tree
   assert.deepEqual(singleHeaders, ['Reference', 'Date', 'Journal', 'Starting Balance', 'Ending Balance']);
 
   // Multi-company includes company_id between journal_id and balance_start
-  const multiDb = createCompany(db, { name: 'Branch Co', currency_code: 'USD' }).db;
+  const multiDb = createCompany(db, { name: 'Branch Co' }).db;
   const multi = visibleListColumns(def, multiDb, {});
   assert.deepEqual(multi.cols, ['name', 'date', 'journal_id', 'company_id', 'balance_start', 'balance_end_real']);
   assert.deepEqual(multi.optionalCols, []);

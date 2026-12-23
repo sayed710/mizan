@@ -163,7 +163,7 @@ test('cash flow statement classifies loan proceeds and repayment as financing, a
     amount: 10000,
     start_date: '2026-01-05',
     duration: 12,
-    rate: 0.05,
+    interest_rate: 5,
     state: 'draft',
   });
   db = confirmLoan(loan.db, read(loan.db, 'account.loan', loan.id));

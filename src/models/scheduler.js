@@ -1,4 +1,4 @@
-// Scheduled actions the server runs periodically (Odoo's cron jobs): recurring invoices, time-off accruals, preventive maintenance, replenishment, follow-ups, asset depreciation, bank auto-reconciliation, marketing automation, scheduled social posts, lead assignment and scoring, helpdesk assignment and auto-close, recurring project tasks, signature request expiry and blanket order expiry.
+// Scheduled actions the server runs periodically (Odoo's cron jobs): recurring invoices, time-off accruals, preventive maintenance, replenishment, follow-ups, asset depreciation, bank auto-reconciliation, marketing automation, scheduled social posts, lead assignment and scoring, helpdesk assignment and auto-close, recurring project tasks, signature request expiry, blanket order expiry and lot expiry alerts.
 import { today } from './common.js';
 import { subscriptionJobs } from './subscriptionplus.js';
 import { accrue } from './timeoff.js';
@@ -23,6 +23,7 @@ import { autoCheckout } from './attendanceplus.js';
 import { syncFromApplicant } from './skillsplus.js';
 import { expireRequests } from './signplus.js';
 import { blanketExpiryCheck } from './purchaseplus.js';
+import { alertDateExceeded } from './lot-expiry.js';
 
 /** New helpdesk tickets of teams that assign automatically get an owner; stale solved/waiting tickets close. */
 const helpdeskJobs = (db, at) => autoCloseStale((db.records['helpdesk.ticket'] ?? []).filter((t) => !t.user_id && t.team_id && t.stage_id === 'new')
@@ -64,6 +65,8 @@ export function runScheduledJobs(db, at = today(), { onError = () => {}, deliver
     ['maintenance', schedulePreventive],
     ['inventory', (db, at) => replenish(db, at, tolerant)],
     ['inventory', (db, at) => reserveDueTransfers(db, at, tolerant)],
+    // Odoo product_expiry: the stock scheduler then schedules an "Alert Date Reached" activity on lots past their alert date.
+    ['inventory', (db, at) => alertDateExceeded(db, at, tolerant)],
     // Sent reminders are saved at once (commitFollowUps returns the db to continue from), so a later failing job
     // or conflict cannot leave an already-emailed follow-up eligible again (Qodo 11).
     ['accounting', (db, at) => {
