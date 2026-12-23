@@ -8,6 +8,8 @@ import { toCustomer } from './return-chain.js';
 import { getLotReceiptDate, logisticsModels, withLotReceiptDate } from './logistics.js';
 import { physicalInventoryModels } from './physical-inventory.js';
 import { pickingTypeModels } from './picking-type.js';
+import { advanceAfterGenerate, applySerialPrefixFormat, generateLotNames, peekSequence, productLotSequence } from './lot-sequence.js';
+import { lineDestination } from './putaway.js';
 
 export { pastRemoval };
 
@@ -47,6 +49,63 @@ function lastDeliveryPartnerId(db, lot) {
   return deliveries.at(-1)?.partner_id ?? null;
 }
 
+const isAppliedCount = (p) => p.origin === 'Physical Inventory' && p.state === 'done';
+const findLot = (db, productId, company, item) => {
+  const lots = db.records['stock.lot'] ?? [];
+  if (item.lot_id) return lots.find((l) => l.id === item.lot_id) ?? null;
+  if (!item.lot_name) return null;
+  return lots.find((l) => l.product_id === productId && (l.company_id ?? 1) === company && l.name === item.lot_name) ?? null;
+};
+
+/**
+ * Delivery transfers of this lot (Odoo stock.lot._find_delivery_ids_by_lot): done outgoing transfers, or done transfers
+ * to a customer or transit location, that moved the lot; and, through done manufacturing orders that consumed the lot,
+ * the deliveries of the lots they produced.
+ */
+// The lot form reads the deliveries for several fields and its smart button: compute them once per saved state.
+const deliveryCache = new WeakMap();
+
+export function lotDeliveryIds(db, lot) {
+  if (!lot?.id) return [];
+  const records = db?.records;
+  const key = `${lot.id}\u0000${lot.company_id ?? 1}\u0000${lot.product_id}\u0000${lot.name}`;
+  let cached = records && typeof records === 'object' ? deliveryCache.get(records) : null;
+  if (cached?.has(key)) return [...cached.get(key)];
+  const ids = findLotDeliveryIds(db, lot);
+  if (records && typeof records === 'object') {
+    if (!cached) deliveryCache.set(records, (cached = new Map()));
+    cached.set(key, ids);
+  }
+  return [...ids];
+}
+
+function findLotDeliveryIds(db, lot) {
+  const company = lot.company_id ?? 1;
+  const usage = (id) => (id ? read(db, 'stock.location', id)?.usage : null);
+  const pickings = (db.records['stock.picking'] ?? []).filter((p) => p.state === 'done' && (p.company_id ?? 1) === company && !isAppliedCount(p));
+  const productions = (db.records['mrp.production'] ?? []).filter((mo) => mo.state === 'done' && (mo.company_id ?? 1) === company);
+  const out = new Set();
+  const seen = new Set([lot.id]);
+  const queue = [lot];
+  while (queue.length) {
+    const current = queue.shift();
+    for (const p of pickings) {
+      const lines = (p.move_ids ?? []).filter((m) => lotMatchesLine(current, m) && doneQty(m) > 0);
+      if (lines.some((m) => p.picking_type === 'outgoing' || ['customer', 'transit'].includes(usage(lineDestination(p, m))))) out.add(p.id);
+    }
+    for (const mo of productions) {
+      // Only a component line that consumed the lot (Odoo traces done move lines; an unconsumed line has none).
+      if (!(mo.move_raw ?? []).some((raw) => lotMatchesLine(current, raw) && (Number(raw.consumed ?? raw.to_consume) || 0) > 0)) continue;
+      const produced = findLot(db, mo.product_id, company, { lot_id: mo.lot_id, lot_name: mo.lot_name });
+      if (produced && !seen.has(produced.id)) {
+        seen.add(produced.id);
+        queue.push(produced);
+      }
+    }
+  }
+  return [...out].sort((a, b) => a - b);
+}
+
 /** IDs of all transfers in the lot's company that reference this lot. */
 export function lotPickingIds(db, lot) {
   if (!lot?.id) return [];
@@ -65,23 +124,6 @@ function lotHasMoves(db, before, lotId) {
     && mo.product_id === before.product_id && (mo.lot_id === lotId || (mo.lot_name && mo.lot_name === before.name)));
 }
 
-/** Increment the last digit group keeping its zero-padded width; start at 0 when no digits exist. */
-function nextLotName(name) {
-  const match = String(name).match(/^(.*?)(\d+)([^\d]*)$/);
-  if (!match) return `${name}0`;
-  const next = String(Number(match[2]) + 1).padStart(match[2].length, '0');
-  return `${match[1]}${next}${match[3]}`;
-}
-
-function generateSequenceNames(first, count) {
-  const out = [];
-  let cur = /\d/.test(first) ? first : `${first}0`;
-  for (let i = 0; i < count; i += 1) {
-    out.push(cur);
-    cur = nextLotName(cur);
-  }
-  return out;
-}
 
 /**
  * Split a receipt line into one line per serial (qty 1) or per lot, preserving every other line attribute
@@ -102,13 +144,16 @@ export function generateSerialsOrLots(db, picking, values = {}) {
   if (!firstLot) throw new Error('Enter the first serial/lot number');
   const demand = Number(line.qty) || 0;
   const company = current.company_id ?? getActiveCompany() ?? 1;
+  const sequence = productLotSequence(db, product);
+  let generated;
   const { lot_id: _lid, lot_name: _ln, quantity: _done, qty: _qty, ...baseLine } = line;
   let replacement;
   if (product.tracking === 'serial') {
     const count = Number(values.serial_count ?? Math.floor(demand));
     if (!Number.isInteger(count) || count <= 0) throw new Error('Number of serials must be a positive integer');
     if (count > demand + 1e-8) throw new Error('Generated quantity cannot exceed line demand');
-    const names = generateSequenceNames(firstLot, count);
+    const names = generateLotNames(firstLot, count, sequence);
+    generated = count;
     const existingLots = new Set((db.records['stock.lot'] ?? [])
       .filter((l) => l.product_id === product.id && (l.company_id ?? 1) === company)
       .map((l) => l.name));
@@ -127,14 +172,23 @@ export function generateSerialsOrLots(db, picking, values = {}) {
     const count = Math.ceil(totalQty / lotQty - 1e-9);
     if (count > MAX_GENERATED_LOTS) throw new Error('Generate at most 1000 lots at a time');
     const chunks = Array.from({ length: count }, (_, i) => roundQty(Math.min(lotQty, totalQty - i * lotQty)));
-    const names = generateSequenceNames(firstLot, count);
+    const names = generateLotNames(firstLot, count, sequence);
+    generated = count;
     replacement = chunks.map((qty, i) => ({ ...baseLine, qty, quantity: qty, lot_name: names[i] }));
     const rem = roundQty(demand - totalQty);
     if (rem > 1e-8) replacement.push({ ...baseLine, qty: rem, quantity: 0, lot_name: '' });
   }
   const move_ids = moves.flatMap((m, i) => (i === lineIndex ? replacement : [m]));
-  return write(db, 'stock.picking', current.id, { move_ids });
+  // Names count up by 1 and the sequence moves past them by the generated count, not by count * step,
+  // as Odoo 20's action_generate_lot_line_vals does (see advanceAfterGenerate).
+  return advanceAfterGenerate(write(db, 'stock.picking', current.id, { move_ids }), sequence, firstLot, generated);
 }
+
+/** The first serial/lot number the product's sequence offers, or '' when the product has no sequence. */
+const offeredFirstLot = (db, productId) => {
+  const seq = productLotSequence(db, read(db, 'product', productId));
+  return seq ? peekSequence(seq) : '';
+};
 
 function generateWizardSpec(db, r) {
   const moves = r.move_ids ?? [];
@@ -156,7 +210,7 @@ function generateWizardSpec(db, r) {
         options: tracked.map(({ m, i, p }) => [String(i), `${p.name} (${m.qty})`]),
         default: first ? String(first.i) : null,
       },
-      { name: 'first_lot', type: 'char', label: 'First Serial/Lot Number', required: true },
+      { name: 'first_lot', type: 'char', label: 'First Serial/Lot Number', required: true, default: first ? offeredFirstLot(db, first.m.product_id) : '' },
       {
         name: 'serial_count',
         type: 'integer',
@@ -187,7 +241,10 @@ function generateWizardSpec(db, r) {
       const line = moves[Number(values.line_index)];
       if (!line) return {};
       const qty = Number(line.qty) || 1;
-      return { serial_count: Math.max(1, Math.floor(qty)), total_qty: qty };
+      const offered = offeredFirstLot(db, line.product_id);
+      // A number another line's sequence offered is not this product's: clear it; keep a number the user typed.
+      const stale = !offered && Boolean(values.first_lot) && tracked.some(({ m }) => offeredFirstLot(db, m.product_id) === values.first_lot);
+      return { serial_count: Math.max(1, Math.floor(qty)), total_qty: qty, ...(offered || stale ? { first_lot: offered } : {}) };
     },
   };
 }
@@ -233,16 +290,34 @@ export const lotExpiryModels = {
         use_time: { type: 'integer', label: 'Best Before Time', hideWhen: hideTime, help: 'Number of days before the Expiration Date after which the goods start deteriorating.' },
         removal_time: { type: 'integer', label: 'Removal Time', hideWhen: hideTime, help: 'Number of days before the Expiration Date after which the goods should be removed from stock.' },
         alert_time: { type: 'integer', label: 'Alert Time', hideWhen: hideTime, help: 'Number of days before the Expiration Date after which an alert should be raised.' },
+        lot_sequence_id: { type: 'many2one', relation: 'ir.sequence', label: 'Serial/Lot Numbers Sequence', hideWhen: (r) => !isTrackedGoods(r), help: 'The sequence used to generate serial/lot numbers for this product' },
+        serial_prefix_format: {
+          type: 'char', label: 'Custom Lot/Serial', editable: true, hideWhen: (r) => !isTrackedGoods(r),
+          help: 'Prefix of the serial/lot numbers generated for this product. Products with the same prefix share one sequence.',
+          compute: (r, db) => (r?.lot_sequence_id ? read(db, 'ir.sequence', r.lot_sequence_id)?.prefix ?? '' : ''),
+        },
+        next_serial: {
+          type: 'char', label: 'Next Serial', readonly: true, hideWhen: (r) => !isTrackedGoods(r) || !r?.lot_sequence_id,
+          compute: (r, db) => {
+            const seq = r?.lot_sequence_id ? read(db, 'ir.sequence', r.lot_sequence_id) : null;
+            try { return seq ? peekSequence(seq) : ''; } catch { return ''; }
+          },
+        },
       },
       defaults: (id) => ({ ...base.defaults?.(id), use_expiration_date: false, expiration_time: 0, use_time: 0, removal_time: 0, alert_time: 0 }),
       prepareCreate: (db, vals = {}) => {
-        const prepared = base.prepareCreate?.(db, vals);
+        const sequenced = applySerialPrefixFormat(db, vals);
+        const prepared = base.prepareCreate?.(sequenced.db, sequenced.vals) ?? (sequenced.db === db && sequenced.vals === vals ? null : sequenced);
         const nextDb = prepared?.db ?? db;
         const v = prepared?.vals ?? vals ?? {};
         const def = base.defaults?.(0) ?? {};
         const probe = { type: v.type ?? def.type ?? 'goods', tracking: v.tracking ?? def.tracking ?? 'none' };
         if (!isTrackedGoods(probe) && v.use_expiration_date) return { db: nextDb, vals: { ...v, use_expiration_date: false } };
         return prepared;
+      },
+      prepareWrite: (db, vals, before) => {
+        const sequenced = applySerialPrefixFormat(db, vals, before);
+        return base.prepareWrite?.(sequenced.db, sequenced.vals, before) ?? sequenced;
       },
       onchange: (r, key, db, ctx) => ({
         ...base.onchange?.(r, key, db, ctx),
@@ -259,7 +334,7 @@ export const lotExpiryModels = {
         }
         return null;
       },
-      form: { ...base.form, groups: [...base.form.groups, ['use_expiration_date', 'expiration_time', 'use_time', 'removal_time', 'alert_time']] },
+      form: { ...base.form, groups: [...base.form.groups, ['serial_prefix_format', 'next_serial'], ['use_expiration_date', 'expiration_time', 'use_time', 'removal_time', 'alert_time']] },
     };
   },
 
@@ -276,6 +351,8 @@ export const lotExpiryModels = {
         alert_date: { type: 'date', label: 'Alert Date' },
         product_expiry_alert: { type: 'boolean', label: 'Expiration Alert', compute: isExpiredAlert },
         last_delivery_partner_id: { type: 'many2one', relation: 'res.partner', label: 'Last Delivery Partner', readonly: true, compute: (r, db) => lastDeliveryPartnerId(db, r) },
+        delivery_ids: { type: 'many2many', relation: 'stock.picking', label: 'Deliveries', readonly: true, lazy: true, compute: (r, db) => lotDeliveryIds(db, r) },
+        delivery_count: { type: 'integer', label: 'Delivery Count', readonly: true, lazy: true, compute: (r, db) => lotDeliveryIds(db, r).length },
       },
       prepareCreate: (db, vals) => {
         const prepared = base.prepareCreate?.(db, vals);
@@ -341,9 +418,13 @@ export const lotExpiryModels = {
       ]],
       form: {
         ...base.form,
-        smart: [...(base.form.smart ?? []), { label: 'Transfers', model: 'stock.picking', field: 'id', ids: (db, rec) => lotPickingIds(db, rec), target: 'inventory/transfers' }],
+        smart: [
+          ...(base.form.smart ?? []),
+          { label: 'Transfers', model: 'stock.picking', field: 'id', ids: (db, rec) => lotPickingIds(db, rec), target: 'inventory/transfers' },
+          { label: 'Deliveries', model: 'stock.picking', field: 'id', ids: (db, rec) => lotDeliveryIds(db, rec), target: 'inventory/transfers', when: (rec, db) => lotDeliveryIds(db, rec).length > 0 },
+        ],
         groups: [
-          ['product_id', 'qty', 'cost', 'avg_cost', 'total_value', 'ref', 'last_delivery_partner_id'],
+          ['product_id', 'qty', 'cost', 'avg_cost', 'total_value', 'ref', 'partner_ids', 'last_delivery_partner_id'],
           ['expiration_date', 'use_date', 'removal_date', 'alert_date', 'product_expiry_alert'],
         ],
         tabs: [...(base.form.tabs ?? []), { label: 'Description', fields: ['note'] }],
