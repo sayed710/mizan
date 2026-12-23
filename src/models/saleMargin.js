@@ -15,12 +15,8 @@ import { costMethod } from './valuation.js';
 const COST_COLUMNS = ['purchase_price', 'margin', 'margin_percent'];
 const REFRESH_KEYS = ['company_id', 'currency_id'];
 
-/**
- * Whether `user` may be shown costs and margins (canSeeCost). No user is local mode or the server. A signed-in user whose
- * apps are unknown sees none, unless an administrator.
- */
-export const mayUseCost = (db, user = currentActor()) => !user || user.isAdmin === true
-  || (user.apps !== undefined && canSeeCost(db ?? {}, user));
+/** Whether the signed-in user may be shown costs and margins; there is none in local mode and on the server. */
+export const mayUseCost = (db) => canSeeCost(db ?? {}, currentActor());
 
 const isProductLine = (line) => Boolean(line?.product_id) && !isSectionOrNote(line) && !line.is_downpayment;
 
@@ -47,6 +43,15 @@ function toLineCost(db, order, line, product, cost) {
 export function unitCost(db, order, line) {
   const product = isProductLine(line) ? read(db, 'product', line.product_id) : null;
   return product ? toLineCost(db, order, line, product, Number(product.cost) || 0) : 0;
+}
+
+/** `read()` of an order in a company without a currency yet has no margins to show rather than failing. */
+function orUnknown(figures) {
+  try {
+    return figures();
+  } catch {
+    return null;
+  }
 }
 
 /** The stored cost, hand edits included; lines saved before costs were kept take the product's. */
@@ -114,7 +119,7 @@ function marginOnchange(changed, key, db, order) {
 function deliveredCost(db, order, line, index, was) {
   if (!was || (Number(was.qty_delivered) || 0) === (Number(line.qty_delivered) || 0)) return null;
   const product = read(db, 'product', line.product_id);
-  if (!product || costMethod(db, product.id) === 'standard') return null;
+  if (product?.type !== 'goods' || costMethod(db, product.id) === 'standard') return null;
   const pickings = new Map((db.records['stock.picking'] ?? []).filter((p) => p.sale_id === order.id).map((p) => [p.id, p]));
   const layers = (db.records['stock.valuation.layer'] ?? []).filter((l) => {
     const picking = l.product_id === product.id && !l.opening && pickings.get(l.picking_id);
@@ -152,16 +157,18 @@ function keepCosts(db, id, before) {
 
 const hidden = (_record, db) => !mayUseCost(db);
 const invoiced = (line) => Number(line?.qty_invoiced) > 0;
-const lineValue = (part) => (line, db, order) => (db && mayUseCost(db) ? lineFigures(db, order ?? line, line)?.[part] ?? null : null);
+const lineValue = (part) => (line, db, order) => (db && mayUseCost(db) ? orUnknown(() => lineFigures(db, order ?? line, line))?.[part] ?? null : null);
 const lineFields = {
-  purchase_price: { type: 'monetary', label: 'Unit Cost', optional: 'hide', copy: false, hideWhen: hidden },
+  // Typed on the form, yet revalued by deliveries of a confirmed order: locks.js reads fields without a record, and a column
+  // that is read-only then is one the system maintains.
+  purchase_price: { type: 'monetary', label: 'Unit Cost', optional: 'hide', copy: false, readonly: (line) => !line, hideWhen: hidden },
   margin: { type: 'monetary', label: 'Margin', optional: 'hide', compute: lineValue('margin'), editable: true, readonly: invoiced, hideWhen: hidden },
   margin_percent: { type: 'float', widget: 'percentage', label: 'Margin (%)', optional: 'hide', compute: lineValue('percent'), editable: true, readonly: (line) => !Number(line?.purchase_price) || invoiced(line), hideWhen: hidden },
 };
 
-const orderValue = (part) => (order, db) => (db && mayUseCost(db) ? orderFigures(db, order)?.[part] ?? null : null);
+const orderValue = (part) => (order, db) => (db && mayUseCost(db) ? orUnknown(() => orderFigures(db, order))?.[part] ?? null : null);
 // Not report measures: reports are not permission-aware.
-const orderField = (type, label, part) => ({ type, label, readonly: true, measure: false, groupOperator: false, compute: orderValue(part), hideWhen: (order, db) => !mayUseCost(db) || !orderFigures(db, order)?.margin });
+const orderField = (type, label, part) => ({ type, label, readonly: true, measure: false, groupOperator: false, compute: orderValue(part), hideWhen: (order, db) => !orderValue('margin')(order, db) });
 
 export function extendSaleOrderForMargins(base) {
   const lines = base.fields.order_line;

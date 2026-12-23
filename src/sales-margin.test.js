@@ -87,8 +87,12 @@ test('delivered goods on average cost are costed at what left stock; standard co
     db = write(db, 'stock.picking', picking.id, { move_ids: picking.move_ids.map((l) => ({ ...l, quantity: 4 })) });
     const before = db;
     db = run(db, 'stock.picking', picking.id, 'Validate').db;
-    // The server takes the revalued cost the client computed, without running the write hooks.
-    assert.equal(lineOf(applyDiff(before, diffDb(before, db), { isAdmin: true }), made.id).purchase_price, lineOf(db, made.id).purchase_price);
+    // The server takes the revalued cost the client computed, without running the write hooks: the order is locked, yet a
+    // user who is not an administrator delivers it, one saved before costs were kept included.
+    const old = { ...before, records: { ...before.records, 'sale.order': before.records['sale.order'].map((r) => ({ ...r, order_line: r.order_line.map(({ purchase_price: _p, ...l }) => l) })) } };
+    for (const server of [before, old]) {
+      assert.equal(lineOf(applyDiff(server, diffDb(server, db), { isAdmin: false }), made.id).purchase_price, lineOf(db, made.id).purchase_price);
+    }
     assert.equal(lineOf(db, made.id).qty_delivered, 4);
     const issued = -search(db, 'stock.valuation.layer').filter((l) => l.picking_id === picking.id).reduce((s, l) => s + l.value, 0);
     // 4 at what they left stock for, 6 still to deliver at today's cost.
@@ -114,12 +118,14 @@ test('cost and margin are shown only to users who may see product costs', (t) =>
   t.after(() => setActor(null));
   const { db: start, product } = goods();
   const { db, id } = sell(start, { product_id: product });
-  assert.equal(mayUseCost(db, null), true);
-  assert.equal(mayUseCost(db, { isAdmin: true }), true);
-  assert.equal(mayUseCost(db, { apps: ['sales'] }), false);
-  assert.equal(mayUseCost(db, { apps: ['sales', 'accounting'] }), true);
-  assert.equal(mayUseCost(db, { apps: null }), true);
-  setActor({ login: 'sam' }); // apps unknown: nothing is shown
+  setActor({ login: 'ann', apps: ['sales', 'accounting'] });
+  assert.equal(mayUseCost(db), true);
+  setActor({ login: 'root', isAdmin: true, apps: ['sales'] });
+  assert.equal(mayUseCost(db), true);
+  setActor({ login: 'all' }); // not restricted to some apps
+  assert.equal(mayUseCost(db), true);
+  setActor({ login: 'sam', apps: ['sales'] });
+  assert.equal(mayUseCost(db), false);
   const order = read(db, 'sale.order', id);
   const names = field().columnsFor(order, db).map(([name]) => name);
   assert.ok(!names.some((n) => ['purchase_price', 'margin', 'margin_percent'].includes(n)));

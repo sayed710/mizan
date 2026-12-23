@@ -1095,7 +1095,7 @@ const TAX_KEYS = [...Object.keys(taxSnapshot(null)), 'tax_source_id', 'tax_ids',
  * but the buyer's purchase tax (through the seller's fiscal position) instead of the seller's output VAT.
  */
 function purchaseLine(db, line, fpId, companyId) {
-  const { qty_delivered, qty_invoiced, ...rest } = line;
+  const { qty_delivered, qty_invoiced, purchase_price, ...rest } = line;
   const kept = Object.fromEntries(Object.entries(rest).filter(([k]) => !TAX_KEYS.includes(k)));
   const qty = Number(line.qty) || 0;
   const factor = qty * (1 - (Number(line.discount) || 0) / 100);
