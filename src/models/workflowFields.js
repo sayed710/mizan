@@ -69,7 +69,8 @@ const FIELDS = {
     expiry_checked_date: hidden('date', 'Expiry Checked On'), // quoteplus.js
     expiry_notified_for: hidden('date', 'Expiry Notified For'),
     loyalty_uses: hidden('json', 'Applied Loyalty Programs'), // sales.js: gift cards and points spent once
-    warehouse_id: m2o('stock.warehouse', 'Warehouse'),
+    // The order's warehouse (sale-delivery-status.js). Not copied: a duplicate takes the company's, as a new order.
+    warehouse_id: { type: 'many2one', relation: 'stock.warehouse', label: 'Warehouse', copy: false, domain: (w, r) => w.active !== false && (w.company_id ?? 1) === (r?.company_id ?? 1) },
   },
   'sale.rental': { pickup_picking_id: m2o('stock.picking', 'Pickup'), return_picking_id: m2o('stock.picking', 'Return') },
   'stock.picking': { repair_id: m2o('repair.order', 'Repair Order') },

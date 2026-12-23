@@ -6,6 +6,8 @@ import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { today } from './models/common.js';
 import { openReturnPicking, returnAllLines } from './models/picking-corrections.js';
+import { applyDiff, diffDb } from './sync.js';
+import { duplicateValues } from './duplicate.js';
 
 const run = (db, model, id, label, answers) => {
   const record = read(db, model, id);
@@ -62,4 +64,43 @@ test('a cancelled order with nothing delivered reads Cancelled', () => {
   let db = run(made.db, 'sale.order', made.id, 'Confirm');
   db = run(db, 'sale.order', made.id, 'Cancel');
   assert.equal(value(db, made.id, 'delivery_status'), 'cancel');
+});
+
+const secondWarehouse = (db, vals = {}) => create(db, 'stock.warehouse', { name: 'Second', code: 'W2', company_id: 1, ...vals });
+
+test('a new order takes the main warehouse, and its delivery ships from the one chosen while a quotation', () => {
+  const two = secondWarehouse(seed());
+  const made = order(two.db);
+  const main = read(made.db, 'sale.order', made.id).warehouse_id;
+  assert.equal(read(made.db, 'stock.warehouse', main).code, 'WH');
+
+  let db = write(made.db, 'sale.order', made.id, { warehouse_id: two.id });
+  db = run(db, 'sale.order', made.id, 'Confirm');
+  const delivery = pickingsOf(db, made.id).at(-1);
+  const stock = read(db, 'stock.warehouse', two.id).lot_stock_id;
+  assert.ok(stock);
+  assert.equal(delivery.location_id, stock);
+
+  assert.throws(() => write(db, 'sale.order', made.id, { warehouse_id: main }), /confirmed order/);
+  // Duplicating takes the company's warehouse, as a new quotation.
+  const copy = create(db, 'sale.order', duplicateValues('sale.order', read(db, 'sale.order', made.id), db));
+  assert.equal(read(copy.db, 'sale.order', copy.id).warehouse_id, main);
+});
+
+test('a warehouse of another company or an archived one is refused', () => {
+  const abroad = secondWarehouse(seed(), { code: 'W9', company_id: 2 });
+  const made = order(abroad.db);
+  assert.throws(() => write(made.db, 'sale.order', made.id, { warehouse_id: abroad.id }), /order company/);
+  const two = secondWarehouse(made.db);
+  const chosen = write(two.db, 'sale.order', made.id, { warehouse_id: two.id });
+  const archived = write(chosen, 'stock.warehouse', two.id, { active: false });
+  assert.throws(() => run(archived, 'sale.order', made.id, 'Confirm'), /order company/);
+});
+
+test('the server refuses a forged warehouse change on a confirmed order', () => {
+  const two = secondWarehouse(seed());
+  const made = order(two.db);
+  const db = run(made.db, 'sale.order', made.id, 'Confirm');
+  const forged = { ...db, records: { ...db.records, 'sale.order': db.records['sale.order'].map((o) => (o.id === made.id ? { ...o, warehouse_id: two.id } : o)) } };
+  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /confirmed order/);
 });

@@ -1372,7 +1372,7 @@ const ar = {
   'This warehouse is archived': 'هذا المستودع مؤرشف',
   'Select a receipt or delivery route': 'اختر مسار استلام أو تسليم',
   'Initialize the warehouse and external locations first': 'هيّئ المستودع والمواقع الخارجية أولاً',
-  'Select a warehouse in the order company': 'اختر مستودعاً في شركة الطلب',
+  'Select a warehouse in the order company': 'اختر مستودعاً في شركة الطلب', 'The warehouse of a confirmed order cannot be changed': 'لا يمكن تغيير مستودع طلب مؤكد',
   'Transfer not found': 'التحويل غير موجود',
   'Validate the preceding transfer first': 'اعتمد التحويل السابق أولاً',
   'Done quantities must be valid numbers and cannot be negative': 'يجب أن تكون الكميات المنفَّذة أرقامًا صحيحة وغير سالبة',
