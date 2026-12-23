@@ -33,6 +33,7 @@ import { syncLinkedPartnerBanks } from './models/resbank.js';
 import { propagatePurchaseCurrency } from './models/purchaseVendor.js';
 import { propagatePurchaseDeadlines, propagateSaleDeadlines } from './models/picking-corrections.js';
 import { syncWarehouseResupplyRoutes } from './models/resupply.js';
+import { ensureWarehouseRoutes, legacyRouteChanges } from './models/stock-rules.js';
 import { transitStockError } from './syncTransit.js';
 import { isVerifiedGeneratedDeferralMove } from './models/deferred.js';
 import {
@@ -1211,6 +1212,8 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
   if (!d || typeof d !== 'object') throw new Error('Invalid change set');
   // Renumbering events are produced here by the server only; a client-sent list is discarded (Qodo 5).
   d = rebaseConcurrentInvoiceSequence(db, { ...d, sequenceRenamed: [] });
+  // Route supply lines an older client sends as rule_ids (stock-rules.js legacyLines, as the ORM hooks do).
+  d = legacyRouteChanges(d);
   const companyError = (model, ...recs) => (recs.some((r) => r && !visibleTo(companies, model, r, db)) ? `No access to this company's ${model} records` : null);
   const storedRecord = (model, id) => (db.records[model] ?? []).find((r) => r.id === id);
   const check = (model) => {
@@ -1778,7 +1781,18 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     if (!currentWh) continue;
     const nextDb = syncWarehouseResupplyRoutes({ ...db, records, seq: stagedSeq }, currentWh, stored(model, rec.id), sentRoutes);
     if (nextDb.records !== records) {
-      growth += json(nextDb.records['stock.route']) - json(records['stock.route']);
+      growth += ['stock.route', 'stock.rule', 'stock.location'].reduce((sum, m) => sum + json(nextDb.records[m]) - json(records[m]), 0);
+      records = nextDb.records;
+      stagedSeq = nextDb.seq;
+      seen.records = records;
+    }
+  }
+  // A warehouse's generated routes and rules follow its steps on the server too, for a client that did not send them.
+  for (const [model, rec] of changed) {
+    if (model !== 'stock.warehouse') continue;
+    const nextDb = ensureWarehouseRoutes({ ...db, records, seq: stagedSeq }, rec.id, stored(model, rec.id));
+    if (nextDb.records !== records) {
+      growth += ['stock.route', 'stock.rule', 'stock.warehouse', 'stock.location'].reduce((sum, m) => sum + json(nextDb.records[m]) - json(records[m]), 0);
       records = nextDb.records;
       stagedSeq = nextDb.seq;
       seen.records = records;

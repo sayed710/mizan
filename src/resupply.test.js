@@ -90,8 +90,10 @@ test('resupply_wh_ids creates, renames, archives, unarchives routes and guards i
   assert.equal(route.active, true);
   assert.equal(route.supplied_wh_id, w);
   assert.equal(route.supplier_wh_id, s);
-  assert.equal(route.rule_ids.length, 1);
-  assert.equal(route.rule_ids[0].action, 'stock');
+  assert.equal(route.supply_rule_ids.length, 1);
+  assert.equal(route.supply_rule_ids[0].action, 'stock');
+  // Odoo create_resupply_routes: ship to transit, pull and push from transit into stock, and returns back to the supplier.
+  assert.deepEqual(route.rule_ids.map((r) => r.action), ['pull', 'pull_push', 'push']);
   assert.equal(routeAction(next, { ...read(next, 'product', p), route_id: route.id }), 'stock');
 
   // Unticking archives that route; ticking again unarchives the same one

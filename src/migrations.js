@@ -42,6 +42,7 @@ import { withRepartitionUseInTaxClosing } from './models/taxes.js';
 import { isValidCompanyAccount, isValidCompanyJournal } from './models/company.js';
 import { ensureIndirectCashFlowTags } from './models/cashFlowIndirect.js';
 import { ensureWarehousePickingTypes } from './models/picking-type.js';
+import { migrateStockRules } from './models/stock-rules.js';
 
 export function migrateStages(db) {
   const next = db;
@@ -3150,6 +3151,10 @@ MIGRATIONS.push({ version: 115, name: 'stock-line-count-date', up: (db) => {
   if (!quants?.some((q) => !q.inventory_date)) return db;
   return { ...db, records: { ...db.records, 'stock.quant': quants.map((q) => (q.inventory_date ? q : { ...q, inventory_date: nextQuantInventoryDate(db, q.location_id, q.company_id) })) } };
 } });
+// Routes become rule based (Odoo stock.rule): each warehouse gets its Receipt and Delivery routes and its rules in the
+// MTO, Buy and Manufacture routes from its current steps, resupply routes get their transit rules, and the supply lines
+// routes kept before (rule_ids) move to supply_rule_ids, so procurement behaves as before.
+MIGRATIONS.push({ version: 116, name: 'stock-rules', up: migrateStockRules });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */
