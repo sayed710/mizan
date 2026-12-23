@@ -346,10 +346,10 @@ const activeSms = new Set();
 
 /**
  * Queue the campaign's traces and commit them first (a second send then sees it sent; concurrent edits survive),
- * then send each through the gateway and commit its result against the current db.
+ * then send each through the gateway (`send`, Twilio unless given) and commit its result against the current db.
  * @param {{get: () => object, commit: (next: object) => void}} store
  */
-export async function sendSmsCampaign(env, store, { id }) {
+export async function sendSmsCampaign(env, store, { id }, { send = sendSms } = {}) {
   const c = read(store.get(), 'sms.campaign', Number(id));
   if (!c) throw new Error('Campaign not found');
   if (activeSms.has(c.id)) throw new Error('SMS delivery is already in progress');
@@ -374,7 +374,7 @@ export async function sendSmsCampaign(env, store, { id }) {
       store.check?.();
       store.commit(write(store.get(), 'sms.trace', trace.id, { attempted_at: new Date().toISOString(), delivery_pending: false }));
       try {
-        await sendSms(env, trace.phone, c.body);
+        await send(env, trace.phone, c.body);
         store.commit(markSms(store.get(), trace.id, true));
         sent += 1;
       } catch (e) {
