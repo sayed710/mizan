@@ -23,7 +23,7 @@ import { reserveAllocated } from './allocation.js';
 import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { isLocationDescendantOrSelf, lineDestination } from './putaway.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
-import { applicablePrograms, applyCode, computeRewardLines, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
+import { applyOrderCode, applyPromotions, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
 import { dueDate } from './terms.js';
 import { convert, convertPrice, uomForLegacy } from './uom.js';
 import { keepShownQuantities, lineUnitError, lineUnitFits, lineUnitId, shownQty, stockUnit, storedQty } from './line-unit.js';
@@ -1239,25 +1239,13 @@ export const salesModels = {
           label: 'Apply Coupon', when: (r) => ['draft', 'sent'].includes(r.state),
           run: (db, r) => {
             const code = prompt('Promotion, coupon or gift card code')?.trim();
-            if (!code) return { db };
-            const uses = r.loyalty_uses ?? [];
-            if (uses.some((u) => u.code === code)) throw new Error('This code is already applied to this order');
-            const applied = applyCode(db, r, code, { channel: 'sale' });
-            const gift = read(db, 'loyalty.program', applied.programId)?.program_type === 'gift_card';
-            // Recorded now, consumed when the order is confirmed.
-            const use = { code, programId: applied.programId, cardCode: applied.card?.code, gift, spent: applied.pointsSpent };
-            return { db: write(db, 'sale.order', r.id, { order_line: applied.lines, loyalty_uses: [...uses, use] }) };
+            return { db: code ? applyOrderCode(db, r, code) : db };
           },
         },
         {
           // Automatic promotions the order qualifies for (Odoo's "Promotions" button).
           label: 'Promotions', when: (r) => ['draft', 'sent'].includes(r.state),
-          run: (db, r) => {
-            const programs = applicablePrograms(db, r, { lines: r.order_line ?? [], partnerId: r.partner_id, channel: 'sale' }).filter((p) => p.trigger !== 'with_code' && ['promotion', 'buy_x_get_y'].includes(p.program_type));
-            if (!programs.length) throw new Error('No promotion applies to this order');
-            const added = programs.flatMap((p) => (p.reward_ids ?? []).flatMap((rw) => computeRewardLines(db, p, rw, r.order_line ?? [])));
-            return { db: write(db, 'sale.order', r.id, { order_line: [...(r.order_line ?? []), ...added] }) };
-          },
+          run: (db, r) => ({ db: applyPromotions(db, r) }),
         },
         {
           label: 'Add Shipping', when: (r) => r.carrier_id && ['draft', 'sent'].includes(r.state),
@@ -1276,8 +1264,10 @@ export const salesModels = {
           run: (db, r) => {
             const comboErr = comboOrderError(db, r);
             if (comboErr) throw new Error(comboErr);
+            // Rewards are recomputed and their codes consumed first: the delivery ships the lines that stay.
+            db = consumeOrderCodes(db, r); r = read(db, 'sale.order', r.id);
             const { lines, missing, delays } = supplyLines(db, r);
-            const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines, date_confirmed: today() });
+            const confirmed = write(incrementPartnerRank(db, r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines, date_confirmed: today() });
             const order = read(confirmed, 'sale.order', r.id);
             // Odoo sale_stock _prepare_procurement_values: each line is due on the promised date or by its lead time,
             // planned the Security Lead Time earlier; what is bought, made or resupplied for it is planned for that day too.

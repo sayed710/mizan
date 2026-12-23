@@ -9,6 +9,7 @@ const dateOf = (value) => value instanceof Date ? value.toISOString().slice(0, 1
 const randomCode = () => globalThis.crypto.randomUUID().slice(0, 12).toUpperCase();
 const cardsOf = (db) => db.records['loyalty.card'] ?? [];
 const programsOf = (db) => db.records['loyalty.program'] ?? [];
+const cardFor = (db, code) => cardsOf(db).find((card) => card.code === code);
 const orderCurrency = (db, order) => (db.records['res.currency'] ?? []).find((c) => c.id === order?.currency_id) ?? findCompanyCurrencyRecord(db, order?.company_id ?? 1);
 /** The marker every reward line carries (program fixtures without an id are not stored programs). */
 const rewardLine = (program, line) => (program?.id != null ? { ...line, is_reward: true, program_id: program.id } : line);
@@ -64,8 +65,8 @@ export function discountLines(lines = [], { percent = null, amount = null, name 
 }
 
 function matchingLines(lines, rule) {
-  // Reward lines (no product) never count toward a rule.
-  return rule?.product_id == null ? lines.filter((line) => line.product_id != null) : lines.filter((line) => line.product_id === rule.product_id);
+  // Reward lines and delivery never count toward a rule (Odoo).
+  return lines.filter((line) => !line.is_reward && !line.is_delivery && (rule?.product_id == null ? line.product_id != null : line.product_id === rule.product_id));
 }
 
 function ruleMetrics(lines, rule) {
@@ -214,6 +215,12 @@ function assertProgramForOrder(db, program, order, orderLines, { channel, date, 
   return applicablePrograms(db, order, { lines: orderLines, partnerId: order.partner_id, code: program.code, date, channel }).some((p) => p.id === program.id);
 }
 
+// ponytail: one reward per code, the richest the card can afford; a reward picker would let the cashier choose.
+function cardReward(program, card) {
+  const affordable = (program.reward_ids ?? []).filter((reward) => numeric(reward.required_points) <= numeric(card.points));
+  return affordable.toSorted((a, b) => numeric(b.required_points) - numeric(a.required_points))[0];
+}
+
 /** Apply a program, coupon, or gift-card code to the order's current lines. */
 export function applyCode(db, order, code, { channel = 'sale', date = today() } = {}) {
   const value = String(code ?? '').trim();
@@ -247,14 +254,108 @@ export function applyCode(db, order, code, { channel = 'sale', date = today() } 
   }
 
   if (!programRulesMatch(linkedProgram, orderLines)) throw new Error('This code does not meet the order requirements');
-  const affordable = (linkedProgram.reward_ids ?? []).filter((reward) => numeric(reward.required_points) <= numeric(card.points));
-  if (!affordable.length && (linkedProgram.reward_ids ?? []).some((reward) => numeric(reward.required_points) > 0)) {
+  const reward = cardReward(linkedProgram, card);
+  if (!reward && (linkedProgram.reward_ids ?? []).some((item) => numeric(item.required_points) > 0)) {
     throw new Error('Insufficient loyalty points for this reward');
   }
-  // ponytail: one reward per code, the richest the card can afford; a reward picker would let the cashier choose.
-  const reward = affordable.toSorted((a, b) => numeric(b.required_points) - numeric(a.required_points))[0];
   const added = computeRewardLines(db, linkedProgram, reward, orderLines, orderCurrency(db, order));
   return { lines: [...orderLines, ...added], card, programId: linkedProgram.id, pointsSpent: numeric(reward?.required_points) };
+}
+
+/**
+ * The uses an order still holds: deleting any of a use's reward lines releases it, so nothing is spent for a removed
+ * discount. Uses recorded before the lines were marked are kept as they are.
+ */
+export function liveUses(db, order) {
+  const rewards = linesOf(order).filter((line) => line.is_reward);
+  return (order?.loyalty_uses ?? []).filter((use) => {
+    if (!use.marked) return true;
+    const card = use.cardCode ? cardFor(db, use.cardCode)?.id ?? null : null;
+    return rewards.filter((line) => line.program_id === use.programId && (line.coupon_id ?? null) === card).length >= (use.n ?? 1);
+  });
+}
+
+// Odoo's "global" discounts, on the whole order: only the best one is kept.
+const isGlobal = (reward) => reward.reward_type === 'discount' && (reward.discount_applicability ?? 'order') === 'order';
+
+/**
+ * Recompute every reward line from the order's other lines: free products, then discounts (only the best order-wide
+ * one, the earlier on a tie), then gift cards, which pay what is left. A use that no longer applies gets no line and is
+ * dropped. `added` are new uses: { code, programId, cardCode, gift, auto, marked: true }.
+ */
+export function rewardState(db, order, { uses = liveUses(db, order), added = [], date = today(), channel = 'sale' } = {}) {
+  const currency = orderCurrency(db, order);
+  const base = linesOf(order).filter((line) => !line.is_reward);
+  const found = [...uses.filter((use) => use.marked), ...added].flatMap((use) => {
+    const program = read(db, 'loyalty.program', use.programId);
+    const card = use.cardCode ? cardFor(db, use.cardCode) : null;
+    if (!program || (use.cardCode && (!card || card.state === 'used' || card.state === 'expired' || (card.expiration_date && dateOf(date) > dateOf(card.expiration_date))))) return [];
+    // A code that has run out is refused, not silently dropped; an automatic promotion just stops applying.
+    if (!use.auto) assertUsageAvailable(program);
+    if (!programDateAndChannel(program, date, channel) || (!use.gift && !programRulesMatch(program, base))) return [];
+    const rewards = use.gift ? [] : card ? [cardReward(program, card)].filter(Boolean) : program.reward_ids ?? [];
+    return [{ use, program, card, rewards }];
+  });
+
+  let lines = base;
+  const made = new Map(found.map((entry) => [entry, []]));
+  const mark = (entry, reward) => computeRewardLines(db, entry.program, reward, lines, currency)
+    .map((line) => (entry.card ? { ...line, coupon_id: entry.card.id } : line));
+  const add = (entry, rows) => {
+    made.set(entry, [...made.get(entry), ...rows]);
+    lines = [...lines, ...rows];
+  };
+  const each = (wanted) => found.forEach((entry) => entry.rewards.filter(wanted).forEach((reward) => add(entry, mark(entry, reward))));
+  each((reward) => reward.reward_type === 'product');
+  each((reward) => reward.reward_type === 'discount' && !isGlobal(reward));
+
+  let best = null;
+  for (const entry of found) {
+    for (const reward of entry.rewards.filter(isGlobal)) {
+      const rows = mark(entry, reward);
+      const value = -amounts(rows, currency).total;
+      if (value > (best?.value ?? 0)) best = { entry, rows, value };
+    }
+  }
+  if (best) add(best.entry, best.rows);
+
+  for (const entry of found.filter((item) => item.use.gift)) {
+    const amount = roundCurrency(Math.min(Math.max(0, amounts(lines, currency).total), Math.max(0, numeric(entry.card.points))), currency);
+    if (amount) add(entry, [{ ...giftLine(entry.program, amount), coupon_id: entry.card.id }]);
+  }
+
+  const marked = found.filter((entry) => made.get(entry).length).map((entry) => ({
+    ...entry.use,
+    n: made.get(entry).length,
+    spent: entry.use.gift ? -made.get(entry)[0].price_unit : entry.card ? numeric(entry.rewards[0].required_points) : 0,
+  }));
+  return { lines, uses: [...uses.filter((use) => !use.marked), ...marked] };
+}
+
+const stored = (db, order) => order?.id != null && read(db, 'sale.order', order.id);
+
+/** Apply a typed code to a quotation; consumed when the order is confirmed. */
+export function applyOrderCode(db, order, code) {
+  const uses = liveUses(db, order);
+  if (uses.some((use) => use.code === code)) throw new Error('This code is already applied to this order');
+  const applied = applyCode(db, order, code, { channel: 'sale' });
+  const gift = read(db, 'loyalty.program', applied.programId)?.program_type === 'gift_card';
+  const state = rewardState(db, order, { uses, added: [{ code, programId: applied.programId, cardCode: applied.card?.code, gift, marked: true }] });
+  if (!state.uses.some((use) => use.code === code)) {
+    throw new Error(applied.lines.length > linesOf(order).length ? 'A better global discount is already applied' : 'There is nothing to discount');
+  }
+  return write(db, 'sale.order', order.id, { order_line: state.lines, loyalty_uses: state.uses });
+}
+
+/** The "Promotions" button: the automatic promotions the order qualifies for, replacing those applied before. */
+export function applyPromotions(db, order) {
+  const previous = liveUses(db, order);
+  const kept = previous.filter((use) => !use.auto);
+  const programs = applicablePrograms(db, order, { date: today(), channel: 'sale' }).filter((program) => program.trigger !== 'with_code'
+    && ['promotion', 'buy_x_get_y'].includes(program.program_type) && !kept.some((use) => use.programId === program.id));
+  const state = rewardState(db, order, { uses: kept, added: programs.map((program) => ({ programId: program.id, auto: true, marked: true })) });
+  if (!state.uses.some((use) => use.auto) && !previous.some((use) => use.auto)) throw new Error('No promotion applies to this order');
+  return write(db, 'sale.order', order.id, { order_line: state.lines, loyalty_uses: state.uses });
 }
 
 /** Calculate points earned from the program's matching rules. */
@@ -320,23 +421,28 @@ export function confirmProgramUsage(db, programId, { cardCode, pointsSpent = 0, 
 
 /** Consume the codes applied to an order when it is confirmed (coupons used, points and gift balances spent). */
 export function consumeOrderCodes(db, order) {
+  const held = liveUses(db, order);
+  // Checked before recomputing, which would quietly shrink or drop the reward the customer was quoted.
+  for (const use of held.filter((item) => item.cardCode)) {
+    const card = cardFor(db, use.cardCode);
+    // The card may have been spent elsewhere since the line was added: it never discounts more than it pays.
+    if (use.gift && !(numeric(card?.points) >= numeric(use.spent) - 0.005)) throw new Error('Gift card balance has changed; remove the gift card line and apply the code again');
+    if (use.marked) assertAvailableCard(card, today());
+    if (use.marked && !use.gift && numeric(card.points) < numeric(use.spent) - 0.005) throw new Error('Insufficient loyalty points');
+  }
+  const state = rewardState(db, order, { uses: held });
   let next = db;
-  const uses = (order.loyalty_uses ?? []).map((use) => {
-    const card = cardsOf(next).find((c) => c.code === use.cardCode);
+  const uses = state.uses.map((use) => {
+    const card = cardFor(next, use.cardCode);
     const before = numeric(read(next, 'loyalty.program', use.programId)?.usage_count);
-    if (use.gift) {
-      // The card may have been spent elsewhere since the line was added: it never discounts more than it pays.
-      const paid = giftCardPay(next, use.cardCode, use.spent);
-      if (paid.used < numeric(use.spent) - 0.005) throw new Error('Gift card balance has changed; remove the gift card line and apply the code again');
-      next = paid.db;
-    } else {
-      next = confirmProgramUsage(next, use.programId, { cardCode: use.cardCode, pointsSpent: use.spent, partnerId: order.partner_id });
-    }
+    if (use.gift) next = giftCardPay(next, use.cardCode, use.spent).db;
+    else next = confirmProgramUsage(next, use.programId, { cardCode: use.cardCode, pointsSpent: use.spent, partnerId: order.partner_id });
     return { ...use, consumed_card_id: card?.id ?? null, consumed_points: card ? numeric(card.points) - numeric(read(next, 'loyalty.card', card.id).points) : 0,
       consumed_state: card?.state ?? null, consumed_usage: numeric(read(next, 'loyalty.program', use.programId)?.usage_count) - before };
   });
-  const hasOrder = order?.id != null && read(next, 'sale.order', order.id);
-  return (uses.length && hasOrder) ? write(next, 'sale.order', order.id, { loyalty_uses: uses }) : next;
+  const recomputed = [...linesOf(order), ...state.lines].some((line) => line.is_reward);
+  if (!stored(next, order) || (!recomputed && !order.loyalty_uses?.length)) return next;
+  return write(next, 'sale.order', order.id, { ...(recomputed ? { order_line: state.lines } : {}), loyalty_uses: uses });
 }
 
 /** Undo only what this confirmation consumed, preserving later top-ups and other orders' uses. */
@@ -349,8 +455,7 @@ export function restoreOrderCodes(db, order) {
     if (program && use.consumed_usage) next = write(next, 'loyalty.program', program.id, { usage_count: Math.max(0, numeric(program.usage_count) - use.consumed_usage) });
   }
   const uses = (order.loyalty_uses ?? []).map(({ consumed_card_id, consumed_points, consumed_state, consumed_usage, ...use }) => use);
-  const hasOrder = order?.id != null && read(next, 'sale.order', order.id);
-  return (uses.length && hasOrder) ? write(next, 'sale.order', order.id, { loyalty_uses: uses }) : next;
+  return (uses.length && stored(next, order)) ? write(next, 'sale.order', order.id, { loyalty_uses: uses }) : next;
 }
 
 /** Spend gift-card balance as currency, returning the amount actually applied. */

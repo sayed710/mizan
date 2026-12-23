@@ -3,7 +3,7 @@ import { create, nextSequence, read, search, write } from '../orm.js';
 import { amounts } from './common.js';
 import { moreModels } from './more.js';
 import { openSession, payOrder, posOrderTotal, refundOrder, tendersOf, posPaymentMethods, resolvePosConfigAndPreset, orderCompany, resolvePosOrderCheckout } from './pos.js';
-import { applicablePrograms, applyCode, computeRewardLines, earnPoints, confirmProgramUsage, giftCardPay } from './loyalty.js';
+import { applicablePrograms, applyCode, rewardState, earnPoints, confirmProgramUsage, giftCardPay } from './loyalty.js';
 import { companyCurrencyRecord, findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
 import { companyFilter } from './company.js';
 import { cashRoundingApplies, cashRoundingError, configuredAccount } from './configured-account.js';
@@ -131,10 +131,9 @@ export function applyLoyaltyToOrder(db, orderId, code) {
     uses = [{ programId: program.id, cardCode: applied.card?.code, gift, spent }];
   } else {
     const programs = applicablePrograms(db, order, { channel: 'pos' }).filter((p) => p.trigger !== 'with_code' && ['promotion', 'buy_x_get_y'].includes(p.program_type));
-    for (const program of programs) {
-      lines = [...lines, ...(program.reward_ids ?? []).flatMap((r) => computeRewardLines(db, program, r, order.lines))];
-      uses.push({ programId: program.id });
-    }
+    const state = rewardState(db, { ...order, order_line: order.lines }, { uses: [], added: programs.map((p) => ({ programId: p.id, auto: true, marked: true })), channel: 'pos' });
+    lines = state.lines;
+    uses = state.uses.map((use) => ({ programId: use.programId }));
   }
   return write(db, 'pos.order', orderId, { lines, loyalty_applied: true, loyalty_uses: uses });
 }

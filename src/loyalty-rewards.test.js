@@ -53,11 +53,11 @@ const press = (db, label, id, answer) => {
 };
 const program = (db, values) => create(db, 'loyalty.program', { name: 'P', rule_ids: [], reward_ids: [], ...values });
 const order = (db, order_line, values = {}) => create(db, 'sale.order', { partner_id: 3, order_line, ...values });
-const card = (db, program_id, code, points) => create(db, 'loyalty.card', { program_id, code, points }).db;
+const card = (db, program_id, code, points) => create(db, 'loyalty.card', { program_id, code, points });
 
 test('W3: one gift card never pays two orders beyond its balance', () => {
   const gift = program(seed(), { program_type: 'gift_card' });
-  let db = card(gift.db, gift.id, 'GIFT150', 150);
+  let db = card(gift.db, gift.id, 'GIFT150', 150).db;
   const a = order(db, [line(100, {})]);
   const b = order(a.db, [line(100, {})]);
   db = press(press(b.db, 'Apply Coupon', a.id, 'GIFT150'), 'Apply Coupon', b.id, 'GIFT150');
@@ -70,4 +70,50 @@ test('W4: duplicating an order copies no reward lines, also ones made before the
   const made = order(seed(), lines);
   const copy = duplicateValues('sale.order', read(made.db, 'sale.order', made.id), made.db);
   assert.deepEqual(copy.order_line.map((l) => l.price_unit), [100, -3]);
+});
+
+const promo = (db, name, reward, values = {}) => program(db, { name, program_type: 'promotion', trigger: 'auto', reward_ids: [{ reward_type: 'discount', discount_mode: 'percent', discount_applicability: 'order', ...reward }], ...values });
+const prices = (db, id) => read(db, 'sale.order', id).order_line.map((l) => l.price_unit);
+
+test('W5/W6: promotions are recomputed in place and only the best order discount is kept', () => {
+  const ten = promo(seed(), 'Ten', { discount: 10 });
+  const five = promo(ten.db, 'Five', { discount: 5 }, { trigger: 'with_code', code: 'FIVE' });
+  const made = order(five.db, [line(100)]);
+  let db = press(made.db, 'Promotions', made.id);
+  db = press(db, 'Promotions', made.id);
+  assert.deepEqual(prices(db, made.id), [100, -10]);
+  assert.throws(() => press(db, 'Apply Coupon', made.id, 'FIVE'), /better global discount/);
+
+  db = write(db, 'sale.order', made.id, { order_line: read(db, 'sale.order', made.id).order_line.map((l) => (l.is_reward ? l : { ...l, price_unit: 200 })) });
+  db = press(db, 'Confirm', made.id);
+  assert.deepEqual(prices(db, made.id), [200, -20], 'recomputed at confirm');
+  assert.equal(read(db, 'loyalty.program', ten.id).usage_count, 1);
+  assert.equal(read(db, 'loyalty.program', five.id).usage_count, 0);
+});
+
+test('W5/W8: deleting the reward line releases the card; nothing is spent', () => {
+  const made = program(seed(), { name: 'Gifts', program_type: 'gift_card' });
+  const gift = card(made.db, made.id, 'GIFT50', 50);
+  const made2 = order(gift.db, [line(100)]);
+  let db = press(made2.db, 'Apply Coupon', made2.id, 'GIFT50');
+  assert.deepEqual(prices(db, made2.id), [100, -50]);
+  db = write(db, 'sale.order', made2.id, { order_line: read(db, 'sale.order', made2.id).order_line.filter((l) => !l.is_reward) });
+  const applied = press(db, 'Apply Coupon', made2.id, 'GIFT50');
+  assert.deepEqual(prices(applied, made2.id), [100, -50], 'the released code can be applied again');
+  db = press(db, 'Confirm', made2.id);
+  assert.equal(read(db, 'loyalty.card', gift.id).points, 50);
+  assert.deepEqual(read(db, 'sale.order', made2.id).loyalty_uses, []);
+});
+
+test('W6: a gift card pays what the discounts leave, and loyalty points are spent only at confirm', () => {
+  const half = promo(seed(), 'Half', { discount: 50 });
+  const gifts = program(half.db, { name: 'Gifts', program_type: 'gift_card' });
+  const gift = card(gifts.db, gifts.id, 'GIFT500', 500);
+  const made = order(gift.db, [line(100)]);
+  let db = press(made.db, 'Apply Coupon', made.id, 'GIFT500');
+  db = press(db, 'Promotions', made.id);
+  assert.deepEqual(prices(db, made.id), [100, -50, -57]);
+  db = press(db, 'Confirm', made.id);
+  assert.equal(totals(read(db, 'sale.order', made.id).order_line).total, 0);
+  assert.equal(read(db, 'loyalty.card', gift.id).points, 443);
 });

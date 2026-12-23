@@ -1266,6 +1266,8 @@ const ar = {
   'Promotion, coupon or gift card code': 'رمز عرض ترويجي أو قسيمة أو بطاقة هدايا',
   'This code is already applied to this order': 'هذا الرمز مطبَّق بالفعل على هذا الطلب',
   'No promotion applies to this order': 'لا يوجد عرض ترويجي ينطبق على هذا الطلب',
+  'A better global discount is already applied': 'يوجد بالفعل خصم أفضل على الطلب بالكامل',
+  'There is nothing to discount': 'لا يوجد ما يمكن خصمه',
   'Enter a valid ISO date (YYYY-MM-DD)': 'أدخل تاريخاً صالحاً بصيغة ISO (YYYY-MM-DD)',
   'Signature request not found': 'طلب التوقيع غير موجود',
   'Folder not found': 'المجلد غير موجود',
