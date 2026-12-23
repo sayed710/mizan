@@ -5,6 +5,7 @@ import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { today } from './models/common.js';
 import { rateAt } from './models/currency.js';
+import { applyDiff, diffDb } from './sync.js';
 
 const press = (db, model, id, label, options) => models[model].form.buttons.find((b) => b.label === label).run(db, read(db, model, id), options).db;
 const invoicesOf = (db, orderId) => search(db, 'account.move').filter((m) => m.sale_id === orderId);
@@ -156,4 +157,31 @@ test('M3: terms, customer reference and salesperson pass from the order to its i
   const plain = confirmed(seed(), [chair]);
   db = press(plain.db, 'sale.order', plain.id, 'Create Invoice');
   assert.equal(lastInvoice(db, plain.id).ref, read(db, 'sale.order', plain.id).name);
+});
+
+const CLERK = { isAdmin: false, login: 'clerk', author: 'Clerk' };
+
+test('delivery W2: a product added on the delivery becomes an order line, billed once, and survives sync', () => {
+  const start = write(write(seed(), 'product', 7, { invoice_policy: 'delivery' }), 'product', 8, { invoice_policy: 'delivery', list_price: 50 });
+  const order = confirmed(start, [lamp]);
+  const picking = transferOf(order.db, order.id);
+  const base = order.db;
+  let db = write(base, 'stock.picking', picking.id, { move_ids: [...picking.move_ids, { product_id: 8, qty: 1, quantity: 1 }, { product_id: 9, qty: 2, quantity: 2 }] });
+  db = press(db, 'stock.picking', picking.id, 'Validate');
+  const lines = read(db, 'sale.order', order.id).order_line;
+  assert.deepEqual(lines.map((l) => [l.product_id, l.qty, l.qty_delivered]), [[7, 10, 10], [8, 0, 1], [9, 0, 2]]);
+  // Billed on delivery: the list price. Billed on the order: never sold, so free and only an upselling opportunity.
+  assert.deepEqual([lines[1].price_unit, lines[2].price_unit], [50, 0]);
+  const synced = applyDiff(base, diffDb(base, db), CLERK);
+  assert.deepEqual(read(synced, 'sale.order', order.id).order_line.map((l) => l.qty_delivered), [10, 1, 2]);
+  const forged = write(db, 'sale.order', order.id, { order_line: lines.map((l, i) => (i === 1 ? { ...l, qty_delivered: 5 } : l)) });
+  assert.throws(() => applyDiff(base, diffDb(base, forged), CLERK), /match|deliver/i);
+  // The order stays locked for anything but the delivered lines: not a price of one's own, not an undelivered product.
+  for (const change of [(l, i) => (i === 1 ? { ...l, price_unit: 1 } : l), (l, i) => (i === 1 ? { ...l, product_id: 4 } : l)]) {
+    const bad = write(db, 'sale.order', order.id, { order_line: lines.map(change) });
+    assert.throws(() => applyDiff(base, diffDb(base, bad), CLERK), /locked|match/i);
+  }
+  db = press(db, 'sale.order', order.id, 'Create Invoice');
+  assert.deepEqual(lastInvoice(db, order.id).invoice_line_ids.map((l) => [l.product_id, l.qty]), [[7, 10], [8, 1]]);
+  assert.equal(statusOf(db, order.id), 'upselling');
 });

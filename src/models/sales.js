@@ -127,6 +127,42 @@ export function linesWithAddedQty(db, order, field, moves) {
 export const addLineQty = (db, model, order, field, moves) => write(db, model, order.id, { order_line: linesWithAddedQty(db, order, field, moves) });
 
 /**
+ * Odoo sale_stock _action_synch_order: a product delivered without being ordered gets its own line, ordered 0. Billed on
+ * delivery it is priced like a line just added; billed on the order it is free (the order never sold it).
+ */
+function withDeliveredProducts(db, order, moves) {
+  const ordered = new Set(order.order_line.filter((l) => !l.is_downpayment).map((l) => l.product_id));
+  const extra = new Map();
+  for (const m of moves) if (!ordered.has(m.product_id)) extra.set(m.product_id, (extra.get(m.product_id) ?? 0) + (Number(m.qty) || 0));
+  if (!extra.size) return order;
+  const def = orderLines('Order Lines');
+  const added = [...extra].map(([product_id, qty]) => {
+    const line = def.onchange({ ...def.newLine(order, db), product_id, qty }, 'product_id', db, order);
+    return { ...line, qty: 0, ...(read(db, 'product', product_id)?.invoice_policy === 'delivery' ? {} : { price_unit: 0 }) };
+  });
+  return { ...order, order_line: [...order.order_line, ...added] };
+}
+
+/**
+ * Whether what a confirmed sales order gained are exactly the lines its done deliveries call for, priced as above: the
+ * order's lock lets those through (locks.js), judged from the records alone.
+ */
+export function linesAddedByDelivery(db, before, r) {
+  const known = before.order_line?.length ?? 0;
+  const added = (r.order_line ?? []).slice(known);
+  if (!added.length || new Set(added.map((l) => l.product_id)).size !== added.length) return false;
+  const delivered = new Set((db.records['stock.picking'] ?? [])
+    .filter((p) => p.sale_id === r.id && p.state === 'done' && ['outgoing', 'dropship'].includes(p.picking_type) && !reversesFlow(db, p))
+    .flatMap((p) => (p.move_ids ?? []).map((m) => m.product_id)));
+  return added.every((line) => {
+    if (!delivered.has(line.product_id)) return false;
+    const expected = withDeliveredProducts(db, before, [{ product_id: line.product_id, qty: line.qty_delivered }]).order_line[known];
+    return Boolean(expected) && ['qty', 'price_unit', 'discount', 'tax'].every((k) => (Number(line[k]) || 0) === (Number(expected[k]) || 0))
+      && stableValue(line.tax_ids ?? []) === stableValue(expected.tax_ids ?? []);
+  });
+}
+
+/**
  * Take returned quantities (stock units) back off the order lines' `field`: from the line each move came from, and
  * anything unlinked from the last matching line backwards.
  */
@@ -740,7 +776,11 @@ export const salesModels = {
               let next = out.db;
               // A return takes its quantities back off the order; a return of a return delivers or receives them again.
               const adjust = reversesFlow(next, r) ? removeLineQty : addLineQty;
-              if (r.sale_id) next = adjust(next, 'sale.order', read(next, 'sale.order', r.sale_id), 'qty_delivered', out.done);
+              if (r.sale_id) {
+                const so = read(next, 'sale.order', r.sale_id);
+                const toCustomer = ['outgoing', 'dropship'].includes(r.picking_type) && !reversesFlow(next, r);
+                next = adjust(next, 'sale.order', toCustomer ? withDeliveredProducts(next, so, out.done) : so, 'qty_delivered', out.done);
+              }
               if (r.purchase_id && (!r.sale_id || r.picking_type === 'dropship')) {
                 const po = read(next, 'purchase.order', r.purchase_id);
                 const moves = r.picking_type === 'dropship' ? out.done.map((m) => ({ ...m, so_line: m.po_line })) : out.done;
