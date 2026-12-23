@@ -21,7 +21,7 @@ export function queuedDeliveryMail(db, picking) {
 }
 
 /** A delivery is confirmed once its goods left: validating writes a valuation layer for each product it ships. */
-function goodsLeft(db, picking) {
+export function goodsLeft(db, picking) {
   const shipped = new Set((db.records['stock.valuation.layer'] ?? []).filter((l) => l.picking_id === picking.id && Number(l.quantity) < 0).map((l) => l.product_id));
   return (picking.move_ids ?? []).every((l) => !(Number(l.qty) > 0) || read(db, 'product', l.product_id)?.type !== 'goods' || shipped.has(l.product_id));
 }
