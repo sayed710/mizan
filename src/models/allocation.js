@@ -160,14 +160,14 @@ function productNeeds(db, sources, prodId, allDone) {
     || b.priority - a.priority || (a.date || '9999-12-31').localeCompare(b.date || '9999-12-31') || a.picking.id - b.picking.id);
 }
 
-/** Allocation report for one or more incoming/internal transfers of the same kind (done or not done). */
-export function allocationReport(db, ids) {
+/** Allocation report for one or more incoming/internal transfers of the same kind (done or not done), or of one product. */
+export function allocationReport(db, ids, productId = null) {
   const { reason, allDone, sources } = validateSourceSet(db, ids);
   if (reason) return { reason, sources, products: [] };
   const seenProds = [];
   for (const s of sources) {
     for (const l of s.move_ids ?? []) {
-      if (l.product_id && !seenProds.includes(l.product_id) && isGoods(db, l)) seenProds.push(l.product_id);
+      if (l.product_id && (!productId || l.product_id === productId) && !seenProds.includes(l.product_id) && isGoods(db, l)) seenProds.push(l.product_id);
     }
   }
   const sourceIds = new Set(sources.map((s) => s.id));
@@ -313,8 +313,7 @@ function sourceFreeShares(db, report, productId, qty) {
   let rem = qty;
   for (const s of report.sources) {
     if (rem <= EPS) break;
-    const single = allocationReport(db, [s.id]);
-    const free = single.products.find((p) => p.product.id === productId)?.free ?? 0;
+    const free = allocationReport(db, [s.id], productId).products[0]?.free ?? 0;
     const take = Math.min(rem, free);
     if (take > EPS) { shares.push({ sourceId: s.id, take }); rem -= take; }
   }
@@ -350,9 +349,9 @@ function splitLineForShares(db, out, line, shares, allDone, anyHeld) {
 
 /** Assign up to `quantity` of `productId` from `sourceIds` to `outPickingId`, splitting lines as needed. */
 export function assign(db, sourceIds, outPickingId, productId, quantity) {
-  const report = allocationReport(db, sourceIds);
+  const report = allocationReport(db, sourceIds, productId);
   if (report.reason) throw new Error(report.reason);
-  const entry = report.products.find((p) => p.product.id === productId);
+  const [entry] = report.products;
   if (!entry) throw new Error('Product not found in selected transfers');
   const need = entry.needs.find((n) => n.picking.id === outPickingId);
   if (!need) throw new Error('Transfer does not need this product');
