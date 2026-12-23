@@ -4,6 +4,7 @@
 // must not import accounting.js, deferred.js, company.js, analyticplus.js or purchase-accrual.js.
 import { read } from '../orm.js';
 import { today } from './common.js';
+import { reversesFlow } from './return-chain.js';
 import { linesWithAddedQty, linesWithRemovedQty, purchaseLinesInvoicedOver } from './sales.js';
 import { isSectionOrNote } from './taxes.js';
 
@@ -47,7 +48,7 @@ export function receivedQtyAt(db, order, date = today()) {
       .sort((a, b) => a.date_done.localeCompare(b.date_done) || a.id - b.id);
     for (const p of done) {
       const moves = p.picking_type === 'dropship' ? (p.move_ids ?? []).map((m) => ({ ...m, so_line: m.po_line })) : (p.move_ids ?? []);
-      lines = (p.return_of ? linesWithRemovedQty : linesWithAddedQty)(db, { ...order, order_line: lines }, 'qty_delivered', moves);
+      lines = (reversesFlow(db, p) ? linesWithRemovedQty : linesWithAddedQty)(db, { ...order, order_line: lines }, 'qty_delivered', moves);
     }
   }
   return lines.map((l, i) => Number((receivedManually(db, l) ? stored[i] : l)?.qty_delivered) || 0);

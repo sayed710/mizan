@@ -748,7 +748,9 @@ export function groupRecords(db, model, records, name, context = {}) {
         : [],
   );
   for (const r of records) {
-    let k = groupKey(field, field.compute ? field.compute(r, db) : r[name]);
+    // A lazy field read through the ORM carries its own getter that keeps the first value: grouping reuses it.
+    const value = !field.compute ? r[name] : field.lazy && Object.getOwnPropertyDescriptor(r, name)?.get ? r[name] : field.compute(r, db);
+    let k = groupKey(field, value);
     if (isStageRel && typeof k === 'string') {
       const match = stageList.find((s) => s.name.toLowerCase() === k.toLowerCase() || (k === 'won' && s.is_won));
       if (match) k = match.id;

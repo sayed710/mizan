@@ -11,6 +11,7 @@ import { purchasePlusModels } from './purchaseplus.js';
 import { warehouseModels } from './warehouse.js';
 import { isShort, reservePicking } from './picking.js';
 import { vendorLine } from './routes.js';
+import { reversesFlow } from './return-chain.js';
 import { stockUomId } from './uom.js';
 
 const num = (v) => Number(v) || 0;
@@ -66,8 +67,8 @@ export const isLate = (order, db) => order.state === 'purchase' && Boolean(order
   && lines(order).some((l) => num(l.qty_delivered) < num(l.qty))
   && (!orderPickings(db, order).length || orderPickings(db, order).some((p) => !['done', 'cancel'].includes(p.state)));
 
-/** The completion date of the last validated receipt (returns to the vendor do not count). */
-export const effectiveDate = (order, db) => orderPickings(db, order).filter((p) => p.state === 'done' && !p.return_of && p.date_done)
+/** The completion date of the last validated receipt, a return of a vendor return included (goods sent back to the vendor do not count). */
+export const effectiveDate = (order, db) => orderPickings(db, order).filter((p) => p.state === 'done' && !reversesFlow(db, p) && p.date_done)
   .map((p) => p.date_done).sort().at(-1) ?? null;
 
 const earliest = (order) => lines(order).map((l) => l.date_planned).filter(Boolean).sort()[0] ?? null;
