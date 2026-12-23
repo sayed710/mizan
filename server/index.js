@@ -1024,6 +1024,7 @@ async function api(req, res, path) {
         ? await withDocumentSendLock(model, body.id, runMail)
         : await runMail();
     } catch (e) {
+      delivered ||= Boolean(e.delivered);
       return send(res, 502, { error: delivered ? `The email was sent, but its status could not be recorded: ${e.message}` : `Email could not be sent: ${e.message}`, ...(delivered ? { delivered: true } : {}) });
     }
   }

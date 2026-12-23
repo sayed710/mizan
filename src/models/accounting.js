@@ -28,6 +28,7 @@ import { withOrderSections } from './purchase-layout.js';
 import { journalSequenceName, journalSequenceRegex } from './journal-sequence.js';
 import { countryIdFor, countryReferenceError } from './country.js';
 import { create, getActiveAudit, postNote, read, readStoredField, search, unlink, write, writeManyAtomic } from '../orm.js';
+import { reversesFlow, toCustomer } from './return-chain.js';
 import { AUDIT_ACCOUNT_STATUSES, accountAuditStatus } from './auditRules.js';
 import { addDays, amounts, commercialPartnerId, companyRoundingMethod, invoiceTaxAmount, isFieldEdited, monthFilters, nextName, productLines, promptedAmount, sameCommercialPartner, shiftMonth, today, total, validDate, withTaxIds } from './common.js';
 import { ACCOUNT_TYPES, CASH_DIFF_EXPENSE_TYPES, CASH_DIFF_INCOME_TYPES, CURRENCY_AMOUNT_SIGN_ERROR, accountBalance, accountCreateAssetMode, analyticEligibleAccount, badCurrencyAmountSign, badLineSign, defaultInvoiceCurrencyRate, exchangeJournal, fiscalYearDates, historicalOriginAccounts, retiredLineAccountError, installmentDueSummary, installmentSettlementState, invoiceConversionDate, invoiceCounterpartAccount, invoiceCurrencyRate, invoiceLineAccount, invoiceLineAccountResult, invoiceLineOriginalAccount, invoiceLines, isBalanced, isIncomeOrExpenseAccount, noEntryPaymentAllowed, noEntryPaymentsOf, pendingNoEntryPayments, isLiquidityJournal, isOnlineFeedJournal, isPaymentMatched, journalItemIdentity, journalItems, mapLineAccount, nextPrefixedAccountCode, outstandingAccount, paymentJournal, paymentName, postedBillLine, postEntry, reconciledJournalItems, resolveCompanyAccount, resolveDocumentJournal, reversalLine, STORNO_TAX_MISMATCH, stornoTaxMismatch, validStornoMove, valueOnlyCurrencyFields } from './ledger.js';
@@ -637,7 +638,7 @@ const isForeignCurrencyInvoice = (r, db) => {
 function saleOrderDeliveryDate(db, saleId) {
   if (!db || !saleId) return null;
   const dates = (db.records?.['stock.picking'] ?? [])
-    .filter((p) => p.sale_id === saleId && p.state === 'done' && !p.return_of && ['outgoing', 'dropship'].includes(p.picking_type))
+    .filter((p) => p.sale_id === saleId && p.state === 'done' && (toCustomer(db, p) || (p.picking_type === 'dropship' && !reversesFlow(db, p))))
     .map((p) => (typeof p.date_done === 'string' && /^\d{4}-\d{2}-\d{2}/.test(p.date_done) ? p.date_done.slice(0, 10) : null))
     .filter(validDate);
   return dates.length ? dates.sort().at(-1) : null;

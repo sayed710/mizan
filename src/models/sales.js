@@ -15,7 +15,8 @@ import { procure, routeAction } from './routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
-import { arrivedWith, isShort, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking, withHoldsInDemand, withPolicyState } from './picking.js';
+import { reversesFlow, rootPickingType } from './return-chain.js';
+import { arrivedWith, isShort, PICKING_DISPLAY_STATES, pickingDisplayState, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking, withHoldsInDemand, withPolicyState } from './picking.js';
 import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { isLocationDescendantOrSelf, lineDestination } from './putaway.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
@@ -673,6 +674,10 @@ export const salesModels = {
       delivery_email: { type: 'selection', label: 'Confirmation Email', options: DELIVERY_MAIL_STATES, readonly: true, hideWhen: (r) => !r.delivery_email },
       delivery_sms: { type: 'selection', label: 'Confirmation SMS', options: DELIVERY_MAIL_STATES, readonly: true, hideWhen: (r) => !r.delivery_sms },
       state: { type: 'selection', label: 'Status', tracking: true, options: [['draft', 'Draft'], ['waiting', 'Waiting'], ['ready', 'Ready'], ['done', 'Done'], ['cancel', 'Cancelled']] },
+      // Odoo's two waiting states: the stored `waiting` reads as "Waiting Another Operation" while an earlier step or the
+      // order's procurement must bring the goods first (picking.js waitsAnotherOperation). Lazy: it checks the lines (and
+      // the order's purchases or manufacturing), so lookups that only validate, return or reserve never compute it.
+      display_state: { type: 'selection', label: 'Status', readonly: true, lazy: true, options: PICKING_DISPLAY_STATES, compute: (r, db) => pickingDisplayState(db, r) },
       priority: { type: 'priority', label: 'Priority' },
       move_type: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, help: 'It specifies goods to be delivered partially or all at once', hideWhen: (r) => r.picking_type === 'incoming' },
       backorder_id: { type: 'many2one', relation: 'stock.picking', label: 'Back Order of', readonly: true },
@@ -734,14 +739,16 @@ export const salesModels = {
       [{ id: 'receipts', label: 'Receipts', fn: (r) => r.picking_type === 'incoming' }, { id: 'deliveries', label: 'Deliveries', fn: (r) => r.picking_type === 'outgoing' }],
       [{ id: 'ready', label: 'Ready', fn: (r) => r.state === 'ready' }, { id: 'waiting', label: 'Waiting', fn: (r) => r.state === 'waiting' }, { id: 'late', label: 'Late', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.scheduled_date) && r.scheduled_date < today() }, { id: 'backorders', label: 'Backorders', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.backorder_id) }],
     ],
-    groupBys: ['picking_type', 'state', 'partner_id', 'scheduled_date'],
-    kanban: { groupBy: 'state', title: 'name', lines: ['partner_id', 'origin', 'scheduled_date'], badge: 'picking_type', priority: 'priority' },
-    list: ['name', 'partner_id', 'origin', 'scheduled_date', 'picking_type', 'state'],
+    groupBys: ['picking_type', 'display_state', 'partner_id', 'scheduled_date'],
+    kanban: { groupBy: 'display_state', title: 'name', lines: ['partner_id', 'origin', 'scheduled_date'], badge: 'picking_type', priority: 'priority' },
+    list: ['name', 'partner_id', 'origin', 'scheduled_date', 'picking_type', 'display_state'],
     views: ['list', 'kanban', 'calendar'],
     calendar: { date: 'scheduled_date' },
     form: {
       statusbar: 'state',
-      statusbarHide: ['cancel'],
+      // Odoo shows Draft, Waiting, Ready and Done, and "Waiting Another Operation" or Cancelled only on such a transfer.
+      statusbarFor: 'display_state',
+      statusbarHide: ['cancel', 'waiting_another'],
       lockedWhen: (r) => ['done', 'cancel'].includes(r.state),
       buttons: [
         // Planning a transfer also creates the quality checks its control points require.
@@ -838,13 +845,16 @@ export const salesModels = {
                   const unit_cost = qty ? source.reduce((s, l) => s + Math.abs(l.value), 0) / qty
                     : po ? (value + left * (Number(read(d, 'product', m.product_id)?.cost) || 0)) / Number(m.qty) : undefined;
                   const hasOutput = Boolean(prod && productProperty(d, prod, 'property_stock_account_output_categ_id', p.company_id ?? 1));
-                  return { ...m, location_id: sign > 0 ? lineDestination(p, m) : m.location_id ?? p.location_id ?? null, package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: { pickingLine, ...(original ? { counterpart_role: sign > 0 ? (hasOutput ? 'output' : 'cogs') : 'input' } : {}) } };
+                  // A return books against its chain's own side: the customer's (output or COGS), a return of a customer
+                  // return included, or the vendor's (input), a return of a vendor return included.
+                  return { ...m, location_id: sign > 0 ? lineDestination(p, m) : m.location_id ?? p.location_id ?? null, package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: { pickingLine, ...(original ? { counterpart_role: rootPickingType(d, p) === 'outgoing' ? (hasOutput ? 'output' : 'cogs') : 'input' } : {}) } };
                 });
                 return moveValued(applyLots(d, p, sign || 0), lines, sign, { date, reference: p.name, pickingId: p.id,
                   stockLine: { company_id: p.company_id } });
               } });
               let next = out.db;
-              const adjust = r.return_of ? removeLineQty : addLineQty;
+              // A return takes its quantities back off the order; a return of a return delivers or receives them again.
+              const adjust = reversesFlow(next, r) ? removeLineQty : addLineQty;
               if (r.sale_id) next = adjust(next, 'sale.order', read(next, 'sale.order', r.sale_id), 'qty_delivered', out.done);
               if (r.purchase_id && (!r.sale_id || r.picking_type === 'dropship')) {
                 const po = read(next, 'purchase.order', r.purchase_id);
@@ -869,7 +879,7 @@ export const salesModels = {
       warnings: (r, db) => pickingInstructions(db, r),
       groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'priority', 'move_type', 'carrier_id', 'carrier_tracking_ref', 'delivery_email', 'delivery_sms', 'backorder_id', 'return_of']],
       tabs: [{ label: 'Operations', fields: ['move_ids'] }, { label: 'Note', fields: ['note'] }],
-      ribbon: (r) => (r.state === 'waiting' ? 'Waiting' : null),
+      ribbon: (r) => (r.state === 'waiting' ? (r.display_state === 'waiting_another' ? 'Waiting Another Operation' : 'Waiting') : null),
       chatter: true,
     },
   },

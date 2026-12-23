@@ -157,7 +157,7 @@ test('print links and the document they open', () => {
   const d = delivery(e);
   assert.equal(press(d.db, d.id, 'Print Delivery Slip').go, `#/print/stock.picking/${d.id}?report=slip`);
   assert.equal(models['stock.picking'].listActions.find((a) => a.label === 'Print Operations').run(d.db, [3, 4]).go, '#/print/stock.picking/3,4?report=operations');
-  const canReturn = (db, id) => models['stock.picking'].form.buttons.find((b) => b.label === 'Print Return Slip').when(pick(db, id));
+  const canReturn = (db, id) => models['stock.picking'].form.buttons.find((b) => b.label === 'Print Return Slip').when(pick(db, id), db);
   const done = press(d.db, d.id, 'Validate').db;
   const back = returnPicking(done, pick(done, d.id));
   assert.deepEqual([canReturn(d.db, d.id), canReturn(done, d.id), canReturn(back.db, back.id)], [false, true, false]);
