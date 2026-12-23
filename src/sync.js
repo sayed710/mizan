@@ -2,7 +2,6 @@ import { INVENTORY_FEATURE_KEYS, resolveInventoryFeaturePatch } from './models/i
 import { countedLocationsInDiff, locationStampedByCount } from './models/inventory-schedule.js';
 import { validSignatureImage } from './models/signatureImage.js';
 import { assetHasSourceMove } from './models/assetLedger.js';
-import { stageWonChanges } from './models/crm-lifecycle.js';
 import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
 import { returnSourceLayers } from './models/valuation.js';
 import { forgedDeliveryError, verifySyncedValuation } from './syncStockValuation.js';
@@ -1327,17 +1326,19 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     }
     records = { ...records, [model]: list.sort((a, b) => a.id - b.id) };
   }
-  // A stage that becomes won, or stops being, also re-decides the leads this client had not received yet.
-  for (const [, stage] of changed.filter(([model]) => model === 'crm.stage')) {
-    const updates = stageWonChanges({ ...db, records }, stage, (db.records['crm.stage'] ?? []).find((s) => s.id === stage.id));
-    if (!updates.size) continue;
-    const leads = new Map(records['crm.lead'].filter((l) => updates.has(l.id)).map((l) => [l.id, { ...l, ...updates.get(l.id) }]));
-    for (const lead of leads.values()) {
-      growth += json(lead) - json(records['crm.lead'].find((l) => l.id === lead.id));
-      const at = changed.findIndex(([model, rec]) => model === 'crm.lead' && rec.id === lead.id);
-      if (at < 0) changed.push(['crm.lead', lead]); else changed[at] = ['crm.lead', lead];
-    }
-    records = { ...records, 'crm.lead': records['crm.lead'].map((l) => leads.get(l.id) ?? l) };
+  // A change that re-decides other records (a stage switched to won) also reaches those this client had not received yet.
+  for (const [model, rec] of [...changed]) {
+    const { model: target, changes } = models[model]?.syncEffect ?? {};
+    const updates = target ? changes({ ...db, records }, rec, (db.records[model] ?? []).find((r) => r.id === rec.id) ?? null) : null;
+    if (!updates?.size) continue;
+    records = { ...records, [target]: records[target].map((old) => {
+      if (!updates.has(old.id)) return old;
+      const next = { ...old, ...updates.get(old.id) };
+      growth += json(next) - json(old);
+      const at = changed.findIndex(([name, r]) => name === target && r.id === next.id);
+      if (at < 0) changed.push([target, next]); else changed[at] = [target, next];
+      return next;
+    }) };
   }
   // Reconstruct provenance only for new exchange entries referenced by newly added application rows.
   const oldMoves = byId(db.records['account.move']);

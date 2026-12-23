@@ -9,8 +9,7 @@ import { countryIdFor, countryReferenceError, stateIdFor } from './country.js';
 import { isMethodLineJournal, preferredPaymentMethodLineError } from './paymentmethod-helpers.js';
 import { isAuditedPartner } from './auditRules.js';
 import { models } from '../registry.js';
-import { companyFilter } from './company.js';
-import { applyStageWon, daysBetween, DEFAULT_PROBABILITY, finalizeLead, guardLead, inWonStage, prepareLead, proratedRevenue, stageOnchange } from './crm-lifecycle.js';
+import { applyStageWon, daysBetween, DEFAULT_PROBABILITY, finalizeLead, guardLead, inWonStage, prepareLead, proratedRevenue, stageOnchange, stageWonChanges } from './crm-lifecycle.js';
 
 const INVOICE_SENDING_METHODS = [['email', 'Email'], ['manual', 'Download']];
 const VALID_INVOICE_SENDING_METHODS = new Set(INVOICE_SENDING_METHODS.map(([k]) => k));
@@ -694,8 +693,10 @@ const isLostLead = (r) => r.active === false && (!!r.lost_reason_id || r.probabi
 /** Opportunities of a contact and its child contacts in the allowed companies, the lost ones included. */
 function partnerOpportunities(db, partnerId) {
   const family = partnerDescendantIds(db, partnerId);
-  return companyFilter(db, search(db, 'crm.lead', { includeArchived: true }), 'crm.lead')
-    .filter((l) => l.type !== 'lead' && family.has(l.partner_id) && (l.active !== false || isLostLead(l)));
+  // company.js cannot be imported here (it needs the finished sales models), so its companyFilter is spelled out.
+  const allowed = db.settings?.allowed_company_ids ?? [db.settings?.current_company_id ?? 1];
+  return search(db, 'crm.lead', { includeArchived: true })
+    .filter((l) => (l.company_id == null || allowed.includes(l.company_id)) && l.type !== 'lead' && family.has(l.partner_id) && (l.active !== false || isLostLead(l)));
 }
 
 /** Lead → opportunity; creates the customer from the lead's company/contact when none is set. */
@@ -726,6 +727,7 @@ export const crmModels = {
     },
     defaults: (id) => ({ sequence: id ?? 10, is_won: false, fold: false, team_ids: [], rotting_threshold_days: 0 }),
     onWrite: applyStageWon,
+    syncEffect: { model: 'crm.lead', changes: stageWonChanges },
     list: ['name', 'sequence', 'is_won', 'fold', 'rotting_threshold_days'],
     form: {
       title: 'name',
