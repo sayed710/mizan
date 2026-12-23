@@ -1,4 +1,5 @@
 import { DELIVERY_MAIL_STATES, deliveryMailGuard } from './delivery-mail.js';
+import { deliverySmsGuard } from './delivery-sms.js';
 import { accountInCompany } from './account-company.js';
 import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { incrementPartnerRank, pickingInstructions, vendorWarnings } from './crm.js';
@@ -689,6 +690,7 @@ export const salesModels = {
       location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', hideWhen: (r, db) => hidesUsualPlace(db, r, 'location_dest_id') },
       carrier_tracking_ref: { type: 'char', label: 'Tracking Reference' },
       delivery_email: { type: 'selection', label: 'Confirmation Email', options: DELIVERY_MAIL_STATES, readonly: true, hideWhen: (r) => !r.delivery_email },
+      delivery_sms: { type: 'selection', label: 'Confirmation SMS', options: DELIVERY_MAIL_STATES, readonly: true, hideWhen: (r) => !r.delivery_sms },
       state: { type: 'selection', label: 'Status', tracking: true, options: [['draft', 'Draft'], ['waiting', 'Waiting'], ['ready', 'Ready'], ['done', 'Done'], ['cancel', 'Cancelled']] },
       // Odoo's two waiting states: the stored `waiting` reads as "Waiting Another Operation" while an earlier step or the
       // order's procurement must bring the goods first (picking.js waitsAnotherOperation). Lazy: it checks the lines (and
@@ -713,7 +715,8 @@ export const salesModels = {
           const fields = models['stock.picking']?.fields?.move_ids?.fields ?? {};
           return Object.entries(fields).filter(([k]) => {
             if (k === 'lot_name' || k === 'lot_id') return showLots || hasAny('lot_name', 'lot_id');
-            if (k === 'expiration_date') return showLots || hasAny('expiration_date');
+            // Expiration Dates off: Odoo's move lines have no expiration date (product_expiry adds it).
+            if (k === 'expiration_date') return inventoryFeature(db, 'module_product_expiry') && (showLots || hasAny('expiration_date'));
             if (k === 'package_id' || k === 'result_package_id') return showPkgs || hasAny(k);
             if (k === 'location_id' || k === 'location_dest_id') return showLocs || hasAny(k);
             return true;
@@ -727,7 +730,7 @@ export const salesModels = {
           location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_id, domain: (loc, line, db) => loc.active !== false && loc.usage === 'internal' && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_id)) },
           location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_dest_id, domain: (loc, line, db) => loc.active !== false && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_dest_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_dest_id)) },
           lot_name: { type: 'char', label: 'Lot/Serial Number', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !r?.lot_name && !r?.lot_id },
-          expiration_date: { type: 'date', label: 'Expiration Date', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !r?.expiration_date },
+          expiration_date: { type: 'date', label: 'Expiration Date', hideWhen: (r, db) => !inventoryFeature(db, 'module_product_expiry') || (!inventoryFeature(db, 'group_stock_production_lot') && !r?.expiration_date) },
           package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Source Package', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.package_id },
           result_package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Destination Package', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.result_package_id },
           procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['mto_resupply', 'Resupply on Order'], ['dropship', 'Dropship']] },
@@ -749,7 +752,7 @@ export const salesModels = {
       ? 'Completed transfers cannot be changed; create a return instead'
       // Validation and returns follow these links, so they stay as the transfer was made with them.
       : before && ['purchase_id', 'return_of', ...(before.purchase_id ? ['picking_type'] : [])].some((key) => (before[key] ?? null) !== (r[key] ?? null))
-        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : deliveryMailGuard(db, before, r),
+        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : deliveryMailGuard(db, before, r) ?? deliverySmsGuard(db, before, r),
     filters: [
       [{ id: 'receipts', label: 'Receipts', fn: (r) => r.picking_type === 'incoming' }, { id: 'deliveries', label: 'Deliveries', fn: (r) => r.picking_type === 'outgoing' }],
       [{ id: 'ready', label: 'Ready', fn: (r) => r.state === 'ready' }, { id: 'waiting', label: 'Waiting', fn: (r) => r.state === 'waiting' }, { id: 'late', label: 'Late', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.scheduled_date) && r.scheduled_date < today() }, { id: 'backorders', label: 'Backorders', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.backorder_id) }],
@@ -892,7 +895,7 @@ export const salesModels = {
       ],
       title: 'name',
       warnings: (r, db) => pickingInstructions(db, r),
-      groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'priority', 'move_type', 'carrier_id', 'carrier_tracking_ref', 'delivery_email', 'backorder_id', 'return_of']],
+      groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'priority', 'move_type', 'carrier_id', 'carrier_tracking_ref', 'delivery_email', 'delivery_sms', 'backorder_id', 'return_of']],
       tabs: [{ label: 'Operations', fields: ['move_ids'] }, { label: 'Note', fields: ['note'] }],
       ribbon: (r) => (r.state === 'waiting' ? (r.display_state === 'waiting_another' ? 'Waiting Another Operation' : 'Waiting') : null),
       chatter: true,

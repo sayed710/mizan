@@ -3,7 +3,7 @@
 import { getActiveCompany, read, write } from '../orm.js';
 import { inventoryFeature } from './inventory-features.js';
 import { addDays, dayOf, today } from './common.js';
-import { pastRemoval } from './location-strategy.js';
+import { pastRemoval, productExpiryOn } from './location-strategy.js';
 import { toCustomer } from './return-chain.js';
 import { getLotReceiptDate, logisticsModels, withLotReceiptDate } from './logistics.js';
 import { physicalInventoryModels } from './physical-inventory.js';
@@ -57,41 +57,55 @@ const findLot = (db, productId, company, item) => {
   return lots.find((l) => l.product_id === productId && (l.company_id ?? 1) === company && l.name === item.lot_name) ?? null;
 };
 
-/**
- * Delivery transfers of this lot (Odoo stock.lot._find_delivery_ids_by_lot): done outgoing transfers, or done transfers
- * to a customer or transit location, that moved the lot; and, through done manufacturing orders that consumed the lot,
- * the deliveries of the lots they produced.
- */
-// The lot form reads the deliveries for several fields and its smart button: compute them once per saved state.
+// The lot form reads the deliveries for several fields, its smart button and the recall email: compute them once per
+// saved state.
 const deliveryCache = new WeakMap();
 
-export function lotDeliveryIds(db, lot) {
+/**
+ * Delivery lines of this lot (Odoo stock.lot._get_delivery_move_lines_by_lot): done lines of outgoing transfers, or of
+ * done transfers to a customer or transit location, that moved the lot; and, through done manufacturing orders that
+ * consumed the lot, the delivery lines of the lots they produced. Each entry names the transfer, the line, the lot the
+ * line moved and where the line went (`usage`).
+ */
+export function lotDeliveryLines(db, lot) {
   if (!lot?.id) return [];
   const records = db?.records;
   const key = `${lot.id}\u0000${lot.company_id ?? 1}\u0000${lot.product_id}\u0000${lot.name}`;
   let cached = records && typeof records === 'object' ? deliveryCache.get(records) : null;
-  if (cached?.has(key)) return [...cached.get(key)];
-  const ids = findLotDeliveryIds(db, lot);
+  if (cached?.has(key)) return cached.get(key).map((entry) => ({ ...entry }));
+  const lines = findLotDeliveryLines(db, lot);
   if (records && typeof records === 'object') {
     if (!cached) deliveryCache.set(records, (cached = new Map()));
-    cached.set(key, ids);
+    cached.set(key, lines);
   }
-  return [...ids];
+  return lines.map((entry) => ({ ...entry }));
 }
 
-function findLotDeliveryIds(db, lot) {
+/**
+ * Delivery transfers of this lot (Odoo stock.lot._find_delivery_ids_by_lot): the transfers of its delivery lines.
+ */
+export function lotDeliveryIds(db, lot) {
+  return [...new Set(lotDeliveryLines(db, lot).map((entry) => entry.picking_id))].sort((a, b) => a - b);
+}
+
+function findLotDeliveryLines(db, lot) {
   const company = lot.company_id ?? 1;
   const usage = (id) => (id ? read(db, 'stock.location', id)?.usage : null);
   const pickings = (db.records['stock.picking'] ?? []).filter((p) => p.state === 'done' && (p.company_id ?? 1) === company && !isAppliedCount(p));
   const productions = (db.records['mrp.production'] ?? []).filter((mo) => mo.state === 'done' && (mo.company_id ?? 1) === company);
-  const out = new Set();
+  const out = [];
   const seen = new Set([lot.id]);
   const queue = [lot];
   while (queue.length) {
     const current = queue.shift();
     for (const p of pickings) {
-      const lines = (p.move_ids ?? []).filter((m) => lotMatchesLine(current, m) && doneQty(m) > 0);
-      if (lines.some((m) => p.picking_type === 'outgoing' || ['customer', 'transit'].includes(usage(lineDestination(p, m))))) out.add(p.id);
+      (p.move_ids ?? []).forEach((m, index) => {
+        if (!lotMatchesLine(current, m) || !(doneQty(m) > 0)) return;
+        const dest = usage(lineDestination(p, m));
+        if (p.picking_type === 'outgoing' || ['customer', 'transit'].includes(dest)) {
+          out.push({ picking_id: p.id, line_index: index, lot_id: current.id, product_id: m.product_id, usage: dest ?? null });
+        }
+      });
     }
     for (const mo of productions) {
       // Only a component line that consumed the lot (Odoo traces done move lines; an unconsumed line has none).
@@ -103,7 +117,7 @@ function findLotDeliveryIds(db, lot) {
       }
     }
   }
-  return [...out].sort((a, b) => a - b);
+  return out.sort((a, b) => a.picking_id - b.picking_id || a.line_index - b.line_index);
 }
 
 /** IDs of all transfers in the lot's company that reference this lot. */
@@ -277,15 +291,23 @@ function expiredMovedLots(db, picking, date) {
   return found;
 }
 
+/** Expiry fields of a lot exist only with Expiration Dates (Odoo product_expiry): hidden on forms, lists and group-bys when off. */
+const expiryOnly = {
+  hideWhen: (r, db) => !productExpiryOn(db),
+  hideColumnWhen: (db) => !productExpiryOn(db),
+  groupByWhen: (db) => productExpiryOn(db),
+};
+
 export const lotExpiryModels = {
   get product() {
     const base = physicalInventoryModels.product;
-    const hideTime = (r) => !r?.use_expiration_date || !isTrackedGoods(r);
+    // Expiration Dates off: Odoo has none of product_expiry's product fields.
+    const hideTime = (r, db) => !r?.use_expiration_date || !isTrackedGoods(r) || !productExpiryOn(db);
     return {
       ...base,
       fields: {
         ...base.fields,
-        use_expiration_date: { type: 'boolean', label: 'Expiration Date', hideWhen: (r) => !isTrackedGoods(r), help: 'When this box is ticked, you have the possibility to manage the expiration dates of your products.' },
+        use_expiration_date: { type: 'boolean', label: 'Expiration Date', hideWhen: (r, db) => !isTrackedGoods(r) || !productExpiryOn(db), help: 'When this box is ticked, you have the possibility to manage the expiration dates of your products.' },
         expiration_time: { type: 'integer', label: 'Expiration Time', hideWhen: hideTime, help: 'Number of days after receipt after which the goods expire.' },
         use_time: { type: 'integer', label: 'Best Before Time', hideWhen: hideTime, help: 'Number of days before the Expiration Date after which the goods start deteriorating.' },
         removal_time: { type: 'integer', label: 'Removal Time', hideWhen: hideTime, help: 'Number of days before the Expiration Date after which the goods should be removed from stock.' },
@@ -346,10 +368,12 @@ export const lotExpiryModels = {
         ...base.fields,
         ref: { type: 'char', label: 'Internal Reference' },
         note: { type: 'text', label: 'Description' },
-        use_date: { type: 'date', label: 'Best Before Date' },
-        removal_date: { type: 'date', label: 'Removal Date' },
-        alert_date: { type: 'date', label: 'Alert Date' },
-        product_expiry_alert: { type: 'boolean', label: 'Expiration Alert', compute: isExpiredAlert },
+        expiration_date: { ...base.fields.expiration_date, ...expiryOnly },
+        expired: { ...base.fields.expired, ...expiryOnly },
+        use_date: { type: 'date', label: 'Best Before Date', ...expiryOnly },
+        removal_date: { type: 'date', label: 'Removal Date', ...expiryOnly },
+        alert_date: { type: 'date', label: 'Alert Date', ...expiryOnly },
+        product_expiry_alert: { type: 'boolean', label: 'Expiration Alert', compute: isExpiredAlert, ...expiryOnly },
         last_delivery_partner_id: { type: 'many2one', relation: 'res.partner', label: 'Last Delivery Partner', readonly: true, compute: (r, db) => lastDeliveryPartnerId(db, r) },
         delivery_ids: { type: 'many2many', relation: 'stock.picking', label: 'Deliveries', readonly: true, lazy: true, compute: (r, db) => lotDeliveryIds(db, r) },
         delivery_count: { type: 'integer', label: 'Delivery Count', readonly: true, lazy: true, compute: (r, db) => lotDeliveryIds(db, r).length },
@@ -358,6 +382,12 @@ export const lotExpiryModels = {
         const prepared = base.prepareCreate?.(db, vals);
         const nextDb = prepared?.db ?? db;
         const v = prepared?.vals ?? vals ?? {};
+        // Expiration Dates off: lots have no dates (Odoo has no such fields without product_expiry), so a date left on a
+        // transfer line from before the setting was switched off is not kept on the new lot.
+        if (!productExpiryOn(nextDb)) {
+          const { expiration_date: _e, use_date: _u, removal_date: _r, alert_date: _a, ...rest } = v;
+          return { db: nextDb, vals: rest };
+        }
         const product = v.product_id ? read(nextDb, 'product', v.product_id) : null;
         if (!product?.use_expiration_date) return prepared;
         const baseDate = getLotReceiptDate() ?? today();
@@ -377,7 +407,7 @@ export const lotExpiryModels = {
       onchange: (r, key, db, ctx) => {
         const out = { ...base.onchange?.(r, key, db, ctx) };
         const product = r.product_id ? read(db, 'product', r.product_id) : null;
-        if (key === 'expiration_date') {
+        if (key === 'expiration_date' && productExpiryOn(db)) {
           if (!r.expiration_date) return out;
           const prev = ctx?.previous;
           if (prev?.expiration_date) {
@@ -395,7 +425,7 @@ export const lotExpiryModels = {
         }
         if (key === 'product_id') {
           const costPatch = { cost: product?.lot_valuated ? (Number(product.cost) || 0) : 0 };
-          if (!product?.use_expiration_date) return { ...out, ...costPatch };
+          if (!product?.use_expiration_date || !productExpiryOn(db)) return { ...out, ...costPatch };
           if (!r.expiration_date) {
             const exp = addDays(today(), Number(product.expiration_time) || 0);
             return { ...out, ...costPatch, expiration_date: exp, ...computeFromExpiration(product, exp) };
@@ -413,9 +443,10 @@ export const lotExpiryModels = {
       list: base.list.map((key) => (key === 'expired' ? 'product_expiry_alert' : key)),
       filters: [[
         { id: 'in_stock', label: 'In Stock', fn: (r) => r.qty > 0 },
-        { id: 'expiration_alerts', label: 'Expiration Alerts', fn: (r) => Boolean(r.alert_date && dayOf(r.alert_date) <= today()) },
-        { id: 'expired', label: 'Expired', fn: isExpiredAlert },
+        { id: 'expiration_alerts', label: 'Expiration Alerts', fn: (r) => Boolean(r.alert_date && dayOf(r.alert_date) <= today()), hiddenWhen: (db) => !productExpiryOn(db) },
+        { id: 'expired', label: 'Expired', fn: isExpiredAlert, hiddenWhen: (db) => !productExpiryOn(db) },
       ]],
+      listDecoration: (r, db) => (productExpiryOn(db) ? base.listDecoration?.(r, db) ?? null : null),
       form: {
         ...base.form,
         smart: [
@@ -446,7 +477,8 @@ export const lotExpiryModels = {
       ...b,
       run: (db, r, answers, options = {}) => {
         const date = options.date ?? today();
-        const expired = expiredMovedLots(db, r, date);
+        // Odoo asks about expired lots only with product_expiry (stock.picking _check_expired_lots).
+        const expired = productExpiryOn(db) ? expiredMovedLots(db, r, date) : [];
         if (expired.length) {
           const ok = options.confirmExpired !== undefined
             ? options.confirmExpired
