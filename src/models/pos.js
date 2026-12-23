@@ -953,6 +953,8 @@ export const posModels = {
     fields: {
       name: { type: 'char', label: 'Session', readonly: true },
       config_id: { type: 'many2one', relation: 'pos.config', label: 'Point of Sale' },
+      // The configuration's sales journal, fixed when the session opens; posting and pricing read it.
+      journal_id: { type: 'many2one', relation: 'account.journal', label: 'Journal', readonly: true },
       state: { type: 'selection', label: 'Status', tracking: true, options: [['opened', 'In Progress'], ['closed', 'Closed']] },
       start_at: { type: 'date', label: 'Opening Date', readonly: true },
       stop_at: { type: 'date', label: 'Closing Date', readonly: true },

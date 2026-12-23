@@ -1202,7 +1202,7 @@ test('14. Sale-order invoices and manual invoice lines under a fiscal position p
     partner_id: partner.id,
     fiscal_position_id: position.id,
     order_line: [
-      { product_id: product.id, qty: 2, price_unit: 150, account_id: source.id },
+      { product_id: product.id, qty: 2, price_unit: 150 },
     ],
   });
   db = orderRes.db;
