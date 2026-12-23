@@ -29,6 +29,7 @@ import { migrate } from '../src/migrations.js';
 import { createVisitTracker, visitKey, publicAnswer, publicAsk, publicBlogPost, publicBlogSite, publicForumThread, publicVote } from './blog.js';
 import { smtpConfig } from './smtp.js';
 import { hasDeliveryMails, sendDeliveryMails } from './deliveryMail.js';
+import { hasDeliverySms, sendDeliverySms } from './deliverySms.js';
 import { createMailTransport } from './mailTransport.js';
 import { livechatInfo, livechatMessage, livechatPoll, livechatRate, livechatStart } from './livechat.js';
 import { normalizeVendorBillMailInput } from './vendorBillMailAdapter.js';
@@ -331,6 +332,7 @@ const commitDb = (raw, { full = false, actor = 'system', action = 'replace', aud
   db = next;
   revision++;
   if (transfersChanged && hasDeliveryMails(db)) setImmediate(runDeliveryMails);
+  if (transfersChanged && hasDeliverySms(db)) setImmediate(runDeliverySms);
 };
 /** Log an account-administration step (never a password, hash or key) in the same transaction as the step itself. */
 const withAudit = (actor, model, resId, action, changes, step) => {
@@ -1652,6 +1654,21 @@ async function runDeliveryMails() {
   }
 }
 setImmediate(runDeliveryMails);
+// The same for the confirmation text message (Inventory's Text Confirmation), through the SMS gateway.
+let deliverySmsRunning = false;
+async function runDeliverySms() {
+  if (deliverySmsRunning) return;
+  deliverySmsRunning = true;
+  try {
+    const onError = (error) => log('error', 'delivery confirmation SMS failed', { error });
+    do { await sendDeliverySms(ENV, storeFor({ author: 'Scheduler', isAdmin: true }), { onError }); } while (hasDeliverySms(db));
+  } catch (e) {
+    log('error', 'delivery confirmation SMS failed', { error: e });
+  } finally {
+    deliverySmsRunning = false;
+  }
+}
+setImmediate(runDeliverySms);
 runMailJobs();
 setInterval(runMailJobs, MAIL_JOB_INTERVAL_MS).unref();
 

@@ -1,7 +1,7 @@
 // Pure reporting helpers for Moves History (stock.picking lines) and Stock by Location (stock.quant).
 import { getActiveCompany } from '../orm.js';
 import { dayOf, today } from './common.js';
-import { pastRemoval } from './location-strategy.js';
+import { pastRemoval, productExpiryOn } from './location-strategy.js';
 import { heldQty, pickingDisplayState, quantReservationMap } from './picking.js';
 import { categoryPath } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
@@ -224,7 +224,7 @@ function reservedProductIds(db, company) {
 }
 
 function isLotExpired(db, lot, refDate) {
-  if (!lot) return false;
+  if (!lot || !productExpiryOn(db)) return false;
   if (pastRemoval(db, lot, refDate)) return true;
   return Boolean(lot.expiration_date && dayOf(lot.expiration_date) <= dayOf(refDate));
 }
@@ -252,6 +252,7 @@ export function stockByLocation(db, options = {}) {
   }
 
   const rows = [];
+  const expiryOn = productExpiryOn(db);
   for (const q of candidates) {
     const product = products.get(q.product_id);
     const lot = q.lot_id ? lotById.get(q.lot_id) : null;
@@ -271,8 +272,9 @@ export function stockByLocation(db, options = {}) {
       categoryName: categoryOf(product),
       lotId: lot?.id ?? null,
       lotName: lot?.name ?? '',
-      expirationDate: lot?.expiration_date || '',
-      removalDate: lot?.removal_date || '',
+      // Expiration Dates off: lots have no dates to show (Odoo product_expiry adds them).
+      expirationDate: (expiryOn && lot?.expiration_date) || '',
+      removalDate: (expiryOn && lot?.removal_date) || '',
       isExpired: expired,
       quantity: qty,
       reserved,
