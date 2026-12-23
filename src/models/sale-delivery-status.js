@@ -106,6 +106,8 @@ export function extendSaleOrderForDelivery(base) {
     },
     form: {
       ...base.form,
+      // Purchase orders this order raised (buy on order, dropship), as Odoo's Purchase smart button.
+      smart: [...base.form.smart, { label: 'Purchase', model: 'purchase.order', field: 'sale_id', target: 'purchase/rfq', app: 'purchase', when: (r, db) => (db.records['purchase.order'] ?? []).some((p) => r.id != null && p.sale_id === r.id) }],
       groups: [left, insertAfter(right, 'expected_date', ['effective_date', 'delivery_status']), ...rest],
       tabs: [lines, { ...other, fields: [...other.fields, 'warehouse_id'] }, ...tabs],
     },

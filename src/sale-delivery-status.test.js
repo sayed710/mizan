@@ -139,3 +139,14 @@ test('the transfer opens the carrier tracking page, http and https links only', 
     assert.equal(button(write(referenced, 'delivery.carrier', carrier.id, { tracking_url })), undefined, tracking_url);
   }
 });
+
+test('the order counts the purchase orders it raised', () => {
+  const bought = write(seed(), 'product', 4, { route: 'mto_buy', vendor_id: 2 });
+  const made = order(bought, { order_line: [{ product_id: 4, qty: 2, price_unit: 10, tax: 0 }] });
+  const smart = models['sale.order'].form.smart.find((s) => s.label === 'Purchase');
+  const shown = (db) => smart.when(read(db, 'sale.order', made.id), db);
+  assert.equal(shown(made.db), false);
+  const db = run(made.db, 'sale.order', made.id, 'Confirm');
+  assert.equal(shown(db), true);
+  assert.equal(search(db, smart.model).filter((p) => p[smart.field] === made.id).length, 1);
+});
