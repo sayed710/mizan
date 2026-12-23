@@ -187,7 +187,7 @@ function newVariant(db, template, combo, index) {
     taxes_id: taxes('taxes_id', 'tax_id'), supplier_taxes_id: taxes('supplier_taxes_id', 'supplier_tax_id'),
     sale_tax: template.sale_tax ?? null, purchase_tax: template.purchase_tax ?? null,
     name: variantName(template, combo.values), default_code: code, list_price: priceOf(db, template, combo.ids ?? []),
-    cost: template.cost, weight: template.weight, volume: template.volume, qty_available: 0, reorder_min: 0,
+    cost: template.cost, weight: template.weight, ...(template.volume === undefined ? {} : { volume: template.volume }), qty_available: 0, reorder_min: 0,
     variant_of: template.id, variant_values: combo.values, ...(combo.ids ? { variant_value_ids: combo.ids } : {}), variant_synced: true,
   }).db;
 }
@@ -235,8 +235,12 @@ const offer = (template) => JSON.stringify([template.attributes || '', (template
 export function variantsOnWrite(db, after, before, vals) {
   if (!before || after.variant_of || !Object.keys(vals ?? {}).some((k) => TRIGGERS.has(k))) return db;
   const next = withExtraPrices(db, after.id);
-  if (!variantsOf(next, after.id).length) return next;
-  return syncVariants(next, after.id, before, offer(before) !== offer(after));
+  const offered = offer(before) !== offer(after);
+  // The first choice of values makes the variants, as in Odoo. A product with stock of its own waits for Generate
+  // Variants: from then on only its variants are sold and stocked.
+  const first = offered && (after.attribute_line_ids ?? []).some((l) => l.value_ids?.length > 1) && !hasStockHistory(next, after.id);
+  if (!first && !variantsOf(next, after.id).length) return next;
+  return syncVariants(next, after.id, before, offered);
 }
 
 /** Create one product per combination of attribute values; existing variants get what they are missing. */

@@ -200,3 +200,16 @@ test('renaming an attribute value renames its variants, but not a name someone c
   assert.equal(variantsOf(generateVariants(renamed, read(renamed, 'product', id)), id).length, 2);
   assert.equal(read(applyDiff(db, diffDb(db, renamed)), 'product', crimson.id).name, 'Shirt (Crimson)');
 });
+
+test('the first choice of values makes the variants, but not on a product with stock of its own', () => {
+  const color = create(seed(), 'product.attribute', { name: 'Finish' });
+  const matt = create(color.db, 'product.attribute.value', { name: 'Matt', attribute_id: color.id });
+  const gloss = create(matt.db, 'product.attribute.value', { name: 'Gloss', attribute_id: color.id });
+  const offer = (...value_ids) => ({ attribute_line_ids: [{ attribute_id: color.id, value_ids, sequence: 10 }] });
+  const fresh = create(gloss.db, 'product', { name: 'Panel', list_price: 10 });
+  assert.equal(hasVariants(write(fresh.db, 'product', fresh.id, offer(matt.id)), fresh.id), false, 'a single value only describes it');
+  const made = write(fresh.db, 'product', fresh.id, offer(matt.id, gloss.id));
+  assert.deepEqual(variantsOf(made, fresh.id).map((v) => v.name), ['Panel (Matt)', 'Panel (Gloss)']);
+  const stocked = receive(fresh.db, fresh.id, 5, 4);
+  assert.equal(hasVariants(write(stocked.db ?? stocked, 'product', fresh.id, offer(matt.id, gloss.id)), fresh.id), false);
+});
