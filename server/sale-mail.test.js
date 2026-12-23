@@ -58,7 +58,8 @@ test('a quotation goes out with the customer link, the escaped terms and a PDF, 
   const { mail, db } = await send(e.db, e.id);
   assert.equal(mail.to, 'buyer@nile.test');
   assert.match(mail.subject, new RegExp(`Quotation ${order(db, e.id).name} \\(PO-9\\)$`));
-  assert.ok(mail.text.includes('https://erp.test/my/orders/') && mail.text.includes('Net prices <b>only</b>') && mail.text.includes('Total: 100.00'));
+  assert.match(mail.text, /\/my\/orders\/\d+\?access_token=abc/);
+  assert.ok(mail.text.includes('Net prices <b>only</b>') && mail.text.includes('Total: 100.00'));
   assert.ok(mail.html.includes('Nile &lt;Buyer&gt;') && mail.html.includes('Net prices &lt;b&gt;only&lt;/b&gt;'));
   assert.ok(!mail.html.includes('<b>only'));
   assert.equal(mail.attachments[0].content.subarray(0, 4).toString(), '%PDF');
