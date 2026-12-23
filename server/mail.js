@@ -569,7 +569,7 @@ async function sendLotRecall(cfg, db, lot, send, { readable, companies, writeOpt
     let next = db;
     for (const mail of sent) next = postNote(next, 'stock.picking', mail.picking.id, `Product recall email sent to ${mail.to} for lot/serial number ${lot.name}`);
     if (sent.length) next = postNote(next, 'stock.lot', lot.id, `Product recall email sent to ${sent.map((mail) => `${mail.to} (${mail.picking.name})`).join(', ')}`);
-    if (failed.length) next = postNote(next, 'stock.lot', lot.id, `Product recall email not sent to ${failed.map(({ mail }) => `${mail.to} (${mail.picking.name})`).join(', ')}: ${failed[0].error.message}`);
+    if (failed.length) next = postNote(next, 'stock.lot', lot.id, `Product recall email not sent to ${failed.map(({ mail, error }) => `${mail.to} (${mail.picking.name}): ${error.message}`).join('; ')}`);
     return applyDiff(db, diffDb(db, next), writeOptions);
   };
   // The notes are checked before anything goes out, so a sender who may not record them sends nothing.
@@ -590,7 +590,13 @@ async function sendLotRecall(cfg, db, lot, send, { readable, companies, writeOpt
     }
   }
   if (!sent.length) throw failed[0].error;
-  const validated = record(sent, failed);
+  let validated;
+  try {
+    validated = record(sent, failed);
+  } catch (err) {
+    // Some emails are already out: the caller must not offer to send them again.
+    throw Object.assign(new Error(err.message), { delivered: true });
+  }
   const message = failed.length
     ? `Recall email sent for ${sent.length} of ${mails.length} deliveries. Not sent: ${failed.map(({ mail }) => mail.picking.name).join(', ')}`
     : null;

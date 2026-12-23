@@ -107,8 +107,28 @@ test('when the mail server refuses some recall emails, the ones sent are recorde
     `Product recall email sent to sara.h@mail.example (${second.name})`,
     `Product recall email not sent to sales@nilefurniture.example (${first.name}): SMTP 550: mailbox unavailable`,
   ]);
+  // Each refused delivery keeps its own reason.
+  const withThird = create(db, 'stock.picking', { ...second, id: undefined, name: undefined, state: 'ready', move_ids: second.move_ids.map(({ product_id, qty, lot_name }) => ({ product_id, qty, lot_name })), partner_id: 2 });
+  const three = validate(withThird.db, withThird.id);
+  const refuse = { 1: 'SMTP 550: mailbox unavailable', 3: 'SMTP 552: mailbox full' };
+  const reasons = Object.fromEntries(Object.entries(refuse).map(([id, reason]) => [read(three, 'res.partner', Number(id)).email, reason]));
+  const mixed = await sendDocument({}, three, admin, { model: 'stock.lot', id: lot.id, send: payload(three, lot) }, { deliver: async (_cfg, mail) => { if (reasons[mail.to]) throw new Error(reasons[mail.to]); } });
+  assert.equal(notes(mixed.db, 'stock.lot', lot.id)[1], `Product recall email not sent to sales@nilefurniture.example (${first.name}): SMTP 550: mailbox unavailable; sara.h@mail.example (${second.name}): SMTP 552: mailbox full`);
   // When none goes out the error stops the send and nothing is recorded.
   await assert.rejects(sendDocument({}, db, admin, { model: 'stock.lot', id: lot.id, send: payload(db, lot) }, { deliver: async () => { throw new Error('SMTP down'); } }), /SMTP down/);
+});
+
+test('a recall that went out but could not be recorded is reported as delivered', async () => {
+  const { db, lot } = deliveredLot();
+  const good = payload(db, lot);
+  // The notes are accepted before the send and refused after it.
+  let sent = 0;
+  const writeOptions = { get allowed() { if (sent) throw new Error('No access to stock.lot'); return undefined; } };
+  await assert.rejects(
+    sendDocument({}, db, admin, { model: 'stock.lot', id: lot.id, send: good }, { writeOptions, deliver: async () => { sent += 1; } }),
+    (err) => err.delivered === true && /No access to stock\.lot/.test(err.message),
+  );
+  assert.equal(sent, 2);
 });
 
 /** Minimal SMTP server accepting every message. */
