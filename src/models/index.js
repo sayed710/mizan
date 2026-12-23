@@ -132,6 +132,7 @@ import { pickingTypeModels } from './picking-type.js';
 import { productionWarehouseModels } from './production-warehouse.js';
 import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
+import { extendSaleOrderControl } from './sale-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
 import { movesAnalysisModels } from './moves-analysis.js';
 import { purchaseVendorModels } from './purchaseVendor.js';
@@ -191,6 +192,9 @@ MODEL_MODULES.pickingCorrectionModels = {
   get 'stock.picking'() { return extendPickingForValueAdjustment(extendPickingForCorrectDone(extendPickingForCorrections(MODEL_MODULES.pickingExtensionModels['stock.picking']))); },
   get 'sale.order'() { return extendSaleOrderForDeadlines(quotePlusModels['sale.order']); },
   get 'purchase.order'() { return extendPurchaseOrderForDeadlines(purchaseAccountingModels['purchase.order']); },
+};
+MODEL_MODULES.saleOrderControlModels = {
+  get 'sale.order'() { return extendSaleOrderControl(MODEL_MODULES.pickingCorrectionModels['sale.order']); },
 };
 MODEL_MODULES.productQuantityModels = {
   get product() { return extendProductForLotProperties(extendProductForReplenish(productQuantityModels.product)); },

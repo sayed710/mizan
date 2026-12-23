@@ -2577,6 +2577,8 @@ const ar = {
   'Only a confirmed purchase order can be locked, when the company locks confirmed orders.': 'يمكن قفل أمر الشراء المؤكد فقط، وعندما تقفل الشركة الأوامر المؤكدة.',
   'Confirm this order with its Confirm Order button: its goods have no receipt.': 'أكّد هذا الأمر بزر تأكيد الأمر: لا يوجد إذن استلام لبضائعه.',
   'Cancel this order with its Cancel button: it still has open transfers.': 'ألغِ هذا الأمر بزر إلغاء: ما زالت له تحويلات مفتوحة.',
+  'This status change is not allowed for a sales order': 'لا يُسمح بتغيير حالة أمر البيع بهذا الشكل',
+  'Confirm this order with its Confirm button: its goods have no delivery.': 'أكّد هذا الأمر بزر تأكيد: لا يوجد إذن تسليم لبضائعه.',
   'Return the received goods before cancelling the order': 'أرجِع البضاعة المستلمة قبل إلغاء الأمر',
   'A transfer keeps the purchase order, its operation type and the transfer it was created from': 'يحتفظ التحويل بأمر الشراء ونوع العملية والتحويل الذي أُنشئ منه',
   'Add to Purchase Order': 'إضافة إلى أمر شراء',
