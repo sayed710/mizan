@@ -141,6 +141,18 @@ export const qtyToInvoice = (db, line, order = null) => {
   }
   return invoiceableQty(db, line) - (Number(line.qty_invoiced) || 0);
 };
+/** What a sales invoice takes from its order's header (Odoo sale.order _prepare_invoice). */
+function orderInvoiceValues(db, order) {
+  // The order keeps its salesperson as a name; the invoice links the employee.
+  const salesperson = (db.records['hr.employee'] ?? []).find((e) => e.name === order.user && (e.company_id ?? 1) === (order.company_id ?? 1));
+  return {
+    ref: order.client_order_ref || order.name,
+    // Without terms of its own the order leaves the company's default on the invoice.
+    ...(order.note ? { narration: order.note } : {}),
+    ...(salesperson ? { invoice_user_id: salesperson.id } : {}),
+  };
+}
+
 /** Invoice/bill what is not invoiced yet (ordered quantities) and return where to go. */
 export function invoiceFrom(db, order, moveType, originField, options = {}) {
   const companyId = order.company_id ?? 1;
@@ -184,6 +196,7 @@ export function invoiceFrom(db, order, moveType, originField, options = {}) {
       // No payment term: due on the invoice date (Odoo account.move).
       : { invoice_date: today(), invoice_date_due: term ? dueDate(term, today()) : today() }),
     invoice_origin: order.name,
+    ...(moveType === 'out_invoice' ? orderInvoiceValues(db, order) : {}),
     fiscal_position_id: order.fiscal_position_id ?? null,
     ...(order.incoterm_id ? { incoterm_id: order.incoterm_id } : {}),
     incoterm_location: order.incoterm_location ?? null,

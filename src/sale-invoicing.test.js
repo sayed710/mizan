@@ -143,3 +143,17 @@ test('W8: with a backorder open the order still has nothing to invoice', () => {
   db = press(db, 'sale.order', order.id, 'Create Invoice');
   assert.equal(statusOf(db, order.id), 'no');
 });
+
+test('M3: terms, customer reference and salesperson pass from the order to its invoice', () => {
+  const db0 = seed();
+  const employee = db0.records['hr.employee'].find((e) => (e.company_id ?? 1) === 1);
+  const order = confirmed(db0, [chair], { note: 'Net on receipt', client_order_ref: 'PO-77', user: employee.name });
+  let db = press(order.db, 'sale.order', order.id, 'Create Invoice');
+  const invoice = lastInvoice(db, order.id);
+  assert.equal(invoice.narration, 'Net on receipt');
+  assert.equal(invoice.ref, 'PO-77');
+  assert.equal(invoice.invoice_user_id, employee.id);
+  const plain = confirmed(seed(), [chair]);
+  db = press(plain.db, 'sale.order', plain.id, 'Create Invoice');
+  assert.equal(lastInvoice(db, plain.id).ref, read(db, 'sale.order', plain.id).name);
+});
