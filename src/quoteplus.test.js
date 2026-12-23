@@ -1,7 +1,7 @@
 import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search, write } from './orm.js';
+import { create, read, search, setActiveCompany, write } from './orm.js';
 import { seed } from './seed.js';
 import { duplicateValues } from './duplicate.js';
 import { accountingCompany, assertEntryCompany } from './test-support/accounting-company.js';
@@ -312,4 +312,17 @@ test('a template keeps the order pricelist, full prepayment matches the total an
   const paid = payQuote(own.db, own.id, 100, { journal: code });
   const payment = search(paid, 'account.payment').find((p) => p.sale_id === own.id);
   assert.equal(read(paid, 'account.journal', payment.journal_id).company_id, branch.id);
+});
+
+test('a template without a company is offered in every company, a set one only in its own', () => {
+  const branch = accountingCompany(seed());
+  const shared = create(branch.db, 'sale.order.template', { name: 'Everywhere', company_id: null });
+  const own = create(shared.db, 'sale.order.template', { name: 'Branch only', company_id: branch.id });
+  const names = () => search(own.db, 'sale.order.template').map((t) => t.name).filter((n) => ['Everywhere', 'Branch only'].includes(n)).sort();
+  try {
+    setActiveCompany(branch.id);
+    assert.deepEqual(names(), ['Branch only', 'Everywhere']);
+    setActiveCompany(1);
+    assert.deepEqual(names(), ['Everywhere']);
+  } finally { setActiveCompany(null); }
 });
