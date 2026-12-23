@@ -1,7 +1,7 @@
 import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search } from './orm.js';
+import { create, read, search, unlink } from './orm.js';
 import { models, modelsForApps, readOnlyForApps, writableModelsForApps } from './models/index.js';
 import { seed } from './seed.js';
 import { applyDiff, diffDb } from './sync.js';
@@ -34,4 +34,13 @@ test('W5: a client cannot reopen, confirm or cancel an order by writing its stat
   const saved = applyDiff(quoted.db, diffDb(quoted.db, press(quoted.db, quoted.id, 'Confirm')), { author: 'boss', isAdmin: true });
   assert.equal(read(saved, 'sale.order', quoted.id).state, 'sale');
   assert.equal(search(saved, 'stock.picking').filter((p) => p.sale_id === quoted.id).length, 1);
+});
+
+test('W11: only draft or cancelled orders are deleted', () => {
+  const sold = confirmedOrder();
+  assert.throws(() => unlink(sold.db, 'sale.order', [sold.id]), /first cancel it/);
+  const gone = { ...sold.db, records: { ...sold.db.records, 'sale.order': sold.db.records['sale.order'].filter((o) => o.id !== sold.id), 'stock.picking': sold.db.records['stock.picking'].filter((p) => p.sale_id !== sold.id) } };
+  assert.throws(() => sync(sold.db, gone, { author: 'boss', isAdmin: true }), /first cancel it/);
+  const quoted = order(seed());
+  assert.ok(!read(sync(quoted.db, unlink(quoted.db, 'sale.order', [quoted.id])), 'sale.order', quoted.id));
 });

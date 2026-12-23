@@ -2579,6 +2579,7 @@ const ar = {
   'Cancel this order with its Cancel button: it still has open transfers.': 'ألغِ هذا الأمر بزر إلغاء: ما زالت له تحويلات مفتوحة.',
   'This status change is not allowed for a sales order': 'لا يُسمح بتغيير حالة أمر البيع بهذا الشكل',
   'Confirm this order with its Confirm button: its goods have no delivery.': 'أكّد هذا الأمر بزر تأكيد: لا يوجد إذن تسليم لبضائعه.',
+  'You can not delete a sent quotation or a confirmed sales order. You must first cancel it.': 'لا يمكنك حذف عرض سعر مُرسَل أو أمر بيع مؤكد. يجب إلغاؤه أولاً.',
   'Return the received goods before cancelling the order': 'أرجِع البضاعة المستلمة قبل إلغاء الأمر',
   'A transfer keeps the purchase order, its operation type and the transfer it was created from': 'يحتفظ التحويل بأمر الشراء ونوع العملية والتحويل الذي أُنشئ منه',
   'Add to Purchase Order': 'إضافة إلى أمر شراء',

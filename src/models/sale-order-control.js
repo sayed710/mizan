@@ -9,6 +9,7 @@ const NEXT = { draft: ['sent', 'sale', 'cancel'], sent: ['draft', 'sale', 'cance
 
 const TRANSITION_ERROR = 'This status change is not allowed for a sales order';
 const NO_DELIVERY_ERROR = 'Confirm this order with its Confirm button: its goods have no delivery.';
+const DELETE_ERROR = 'You can not delete a sent quotation or a confirmed sales order. You must first cancel it.';
 
 /**
  * Whether goods still to be delivered have no new delivery or dropship order covering them: what Confirm makes in the
@@ -50,5 +51,7 @@ export function extendSaleOrderControl(base) {
   return {
     ...base,
     guard: (db, before, r, ctx, vals) => base.guard?.(db, before, r, ctx, vals) ?? (ctx ? transitionError(db, before, r, ctx) : null),
+    // Odoo _unlink_except_draft_or_cancel.
+    protectDelete: (db, r, ...rest) => base.protectDelete?.(db, r, ...rest) ?? (['draft', 'cancel'].includes(r.state ?? 'draft') ? null : DELETE_ERROR),
   };
 }
