@@ -152,6 +152,7 @@ const patterns = {
   'Not enough {1} of {2} in stock': 'المخزون من {1} من {2} غير كافٍ',
   'Loyalty program #{1} not found': 'برنامج الولاء رقم {1} غير موجود',
   'Coupon code {1} already exists': 'رمز القسيمة {1} موجود بالفعل',
+  '{1} - On products with the following taxes: {2}': '{1} - على المنتجات الخاضعة للضرائب التالية: {2}',
   'Account {1} must be an active expense for customs VAT of non-registered importers; change or free that code before installing the UAE package.': 'الحساب {1} يجب أن يكون حساب مصروفات نشطًا لضريبة الجمارك على المستوردين غير المسجلين؛ غيّر هذا الكود أو حرره قبل تثبيت باقة الإمارات.',
   'Account {1} must be an active current asset for recoverable reverse-charge VAT; change or free that code before installing the UAE package.': 'الحساب {1} يجب أن يكون أصلًا متداولًا نشطًا لضريبة القيمة المضافة القابلة للاسترداد (الاحتساب العكسي)؛ غيّر هذا الكود أو حرره قبل تثبيت باقة الإمارات.',
   'Tax "{1}" ({2}) already exists with a different setup; rename it before installing the UAE package.': 'الضريبة "{1}" ({2}) موجودة بإعداد مختلف؛ غيّر اسمها قبل تثبيت باقة الإمارات.',

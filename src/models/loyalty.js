@@ -1,6 +1,7 @@
 import { create, read, write } from '../orm.js';
 import { amounts, today } from './common.js';
-import { round } from '../money.js';
+import { computeLineTaxes, isSectionOrNote, replaceTaxSnapshot, resolveLineTaxes, taxRowsFactor, taxSnapshot } from './taxes.js';
+import { findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
 
 const numeric = (value) => Number(value) || 0;
 const linesOf = (order, lines) => lines ?? order?.order_line ?? order?.lines ?? [];
@@ -8,6 +9,55 @@ const dateOf = (value) => value instanceof Date ? value.toISOString().slice(0, 1
 const randomCode = () => globalThis.crypto.randomUUID().slice(0, 12).toUpperCase();
 const cardsOf = (db) => db.records['loyalty.card'] ?? [];
 const programsOf = (db) => db.records['loyalty.program'] ?? [];
+const orderCurrency = (db, order) => (db.records['res.currency'] ?? []).find((c) => c.id === order?.currency_id) ?? findCompanyCurrencyRecord(db, order?.company_id ?? 1);
+/** The marker every reward line carries (program fixtures without an id are not stored programs). */
+const rewardLine = (program, line) => (program?.id != null ? { ...line, is_reward: true, program_id: program.id } : line);
+const giftLine = (program, amount) => rewardLine(program, { product_id: null, name: 'Discount: Gift Card', qty: 1, price_unit: -amount, discount: 0, tax: 0 });
+
+/** The tax snapshot of a discount line: the discounted line's, without its fixed taxes. */
+const TAX_KEYS = /^(tax(_|$)|group_tax_id$|invoice_legal_notes$|(invoice|refund)_repartition_line_ids$)/;
+function discountTaxes(line, specs, kept) {
+  if (kept.length === specs.length) return { tax: 0, ...Object.fromEntries(Object.entries(line).filter(([key]) => TAX_KEYS.test(key))) };
+  const one = kept.length === 1 ? kept[0] : null;
+  return replaceTaxSnapshot({ ...taxSnapshot(null), ...one, tax_ids: kept.map((t) => t.tax_id).filter((id) => id != null), ...(one ? {} : { tax_breakdown: kept }) });
+}
+
+/**
+ * Discount lines for `lines`, one per combination of taxes and carrying those taxes: `percent` of the lines, or a fixed
+ * tax-included `amount` shared out in proportion (never more than the lines are worth). Fixed taxes are not discounted.
+ */
+export function discountLines(lines = [], { percent = null, amount = null, name = 'Discount', currency = null } = {}) {
+  const groups = new Map();
+  let total = 0;
+  for (const line of lines) {
+    if (isSectionOrNote(line)) continue;
+    const { untaxed, taxes } = computeLineTaxes(line);
+    const specs = resolveLineTaxes(line);
+    const kept = specs.filter((t) => t.tax_type !== 'fixed');
+    // `price` is in price_unit terms (included taxes inside), `total` is what the customer pays.
+    let price = untaxed;
+    total += untaxed;
+    for (const tax of taxes.filter((t) => t.tax_type !== 'fixed')) {
+      const value = tax.amount * taxRowsFactor(tax);
+      total += value;
+      if (tax.tax_include) price += value;
+    }
+    const key = JSON.stringify(kept.map((t) => [t.tax_id, t.tax, t.tax_type, t.tax_include, t.tax_name]));
+    const group = groups.get(key) ?? { price: 0, snapshot: discountTaxes(line, specs, kept), names: kept.map((t) => t.tax_name).filter(Boolean) };
+    groups.set(key, { ...group, price: group.price + price });
+  }
+  if (!(total > 0)) return [];
+  const factor = Math.min(1, Math.max(0, percent != null ? numeric(percent) / 100 : numeric(amount) / total));
+  const used = [...groups.values()].filter((group) => roundCurrency(group.price * factor, currency));
+  return used.map((group) => ({
+    product_id: null,
+    name: used.length > 1 && group.names.length ? `${name} - On products with the following taxes: ${group.names.join(', ')}` : name,
+    qty: 1,
+    price_unit: -round(group.price * factor, 6),
+    discount: 0,
+    ...group.snapshot,
+  }));
+}
 
 function matchingLines(lines, rule) {
   // Reward lines (no product) never count toward a rule.
@@ -96,34 +146,32 @@ export function applicablePrograms(db, order, { lines, code, date, channel = 'sa
 }
 
 /** Compute accounting lines for a discount or free-product reward. */
-export function computeRewardLines(db, program, reward, lines = []) {
+export function computeRewardLines(db, program, reward, lines = [], currency = null) {
   if (!reward) return [];
   if (reward.reward_type === 'discount') {
-    const total = Math.max(0, amounts(lines).total);
-    const mode = reward.discount_mode ?? 'percent';
-    let basis = total;
+    // Delivery is not discounted (Odoo).
+    const goods = lines.filter((line) => !line.is_delivery);
+    const total = Math.max(0, amounts(goods, currency).total);
+    let target = goods;
     if (reward.discount_applicability === 'cheapest') {
       // One unit of the product with the lowest unit price.
-      const units = lines
+      const units = goods
         .filter((line) => line.product_id != null && numeric(line.qty) > 0)
-        .map((line) => Math.max(0, amounts([{ ...line, qty: 1 }]).total))
-        .filter((amount) => amount > 0)
-        .sort((a, b) => a - b);
-      basis = units[0] ?? 0;
+        .map((line) => ({ ...line, qty: 1 }))
+        .filter((line) => amounts([line], currency).total > 0)
+        .sort((a, b) => amounts([a], currency).total - amounts([b], currency).total);
+      target = units.slice(0, 1);
     } else if (reward.discount_applicability === 'specific') {
-      basis = Math.max(0, amounts(lines.filter((line) => line.product_id === reward.discount_product_id)).total);
+      target = goods.filter((line) => line.product_id === reward.discount_product_id);
     }
-    const rawDiscount = mode === 'percent' ? basis * numeric(reward.discount) / 100 : numeric(reward.discount);
-    const discount = round(Math.min(total, basis, Math.max(0, rawDiscount)));
-    if (!discount) return [];
-    return [{
-      product_id: null,
-      name: `Discount: ${reward.description || program?.name || 'Reward'}`,
-      qty: 1,
-      price_unit: -discount,
-      discount: 0,
-      tax: 0,
-    }];
+    const basis = Math.max(0, amounts(target, currency).total);
+    const percent = (reward.discount_mode ?? 'percent') === 'percent' ? numeric(reward.discount) : null;
+    const raw = percent != null ? basis * percent / 100 : numeric(reward.discount);
+    if (!(total > 0 && basis > 0 && raw > 0)) return [];
+    // A discount never takes the order below zero.
+    const value = raw > total ? { amount: total } : percent != null ? { percent } : { amount: Math.min(raw, basis) };
+    return discountLines(target, { ...value, name: `Discount: ${reward.description || program?.name || 'Reward'}`, currency })
+      .map((line) => rewardLine(program, line));
   }
 
   if (reward.reward_type !== 'product' || reward.reward_product_id == null) return [];
@@ -139,14 +187,14 @@ export function computeRewardLines(db, program, reward, lines = []) {
     qty = Math.max(...freeUnits, 0);
   }
   if (qty <= 0) return [];
-  return [{
+  return [rewardLine(program, {
     product_id: reward.reward_product_id,
     name: reward.description || read(db, 'product', reward.reward_product_id)?.name || 'Free Product',
     qty,
     price_unit: 0,
     discount: 0,
     tax: 0,
-  }];
+  })];
 }
 
 function assertProgramForOrder(db, program, order, orderLines, { channel, date, code }) {
@@ -172,7 +220,7 @@ export function applyCode(db, order, code, { channel = 'sale', date = today() } 
     if (!assertProgramForOrder(db, program, order, orderLines, { channel, date, code: value })) {
       throw new Error('This promotion code is not valid for this order');
     }
-    const added = (program.reward_ids ?? []).flatMap((reward) => computeRewardLines(db, program, reward, orderLines));
+    const added = (program.reward_ids ?? []).flatMap((reward) => computeRewardLines(db, program, reward, orderLines, orderCurrency(db, order)));
     return { lines: [...orderLines, ...added], programId: program.id, pointsSpent: 0 };
   }
 
@@ -191,8 +239,7 @@ export function applyCode(db, order, code, { channel = 'sale', date = today() } 
 
   if (linkedProgram.program_type === 'gift_card') {
     const amount = round(Math.min(Math.max(0, amounts(orderLines).total), Math.max(0, numeric(card.points))));
-    const giftLine = amount ? [{ product_id: null, name: 'Discount: Gift Card', qty: 1, price_unit: -amount, discount: 0, tax: 0 }] : [];
-    return { lines: [...orderLines, ...giftLine], card, programId: linkedProgram.id, pointsSpent: amount };
+    return { lines: [...orderLines, ...(amount ? [giftLine(linkedProgram, amount)] : [])], card, programId: linkedProgram.id, pointsSpent: amount };
   }
 
   if (!programRulesMatch(linkedProgram, orderLines)) throw new Error('This code does not meet the order requirements');
@@ -202,7 +249,7 @@ export function applyCode(db, order, code, { channel = 'sale', date = today() } 
   }
   // ponytail: one reward per code, the richest the card can afford; a reward picker would let the cashier choose.
   const reward = affordable.toSorted((a, b) => numeric(b.required_points) - numeric(a.required_points))[0];
-  const added = computeRewardLines(db, linkedProgram, reward, orderLines);
+  const added = computeRewardLines(db, linkedProgram, reward, orderLines, orderCurrency(db, order));
   return { lines: [...orderLines, ...added], card, programId: linkedProgram.id, pointsSpent: numeric(reward?.required_points) };
 }
 
