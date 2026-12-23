@@ -317,7 +317,7 @@ test('migration 117 moves product and category routes to route_ids, once', () =>
     product: db.records.product.map((p) => { const { route_ids: _ids, ...rest } = p; return p.id === 4 ? { ...rest, route: 'mto_buy', route_id: custom.id } : p.id === 5 ? { ...rest, route: 'stock' } : rest; }),
     'product.category': db.records['product.category'].map((c, i) => { const { route_ids: _ids, ...rest } = c; return i === 0 ? { ...rest, route_id: custom.id } : rest; }) } };
   const migrated = migrate(legacy);
-  assert.equal(migrated.schema_version, 119);
+  assert.equal(migrated.schema_version, 120);
   assert.deepEqual(read(migrated, 'product', 4).route_ids, [custom.id, mto, buy]);
   assert.deepEqual(read(migrated, 'product', 5).route_ids, []);
   assert.equal(read(migrated, 'stock.route', mto).active, true);

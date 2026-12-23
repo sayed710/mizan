@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { create, read, search, write } from './orm.js';
+import { create, read, search, setActiveCompany, write } from './orm.js';
+import { visibleTo } from './company-visibility.js';
+import { MIGRATIONS } from './migrations.js';
 import { models } from './models/index.js';
 import { orderWeight, shippingPrice } from './models/logistics.js';
 import { applyDiff, diffDb } from './sync.js';
@@ -225,4 +227,20 @@ test('the website ships with the carrier product and hides carriers of other com
   const other = create(db, 'res.company', { name: 'Other' });
   const foreign = write(other.db, 'delivery.carrier', standard.id, { company_id: other.id });
   assert.ok(!websiteCarriers(foreign).some((c) => c.id === standard.id));
+});
+
+test('a delivery method is shared until it has a company; migration 120 clears the one old versions stamped', () => {
+  const up = MIGRATIONS.find((m) => m.version === 120).up;
+  const done = up({ records: { 'delivery.carrier': [{ id: 1, name: 'A', company_id: 1 }, { id: 2, name: 'B' }] } });
+  assert.ok(done.records['delivery.carrier'].every((c) => !('company_id' in c)));
+  assert.equal(up(done), done);
+
+  const branch = create(seed(), 'res.company', { name: 'Branch' });
+  const own = create(branch.db, 'delivery.carrier', { name: 'Branch Courier', delivery_type: 'fixed', fixed_price: 5, company_id: branch.id });
+  assert.ok(visibleTo(new Set([1]), 'delivery.carrier', carrier(own.db, 'Standard Delivery')));
+  assert.ok(!visibleTo(new Set([1]), 'delivery.carrier', carrier(own.db, 'Branch Courier')));
+  try {
+    setActiveCompany(1);
+    assert.ok(carrier(own.db, 'Standard Delivery') && !carrier(own.db, 'Branch Courier'));
+  } finally { setActiveCompany(null); }
 });

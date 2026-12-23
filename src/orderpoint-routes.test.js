@@ -43,7 +43,7 @@ test('migration 118 turns the old route selection into stock.route routes, once'
     { id: 5, name: 'OP/5', product_id: 1, warehouse_id: mainWh(db).id, location_id: mainWh(db).lot_stock_id, product_min_qty: 1, product_max_qty: 2, route_id: null, resupply_route_id: null, company_id: 1 },
   ] } };
   const migrated = migrate(legacy);
-  assert.equal(migrated.schema_version, 119);
+  assert.equal(migrated.schema_version, 120);
   assert.deepEqual(migrated.records[OP].map((op) => op.route_id), [companyRouteId(db, 'buy'), companyRouteId(db, 'manufacture'), route.id, null, null]);
   assert.ok(migrated.records[OP].every((op) => !('resupply_route_id' in op)));
   assert.equal(MIGRATIONS.find((m) => m.version === 118).up(migrated), migrated, 'running it again changes nothing');
