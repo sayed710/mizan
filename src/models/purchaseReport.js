@@ -25,7 +25,7 @@ export function daysBetween(to, from) {
 }
 
 /** Units of the product's reference unit per unit of the line's unit (Odoo's COALESCE factor ratio: 1 when unknown). */
-function uomRatio(db, lineUomId, refUomId) {
+export function uomRatio(db, lineUomId, refUomId) {
   if (!lineUomId || !refUomId || lineUomId === refUomId) return 1;
   const from = read(db, 'uom.uom', lineUomId);
   const to = read(db, 'uom.uom', refUomId);
@@ -55,7 +55,7 @@ function companyCurrencyOrNull(db, companyId) {
  * rate, so totals never add unlike currencies. Returns the currency amounts are reported in and, per company
  * currency, the factor to apply (null when no rate is available: the amounts are then unavailable).
  */
-function consolidation(db) {
+export function consolidation(db) {
   const current = db.settings?.current_company_id ?? 1;
   const allowed = db.settings?.allowed_company_ids ?? [current];
   const target = companyCurrencyOrNull(db, current);

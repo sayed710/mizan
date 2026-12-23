@@ -133,6 +133,7 @@ import { productionWarehouseModels } from './production-warehouse.js';
 import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
+import { saleReportModels } from './saleReport.js';
 import { movesAnalysisModels } from './moves-analysis.js';
 import { purchaseVendorModels } from './purchaseVendor.js';
 import { printLabelsButton, printLabelsListAction } from './labels.js';
@@ -160,6 +161,7 @@ MODEL_MODULES.countryModels = countryModels;
 MODEL_MODULES.purchaseReceiptModels = purchaseReceiptModels;
 MODEL_MODULES.purchaseOrderControlModels = purchaseOrderControlModels;
 MODEL_MODULES.purchaseReportModels = purchaseReportModels;
+MODEL_MODULES.saleReportModels = saleReportModels;
 MODEL_MODULES.movesAnalysisModels = movesAnalysisModels;
 MODEL_MODULES.purchaseVendorModels = purchaseVendorModels;
 MODEL_MODULES.purchaseOrderLineModels = purchaseOrderLineModels;
@@ -347,7 +349,12 @@ const allApps = [
       { label: 'Products', children: [products, { key: 'pricelists', label: 'Pricelists', model: 'product.pricelist' }, { key: 'quote-templates', label: 'Quotation Templates', model: 'sale.order.template' }, { key: 'loyalty', label: 'Discount & Loyalty', model: 'loyalty.program' }, { key: 'cards', label: 'Coupons & Cards', model: 'loyalty.card' }] },
       { key: 'marketplaces', label: 'Marketplaces', model: 'marketplace.connector' },
       { label: 'Configuration', children: [{ key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'combo-choices', label: 'Combo Choices', model: 'product.combo' }] },
-      { key: 'report', label: 'Reporting', model: 'sale.order', view: 'graph' },
+      { label: 'Reporting', children: [
+        { key: 'report', label: 'Sales', model: 'sale.report', domain: (r) => r.state !== 'cancel' },
+        { key: 'report-salespersons', label: 'Salespersons', model: 'sale.report', domain: (r) => r.state !== 'cancel', groupBy: ['user'] },
+        { key: 'report-products', label: 'Products', model: 'sale.report', domain: (r) => r.state !== 'cancel', groupBy: ['product_id'] },
+        { key: 'report-customers', label: 'Customers', model: 'sale.report', domain: (r) => r.state !== 'cancel', groupBy: ['partner_id'] },
+      ] },
     ],
   },
   {
