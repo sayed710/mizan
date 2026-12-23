@@ -749,7 +749,7 @@ export const salesModels = {
         newLine: () => ({ product_id: null, qty: 1, quantity: null, lot_name: '', location_dest_id: null }),
       },
     },
-    defaults: (id) => ({ name: `WH/${pad(id)}`, picking_type: 'outgoing', scheduled_date: today(), state: 'draft', move_ids: [] }),
+    defaults: () => ({ picking_type: 'outgoing', scheduled_date: today(), state: 'draft', move_ids: [] }),
     prepareCreate: (db, vals) => ({ db, vals: completedWithDoneQuantity(vals, null) }),
     finalizeWrite: (db, vals, before) => completedWithDoneQuantity(withPolicyState(db, withHoldsInDemand(vals), before), before),
     protectDelete: (db, r) => {

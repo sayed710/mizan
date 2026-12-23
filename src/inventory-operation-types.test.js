@@ -9,6 +9,8 @@ import { pickingTypeOf, WAREHOUSE_TYPES } from './models/picking-type.js';
 import { returnPicking } from './models/picking.js';
 import { applyDiff, diffDb } from './sync.js';
 import { addDays, today } from './models/common.js';
+import { newDefaults } from './views/formDefaults.js';
+import { saveFormRecord } from './views/formSave.js';
 
 const button = (model, label) => models[model].form.buttons.find((b) => b.label === label);
 const run = (db, model, id, label, ...rest) => button(model, label).run(db, read(db, model, id), ...rest);
@@ -212,4 +214,15 @@ test('sync replay: the server accepts warehouse operation types and typed transf
   assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: false }), /does not match/);
   const done = validate(db, synced.id);
   assert.equal(transfers(applyDiff(db, diffDb(db, done), { isAdmin: false }), 'Synced')[0].state, 'done');
+});
+
+test('a transfer entered on the form takes the next number of its operation type', () => {
+  let db = configured();
+  for (const [field, picking_type, prefix] of [['in_type_id', 'incoming', 'WH/IN/'], ['int_type_id', 'internal', 'WH/INT/']]) {
+    const before = search(db, 'stock.picking', { includeArchived: true }).filter((p) => p.name.startsWith(prefix)).map((p) => Number(p.name.slice(prefix.length)));
+    const form = newDefaults(db, 'stock.picking', { defaults: { picking_type } }, new URLSearchParams(), null);
+    const saved = saveFormRecord(db, 'stock.picking', null, { ...form, picking_type_id: wh(db)[field], move_ids: line(1) });
+    db = saved.db;
+    assert.equal(read(db, 'stock.picking', saved.id).name, `${prefix}${String(Math.max(0, ...before) + 1).padStart(5, '0')}`);
+  }
 });
