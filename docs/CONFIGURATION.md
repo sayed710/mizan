@@ -10,7 +10,7 @@ The server reads these environment variables. The list lives in `server/config.j
 | `MIZAN_ADMIN_PASSWORD` | password |  | Password of the `admin` user created on first start, at least 8 characters (otherwise a random one is generated). |
 | `MIZAN_SECURE_COOKIE` | flag |  | Session cookies get `Secure`: on by default when `NODE_ENV=production`; `0` for plain-HTTP LAN use, `1` to force. |
 | `MIZAN_TRUST_PROXY` | flag |  | `1` behind a reverse proxy: the client IP is read from `X-Forwarded-For`. |
-| `MIZAN_PUBLIC_URL` | url |  | Public origin of the site (links in emails, sitemap, Twilio signatures). |
+| `MIZAN_PUBLIC_URL` | url |  | Public origin of the site (links in emails, sitemap, Twilio signatures). Quotation and order emails include the customer's online link, which carries its access token, only when this is set. |
 | `MIZAN_LOG_REQUESTS` | flag | `1` | `0` turns off the per-request JSON access log. |
 | `MIZAN_DEMO_PAYMENTS` | flag |  | `1` lets the shop confirm orders without a payment (ignored in production). |
 | `MIZAN_SMTP_HOST` | text |  | SMTP server; email is sent only when set. |

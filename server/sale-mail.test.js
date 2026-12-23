@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { request } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +12,7 @@ import { models } from '../src/models/index.js';
 import { create, read, write } from '../src/orm.js';
 import { seed } from '../src/seed.js';
 import { applyDiff, diffDb } from '../src/sync.js';
-import { signQuote } from '../src/models/quoteplus.js';
+import { payQuote, signQuote } from '../src/models/quoteplus.js';
 import { sendDocument } from './mail.js';
 import { orderPdfSpec, saleMailEvents, sendSaleMails } from './saleMail.js';
 import { startServer } from './test-server.js';
@@ -141,6 +142,45 @@ test('a failing mail server leaves a note on the order instead of throwing', asy
   assert.ok(notes(store.get(), e.id).includes('The confirmation email could not be sent.'));
 });
 
+test('a back office prepayment confirms the order to the customer', async () => {
+  const e = env({ require_payment: true, prepayment_percent: 50 });
+  const out = await saved(e.db, payQuote(e.db, e.id, 50));
+  assert.equal(order(out.db, e.id).state, 'sale');
+  assert.equal(order(out.db, e.id).payment_state, undefined);
+  assert.equal(out.sent.length, 1);
+});
+
+test('a note that fails neither relabels a delivered email nor stops the other orders', async () => {
+  const e = env({ confirmation: 'Hi.' });
+  const other = create(e.db, 'sale.order', { ...order(e.db, e.id), id: undefined, name: undefined });
+  const confirmed = press(press(other.db, e.id, 'Confirm'), other.id, 'Confirm');
+  const events = saleMailEvents(other.db, confirmed).map((x) => ({ ...x, signed: true }));
+  const sent = [];
+  const errors = [];
+  const attempted = [];
+  const store = { get: () => confirmed, commit: (next) => { attempted.push(next.messages.at(-1).body); throw new Error('disk full'); } };
+  await sendSaleMails(cfg, store, events, { send: async (_cfg, mail) => { sent.push(mail); }, onError: (x) => errors.push(x.message) });
+  assert.equal(sent.length, 2);
+  assert.equal(errors.length, 4);
+  assert.ok(!attempted.includes('The confirmation email could not be sent.'), attempted.join(' | '));
+});
+
+test('an order cancelled before the send, or while its PDF is made, gets no confirmation', async () => {
+  const e = env({ confirmation: 'Hi.' });
+  const confirmed = press(e.db, e.id, 'Confirm');
+  const events = saleMailEvents(e.db, confirmed);
+  const sent = [];
+  const options = { send: async (_cfg, mail) => { sent.push(mail); } };
+  await sendSaleMails(cfg, storeOf(press(confirmed, e.id, 'Cancel')), events, options);
+  const store = storeOf(confirmed);
+  const running = sendSaleMails(cfg, store, events, options);
+  store.commit(press(store.get(), e.id, 'Cancel'));
+  await running;
+  assert.equal(order(store.get(), e.id).state, 'cancel');
+  assert.equal(sent.length, 0);
+  assert.deepEqual(notes(store.get(), e.id).filter((n) => /onfirmation email/.test(n)), []);
+});
+
 /** A mail server that accepts everything and keeps each message. */
 function fakeSmtp() {
   const messages = [];
@@ -166,13 +206,14 @@ function fakeSmtp() {
   return new Promise((resolve) => { server.listen(0, '127.0.0.1', () => resolve({ server, messages, port: server.address().port })); });
 }
 
-test('on the server, the sent quotation links the customer page and signing there mails the confirmation', async () => {
+/** A running server that mails to the fake server, with one quotation awaiting signature. */
+async function onServer(publicUrl, run) {
   const password = 'sale-mail-admin-pw';
   const dir = mkdtempSync(join(tmpdir(), 'mizan-sale-mail-'));
   const smtp = await fakeSmtp();
   let server;
   try {
-    server = await startServer({ env: { ...process.env, PORT: '0', MIZAN_DB: join(dir, 'db.sqlite'), MIZAN_ADMIN_PASSWORD: password, MIZAN_SMTP_HOST: '127.0.0.1', MIZAN_SMTP_PORT: String(smtp.port), MIZAN_SMTP_FROM: 'erp@mizan.test', MIZAN_PUBLIC_URL: 'http://erp.mizan.test' } });
+    server = await startServer({ env: { ...process.env, PORT: '0', MIZAN_DB: join(dir, 'db.sqlite'), MIZAN_ADMIN_PASSWORD: password, MIZAN_SMTP_HOST: '127.0.0.1', MIZAN_SMTP_PORT: String(smtp.port), MIZAN_SMTP_FROM: 'erp@mizan.test', MIZAN_PUBLIC_URL: publicUrl } });
     let cookie = '';
     const call = async (method, path, body) => {
       const res = await fetch(server.url + path, { method, headers: { 'content-type': 'application/json', 'x-requested-with': 'mizan', cookie }, body: body && JSON.stringify(body) });
@@ -190,6 +231,16 @@ test('on the server, the sent quotation links the customer page and signing ther
     live = await call('POST', '/api/diff', diffDb(live, draft.db));
     // The server's other jobs (payment reminders) mail the demo customers at start.
     const received = () => smtp.messages.filter((m) => m.includes('buyer@nile.test'));
+    await run({ server, call, received, draft, cookie: () => cookie });
+  } finally {
+    await server?.stop();
+    smtp.server.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+test('on the server, the sent quotation links the customer page and signing there mails the confirmation', () =>
+  onServer('http://erp.mizan.test', async ({ server, call, received, draft }) => {
     await call('POST', '/api/mail/document', { model: 'sale.order', id: draft.id });
     assert.equal(received().length, 1);
     assert.match(received()[0], new RegExp(`http://erp\\.mizan\\.test/my/orders/${draft.id}\\?access_token=[a-f0-9]{64}`));
@@ -204,9 +255,18 @@ test('on the server, the sent quotation links the customer page and signing ther
     assert.ok(bodies.includes('Order signed by Sara'), bodies.join(' | '));
     assert.equal(received().length, 2);
     assert.match(received()[1], /has been confirmed[\s\S]*application\/pdf/);
-  } finally {
-    await server?.stop();
-    smtp.server.close();
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
-});
+  }));
+
+test('without a public address, a forged Host header never reaches the customer email', () =>
+  onServer('', async ({ server, received, draft, cookie }) => {
+    const status = await new Promise((resolve, reject) => {
+      const headers = { host: 'evil.test', cookie: cookie(), 'content-type': 'application/json', 'x-requested-with': 'mizan' };
+      const req = request(`${server.url}/api/mail/document`, { method: 'POST', headers }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+      req.on('error', reject);
+      req.end(JSON.stringify({ model: 'sale.order', id: draft.id }));
+    });
+    assert.equal(status, 200);
+    assert.equal(received().length, 1);
+    assert.match(received()[0], /ready for review[\s\S]*application\/pdf/);
+    assert.doesNotMatch(received()[0], /evil\.test|access_token|\/my\/orders\//);
+  }));

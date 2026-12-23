@@ -678,6 +678,12 @@ async function serveStatic(req, res, status = 200, routeHash) {
 // A configured address is cut to origin + path, so a query or fragment in it cannot break the links built on it.
 const configuredBase = () => { try { const u = new URL(process.env.MIZAN_PUBLIC_URL); return ['http:', 'https:'].includes(u.protocol) ? `${u.origin}${u.pathname.replace(/\/$/, '')}` : ''; } catch { return ''; } };
 const baseUrlOf = (req) => configuredBase() || `${SECURE ? 'https' : 'http'}://${req.headers.host ?? `localhost:${PORT}`}`;
+// The customer's order link carries its access token, so it is built on the configured address only, never on a
+// request's Host header; without one the email goes out with no link.
+const orderPortalUrl = () => {
+  const base = configuredBase();
+  return base ? (order) => `${base}${portal.portalUrl('sale.order', order)}` : undefined;
+};
 // No Host allow-list exists: crawler URLs are relative unless the operator configured MIZAN_PUBLIC_URL.
 const websiteOrigin = () => {
   try { const url = new URL(process.env.MIZAN_PUBLIC_URL); return ['http:', 'https:'].includes(url.protocol) ? url.origin : ''; } catch { return ''; }
@@ -1014,7 +1020,7 @@ async function api(req, res, path) {
             ? await sendCustomerStatement(SMTP, snapshot, body)
             : path.endsWith('followup')
             ? await sendFollowUp(SMTP, snapshot, user, { partnerId: body.partnerId, companyId: body.companyId, ...(body.joinInvoices !== undefined ? { joinInvoices: Boolean(body.joinInvoices) } : {}), ...(body.pendingLetter !== undefined ? { pendingLetter: Boolean(body.pendingLetter) } : {}) }, undefined, writeOptions(user, allowed))
-            : await sendDocument(SMTP, snapshot, user, body, { blobs, writeOptions: writeOptions(user, allowed), readable: readableFor(user), portalUrl: (order) => `${baseUrl}${portal.portalUrl('sale.order', order)}` });
+            : await sendDocument(SMTP, snapshot, user, body, { blobs, writeOptions: writeOptions(user, allowed), readable: readableFor(user), portalUrl: orderPortalUrl() });
         delivered = Boolean(out.db);
         if (!out.db) return send(res, out.status, out.body);
         if (at !== epoch) return send(res, 409, { error: 'The email was sent, but the data was restored meanwhile, so the send was not recorded', delivered: true });
@@ -1659,11 +1665,9 @@ async function runDeliveryMails() {
 setImmediate(runDeliveryMails);
 // A signed or confirmed sales order is noted and confirmed to its customer right after it is saved.
 async function runSaleMails(events) {
-  const base = configuredBase();
   try {
     const onError = (error) => log('error', 'sales confirmation email failed', { error });
-    const portalUrl = base ? (order) => `${base}${portal.portalUrl('sale.order', order)}` : undefined;
-    await sendSaleMails(SMTP, storeFor({ author: 'Scheduler', isAdmin: true }), events, { portalUrl, onError });
+    await sendSaleMails(SMTP, storeFor({ author: 'Scheduler', isAdmin: true }), events, { portalUrl: orderPortalUrl(), onError });
   } catch (e) {
     log('error', 'sales confirmation emails failed', { error: e });
   }

@@ -21,6 +21,10 @@ const confirmationText = (db, order) => (order.sale_order_template_id
   ? read(db, 'sale.order.template', order.sale_order_template_id)?.mail_template?.trim() || null
   : null);
 
+/** Paid online, or by a back office prepayment, which books a payment and leaves payment_state alone. */
+const isPaid = (db, order) => order.payment_state === 'paid'
+  || (db.records['account.payment'] ?? []).some((p) => p.sale_id === order.id && p.state === 'posted');
+
 /** The customer's language and the order's money. */
 function context(db, order) {
   const company = documentCompany(db, order);
@@ -135,17 +139,23 @@ export function saleMailEvents(before, after) {
  * order (as delivery_email is on transfers) if that must not happen.
  */
 export async function sendSaleMails(cfg, store, events, { portalUrl = () => null, send = sendMail, onError = () => {} } = {}) {
-  const note = (id, text) => store.commit(postNote(store.get(), MODEL, id, text));
+  // A failed note is reported on its own: it must not relabel a delivered email or drop the other orders' emails.
+  const note = (id, text) => {
+    try { store.commit(postNote(store.get(), MODEL, id, text)); } catch (error) { onError(error); }
+  };
+  // The order may be cancelled between the save and the send.
+  const stillSale = (id) => read(store.get(), MODEL, id)?.state === 'sale';
   for (const { id, signed, confirmed } of events) {
     const db = store.get();
     const order = read(db, MODEL, id);
     if (!order) continue;
     if (signed) note(id, `Order signed by ${order.signed_by}`);
-    if (!confirmed || !cfg || !read(db, 'res.partner', order.partner_id)?.email) continue;
-    if (!(order.signed_by || order.payment_state === 'paid' || confirmationText(db, order))) continue;
+    if (!confirmed || !cfg || !stillSale(id) || !read(db, 'res.partner', order.partner_id)?.email) continue;
+    if (!(order.signed_by || isPaid(db, order) || confirmationText(db, order))) continue;
     try {
       const fresh = read(store.get(), MODEL, id);
       const mail = await orderEmail(store.get(), fresh, { url: portalUrl(fresh) });
+      if (!stillSale(id)) continue; // cancelled while the PDF was being made
       await send(cfg, mail);
       note(id, `Confirmation email sent to ${mail.to}`);
     } catch (error) {
