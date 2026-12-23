@@ -189,6 +189,17 @@ test('a lead cannot take the team of another company, a forged change included; 
   assert.equal(read(write(stale, 'crm.lead', id, { name: 'Renamed' }), 'crm.lead', id).name, 'Renamed');
 });
 
+test('a shared team cannot become one company\'s while it holds leads of another', () => {
+  const { db, second } = twoCompanies();
+  const team = addTeam(db, {});
+  const held = addLeads(team.db, 1, { company_id: 1, team_id: team.id });
+  const error = /leads of another company/;
+  assert.throws(() => write(held, 'crm.team', team.id, { company_id: second }), error);
+  const forged = { ...held, records: { ...held.records, 'crm.team': held.records['crm.team'].map((t) => (t.id === team.id ? { ...t, company_id: second } : t)) } };
+  assert.throws(() => applyDiff(held, diffDb(held, forged), { isAdmin: true }), error);
+  assert.equal(read(write(held, 'crm.team', team.id, { company_id: 1 }), 'crm.team', team.id).company_id, 1);
+});
+
 test('migration 119 turns the old unlimited capacity of 0 into an empty one, once', () => {
   const up = MIGRATIONS.find((m) => m.version === 119).up;
   const old = { records: { 'crm.team': [{ id: 1, member_ids: [{ name: 'A', capacity: 0 }, { name: 'B', capacity: 20 }, { name: 'C', capacity: '0' }] }, { id: 2, company_id: 1 }] } };

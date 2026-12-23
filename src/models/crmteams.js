@@ -137,7 +137,9 @@ function teamCompanyError(db, before, r) {
   const same = (key) => before && JSON.stringify(before[key] ?? null) === JSON.stringify(r[key] ?? null);
   if (!r.company_id || ['company_id', 'leader', 'member_ids'].every(same)) return null;
   const outsider = [r.leader, ...(r.member_ids ?? []).map((m) => m.name)].find((name) => name && worksElsewhere(db, name, r.company_id));
-  return outsider ? `${outsider} does not belong to the company of this sales team` : null;
+  if (outsider) return `${outsider} does not belong to the company of this sales team`;
+  if (same('company_id') || !(db.records['crm.lead'] ?? []).some((l) => l.team_id === r.id && (l.company_id ?? 1) !== r.company_id)) return null;
+  return 'This sales team has leads of another company: move them to another team first';
 }
 
 /** A lead follows a team of its own company or a shared one. Checked when either changes. */
