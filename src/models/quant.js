@@ -175,11 +175,12 @@ function serialShortBeyondOne(db, productId, lotId, company) {
 
 /**
  * The oldest arrival (order and Incoming Date) among the goods that left between two states of a product's quants. The date
- * is null when any of them has no known date (stock saved before the Incoming Date), undefined when nothing left.
+ * is null when any of them has no known date (stock saved before the Incoming Date), undefined when nothing left. Only
+ * goods on hand count (Odoo `_update_available_quantity`): what a short transfer moves from an empty place is new there.
  */
 function takenArrival(before, after, productId) {
   const taken = records(before, 'stock.quant')
-    .filter((q) => q.product_id === productId && (read(after, 'stock.quant', q.id)?.quantity ?? 0) < q.quantity - EPS);
+    .filter((q) => q.product_id === productId && q.quantity > EPS && (read(after, 'stock.quant', q.id)?.quantity ?? 0) < q.quantity - EPS);
   return {
     arrival_order: taken.length ? Math.min(...taken.map(arrivalOrder)) : null,
     arrival_in_date: !taken.length ? undefined : taken.some((q) => !q.in_date) ? null : oldestDate(taken.map((q) => q.in_date)),
