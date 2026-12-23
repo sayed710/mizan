@@ -3545,7 +3545,7 @@ const ar = {
   'Days to Confirm': 'أيام حتى التأكيد',
   'Days to Receive': 'أيام حتى الاستلام',
   'Effective Days To Arrival': 'الأيام الفعلية حتى الوصول',
-  '# of Lines': 'عدد البنود',
+  '# of Lines': 'عدد البنود', '# of Orders': 'عدد الأوامر',
   'Gross Weight': 'الوزن الإجمالي',
   'Qty Ordered': 'الكمية المطلوبة',
   'Qty Received': 'الكمية المستلمة',

@@ -46,6 +46,7 @@ test('sales analysis follows an order from quotation through down payment, invoi
   close(boxes.discount_amount, 12);
   assert.deepEqual([boxes.weight, boxes.volume, boxes.categ_id, boxes.line_invoice_status], [24, 6, 1, 'no']);
   assert.equal(boxes.country_id, read(db, 'res.partner', 7).country_id ?? null);
+  assert.deepEqual([total([boxes, units], 'nbr'), total([boxes, units], 'nbr_orders')], [2, 1]);
   // Average price per product unit, weighted by quantity: (120 + 3 * 20) / (12 + 3).
   close(total([boxes, units], 'price_unit'), 12);
   assert.equal(applyFilters('sale.report', rows(db, so.id), ['sales'], db).length, 0);

@@ -765,13 +765,14 @@ export function groupRecords(db, model, records, name, context = {}) {
   return groups.sort((a, b) => rank(a).localeCompare(rank(b)));
 }
 
-/** Aggregate a numeric field (sum, or mean of available numeric values when `groupOperator: 'avg'`), or the record count for "__count". */
+/** Aggregate a numeric field (sum, or mean of available numeric values when `groupOperator: 'avg'`, or number of different values when 'count_distinct'), or the record count for "__count". */
 export function aggregate(records, measure, model = null) {
   if (measure === '__count') return records.length;
   if (model && (models[model]?.fields?.[measure]?.groupOperator === false || models[model]?.fields?.[measure]?.measure === false)) return null;
   // `unavailableIfNull` (true, or the name of the field to check): one unavailable row makes the group unavailable.
   const guard = model ? models[model]?.fields?.[measure]?.unavailableIfNull : null;
   if (guard && records.some((r) => r[guard === true ? measure : guard] == null)) return null;
+  if (model && models[model]?.fields?.[measure]?.groupOperator === 'count_distinct') return new Set(records.map((r) => r[measure]).filter((v) => v != null)).size;
   if (model && models[model]?.fields?.[measure]?.groupOperator === 'avg') {
     // `avgWeight`: weight each value by another numeric field (e.g. an average cost by ordered quantity).
     const weight = models[model].fields[measure].avgWeight;

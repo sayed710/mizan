@@ -96,6 +96,7 @@ export function saleReportLines(db) {
     const partner = order.partner_id ? read(db, 'res.partner', order.partner_id) : null;
     const head = {
       order_id: order.id,
+      nbr_orders: order.id,
       date,
       state,
       invoice_status: models['sale.order'].fields.invoice_status.compute(order, db),
@@ -262,6 +263,7 @@ export const saleReportModels = {
       weight: qty('Gross Weight'),
       volume: qty('Volume'),
       nbr: ro({ type: 'integer', label: '# of Lines', measure: true }),
+      nbr_orders: ro({ type: 'integer', label: '# of Orders', measure: true, groupOperator: 'count_distinct' }),
     },
   },
 };
