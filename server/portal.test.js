@@ -97,7 +97,7 @@ test('demo payment requires the environment gate, payment requirement and prior 
     assert.equal(page.includes('Pay with demo provider'), allowed);
     if (!allowed) assert.ok(page.includes(search(f.db(), 'payment.provider').find((p) => p.code === 'wire').pending_msg));
     await f.post('pay', { amount: '0', provider: 'other' });
-    assert.equal(read(f.db(), 'sale.order', f.id).payment_state === 'paid', allowed);
+    assert.equal(read(f.db(), 'sale.order', f.id).payment_state, allowed ? 'pending' : undefined, 'a deposit is not Paid');
     assert.equal(read(f.db(), 'sale.order', f.id).state, allowed ? 'sale' : 'draft');
     if (allowed) {
       assert.equal(read(f.db(), 'sale.order', f.id).amount_paid, 50);
@@ -324,4 +324,100 @@ test('declining is refused unless a signature is pending, the reason is sound an
   assert.equal((await f.post('decline', { reason: 'no' }, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
   assert.equal((await f.get(f.url.replace('?', '/decline?'))).status, 404);
   assert.equal(f.db(), open);
+});
+
+test('a full prepayment reads paid; a later view of the confirmed order offers nothing to pay', async (t) => {
+  const f = await fixture(t, { MIZAN_DEMO_PAYMENTS: '1' });
+  f.set(write(f.db(), 'sale.order', f.id, { require_signature: false, require_payment: true, prepayment_percent: 100 }));
+  await f.post('pay');
+  assert.equal(read(f.db(), 'sale.order', f.id).payment_state, 'paid');
+  assert.doesNotMatch(await (await f.get(f.url)).text(), /Pay with demo provider/);
+});
+
+test('the line table shows discount, unit, taxes, sections and notes, and its amounts add up', async (t) => {
+  const f = await fixture(t);
+  const inclusive = { tax: 10, tax_include: true, tax_name: 'VAT 10% included' };
+  const uom = search(f.db(), 'uom.uom')[0];
+  f.set(write(f.db(), 'sale.order', f.id, { order_line: [{ product_id: 1, qty: 2, price_unit: 110, discount: 10, uom_id: uom.id, ...inclusive }] }));
+  let html = await (await f.get(f.url)).text();
+  assert.match(html, /<th scope="col">Disc\.%<\/th><th scope="col">Taxes<\/th><th scope="col">Amount \(tax included\)<\/th>/);
+  assert.ok(html.includes(`<td>2 ${uom.name}</td><td>110.00</td><td>10%</td><td>VAT 10% included</td><td>198.00</td>`), html);
+
+  // Legacy and invoice documents carry sections and notes: they are headings, never priced rows.
+  const invoice = create(f.db(), 'account.move', { partner_id: 1, move_type: 'out_invoice', invoice_line_ids: [
+    { display_type: 'line_section', name: 'Hardware' },
+    { name: 'Router', qty: 1, price_unit: 100, tax: 0 },
+    { display_type: 'line_note', name: 'Delivered to reception' },
+  ] });
+  f.set(invoice.db);
+  html = await (await f.get(f.portal.portalUrl('account.move', read(f.db(), 'account.move', invoice.id)))).text();
+  assert.match(html, /<tr class="section"><th scope="colgroup" colspan="4">Hardware<\/th><\/tr>/);
+  assert.match(html, /<tr class="note"><td colspan="4">Delivered to reception<\/td><\/tr>/);
+  assert.equal((html.match(/<tr><td>/g) ?? []).length, 1);
+  assert.doesNotMatch(html, /Disc\.%|>Taxes</);
+});
+
+test('an Arabic customer reads the page right to left, in Arabic, including refusals', async (t) => {
+  const f = await fixture(t);
+  f.set(write(f.db(), 'res.partner', 1, { lang: 'ar' }));
+  const html = await (await f.get(f.url)).text();
+  assert.match(html, /<html lang="ar" dir="rtl">/);
+  assert.match(html, /وقّع واقبل/);
+  assert.match(html, /رفض عرض السعر هذا/);
+  assert.doesNotMatch(html, /Sign and accept|Valid until|Document lines|Status:/);
+  const location = (await f.post('sign', { name: '', signature: '' })).headers.get('location');
+  const after = await (await f.get(location)).text();
+  assert.match(after, /<p role="status">أدخل اسمك وتوقيعك المكتوب<\/p>/);
+});
+
+test('an expired quotation says so and offers no action', async (t) => {
+  const f = await fixture(t);
+  assert.doesNotMatch(await (await f.get(f.url)).text(), /has expired/);
+  f.set(write(f.db(), 'sale.order', f.id, { validity_date: '2000-01-01' }));
+  const html = await (await f.get(f.url)).text();
+  assert.match(html, /role="alert">This offer has expired/);
+  assert.doesNotMatch(html, /<form/);
+});
+
+test('a customer view is noted once a day; staff, print and wrong links note nothing', async (t) => {
+  const f = await fixture(t);
+  const views = () => (f.db().messages ?? []).filter((m) => m.res_id === f.id && m.body.startsWith('Quotation viewed by customer'));
+  await f.get(f.url, { headers: { Cookie: 'staff=1' } });
+  await f.get(`${f.url}&print=1`);
+  await f.get(`${f.url}0`);
+  assert.equal(views().length, 0);
+  await f.get(f.url);
+  await f.get(f.url);
+  assert.equal(views().length, 1);
+  assert.equal(views()[0].body, `Quotation viewed by customer ${read(f.db(), 'res.partner', 1).name}`);
+  f.set({ ...f.db(), messages: f.db().messages.map((m) => ({ ...m, date: '2000-01-01T00:00:00.000Z' })) });
+  await f.get(f.url);
+  assert.equal(views().length, 2);
+});
+
+test('lifecycle: sign, then the order page links to its delivery and its posted invoice only', async (t) => {
+  const f = await fixture(t);
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  assert.equal(read(f.db(), 'sale.order', f.id).state, 'sale');
+  const picking = search(f.db(), 'stock.picking').find((p) => p.sale_id === f.id);
+  const invoice = create(f.db(), 'account.move', { partner_id: 1, move_type: 'out_invoice', sale_id: f.id, name: 'INV/PORTAL/1', invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, tax: 0 }] });
+  f.set(invoice.db);
+  let html = await (await f.get(f.url)).text();
+  assert.ok(picking && html.includes(picking.name));
+  assert.doesNotMatch(html, /INV\/PORTAL\/1/, 'a draft invoice is not shown');
+  f.set(force(f.db(), 'account.move', invoice.id, { state: 'posted' }));
+  html = await (await f.get(f.url)).text();
+  const link = (label) => new RegExp(`href="([^"]+)">${label.replaceAll('/', '\\/')}<`).exec(html)[1].replaceAll('&amp;', '&');
+  const invoicePage = await (await f.get(link('INV/PORTAL/1'))).text();
+  assert.match(invoicePage, /INV\/PORTAL\/1/);
+  const delivery = link(picking.name);
+  const slip = await (await f.get(delivery)).text();
+  assert.match(slip, new RegExp(`<h1>Delivery ${picking.name.replaceAll('/', '\\/')}</h1>`));
+  assert.ok(slip.includes(read(f.db(), 'product', 1).name));
+  assert.equal((await f.get(delivery.replace(/access_token=.*/, `access_token=${'f'.repeat(64)}`))).status, 404);
+  assert.equal((await f.get(delivery.replace(`/delivery/${picking.id}`, '/delivery/999999'))).status, 404);
+  // A token opens its own order's deliveries only.
+  const other = create(f.db(), 'stock.picking', { picking_type: 'outgoing', partner_id: 2, move_ids: [] });
+  f.set(other.db);
+  assert.equal((await f.get(delivery.replace(`/delivery/${picking.id}`, `/delivery/${other.id}`))).status, 404);
 });
