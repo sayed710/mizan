@@ -25,6 +25,7 @@ import { applyDiff, diffDb } from './sync.js';
 import { resupplyChain, transitLocationId } from './models/resupply.js';
 import { chooseResupply, resupplyOptions } from './models/orderpoint-resupply.js';
 import { setupDom, find } from './test-support/dom.js';
+import { companyRouteId, effectiveRouteId, orderpointKind } from './models/orderpoint-route.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));
 
@@ -90,8 +91,10 @@ test('resupply_wh_ids creates, renames, archives, unarchives routes and guards i
   assert.equal(route.active, true);
   assert.equal(route.supplied_wh_id, w);
   assert.equal(route.supplier_wh_id, s);
-  assert.equal(route.rule_ids.length, 1);
-  assert.equal(route.rule_ids[0].action, 'stock');
+  assert.equal(route.supply_rule_ids.length, 1);
+  assert.equal(route.supply_rule_ids[0].action, 'stock');
+  // Odoo create_resupply_routes: ship to transit, pull and push from transit into stock, and returns back to the supplier.
+  assert.deepEqual(route.rule_ids.map((r) => r.action), ['pull', 'pull_push', 'push']);
   assert.equal(routeAction(next, { ...read(next, 'product', p), route_id: route.id }), 'stock');
 
   // Unticking archives that route; ticking again unarchives the same one
@@ -182,38 +185,49 @@ test('resupplyChain names, operation types, overview cards, multi-step paths, an
   const valBefore = valuationReport(db)[p]?.value ?? 0;
 
   db = resupplyChain(db, { route, product_id: p, qty: 6, origin: 'OP/00009' });
-  const chain = search(db, 'stock.picking').filter((pk) => pk.origin === 'OP/00009').sort((a, b) => a.id - b.id);
-  assert.equal(chain.length, 6);
   const transitId = transitLocationId(db, 1);
+  const ofChain = () => search(db, 'stock.picking').filter((pk) => pk.origin === 'OP/00009').sort((a, b) => a.id - b.id);
+  // The pulls are created up front: the supplier's pick and the receipt from transit; push rules add the other steps
+  // once the step before is done (Odoo _push_apply).
+  assert.deepEqual(ofChain().map((pk) => [pk.location_id, pk.location_dest_id, pk.picking_type, pk.state]), [
+    [sWh.lot_stock_id, sWh.wh_pack_stock_loc_id, 'internal', 'ready'],
+    [transitId, wWh.wh_input_stock_loc_id, 'internal', 'waiting'],
+  ]);
+
+  // Overview shows W/IN under its card while waiting
+  const overview1 = inventoryOverview(db, { companyId: 1 });
+  assert.equal(overview1.find((c) => c.type.id === wWh.in_type_id).waiting, 1);
+
+  for (let i = 0; i < 6; i += 1) {
+    const ready = ofChain().find((pk) => pk.state === 'ready');
+    if (ready.picking_type_id === sWh.out_type_id) {
+      // Overview shows the pushed S/OUT under its card
+      assert.equal(inventoryOverview(db, { companyId: 1 }).find((c) => c.type.id === sWh.out_type_id).ready, 1);
+    }
+    db = run(db, 'stock.picking', ready.id, 'Validate').db;
+    assert.equal(search(db, 'account.move').length, entriesBefore);
+    assert.equal(search(db, 'stock.valuation.layer').length, layersBefore);
+    assert.equal(ownedQuantity(db, read(db, 'product', p), 1), ownedBefore);
+    assert.equal(valuationReport(db)[p]?.value ?? 0, valBefore);
+  }
+  const byId = new Map(ofChain().map((pk) => [pk.id, pk]));
+  const chain = [ofChain().find((pk) => !pk.move_orig_picking_id)];
+  while (chain.length < byId.size) chain.push(ofChain().find((pk) => pk.move_orig_picking_id === chain.at(-1).id));
   assert.deepEqual(
     chain.map((pk) => [pk.location_id, pk.location_dest_id, pk.picking_type, pk.state]),
     [
-      [sWh.lot_stock_id, sWh.wh_pack_stock_loc_id, 'internal', 'ready'],
-      [sWh.wh_pack_stock_loc_id, sWh.wh_output_stock_loc_id, 'internal', 'waiting'],
-      [sWh.wh_output_stock_loc_id, transitId, 'internal', 'waiting'],
-      [transitId, wWh.wh_input_stock_loc_id, 'internal', 'waiting'],
-      [wWh.wh_input_stock_loc_id, wWh.wh_qc_stock_loc_id, 'internal', 'waiting'],
-      [wWh.wh_qc_stock_loc_id, wWh.lot_stock_id, 'internal', 'waiting'],
+      [sWh.lot_stock_id, sWh.wh_pack_stock_loc_id, 'internal', 'done'],
+      [sWh.wh_pack_stock_loc_id, sWh.wh_output_stock_loc_id, 'internal', 'done'],
+      [sWh.wh_output_stock_loc_id, transitId, 'internal', 'done'],
+      [transitId, wWh.wh_input_stock_loc_id, 'internal', 'done'],
+      [wWh.wh_input_stock_loc_id, wWh.wh_qc_stock_loc_id, 'internal', 'done'],
+      [wWh.wh_qc_stock_loc_id, wWh.lot_stock_id, 'internal', 'done'],
     ],
   );
   assert.equal(chain[2].picking_type_id, sWh.out_type_id);
   assert.match(chain[2].name, /^SUP\/OUT\//);
   assert.equal(chain[3].picking_type_id, wWh.in_type_id);
   assert.match(chain[3].name, /^WH\/IN\//);
-  for (let i = 1; i < chain.length; i += 1) assert.equal(chain[i].move_orig_picking_id, chain[i - 1].id);
-
-  // Overview shows S/OUT and W/IN under their respective cards when ready/waiting
-  const overview1 = inventoryOverview(db, { companyId: 1 });
-  assert.equal(overview1.find((c) => c.type.id === sWh.out_type_id).waiting, 1);
-  assert.equal(overview1.find((c) => c.type.id === wWh.in_type_id).waiting, 1);
-
-  for (const pk of chain) {
-    db = run(db, 'stock.picking', pk.id, 'Validate').db;
-    assert.equal(search(db, 'account.move').length, entriesBefore);
-    assert.equal(search(db, 'stock.valuation.layer').length, layersBefore);
-    assert.equal(ownedQuantity(db, read(db, 'product', p), 1), ownedBefore);
-    assert.equal(valuationReport(db)[p]?.value ?? 0, valBefore);
-  }
   assert.equal(warehouseQty(db, p, s), 4);
   assert.equal(warehouseQty(db, p, w), 6);
 
@@ -269,8 +283,11 @@ test('MEASURED partial shipping 5 of 8, transit isolation, lots/serials/packages
   // Scrap from transit refused
   const scrap = create(db, 'stock.scrap', { product_id: p, scrap_qty: 1, location_id: transitId });
   assert.throws(() => run(scrap.db, 'stock.scrap', scrap.id, 'Validate'), /internal/i);
-  // moveQuantStock fallback without location_id uses default internal location (not transit)
-  assert.throws(() => moveQuantStock(db, [{ product_id: p, qty: 1 }], -1), /Not enough stock/i);
+  // moveQuantStock fallback without location_id uses default internal location (not transit): it goes negative there
+  const fallback = moveQuantStock(db, [{ product_id: p, qty: 1 }], -1);
+  assert.equal(located(fallback, p, transitId), located(db, p, transitId));
+  const outsideTransit = (d) => search(d, 'stock.quant').filter((q) => q.product_id === p && q.location_id !== transitId).reduce((sum, q) => sum + q.quantity, 0);
+  assert.equal(outsideTransit(fallback), outsideTransit(db) - 1);
 
   // Partial receipt of 2 out of 5 in transit, then remaining 3
   db = write(db, 'stock.picking', rcpt.id, { move_ids: [{ ...readyRcpt.move_ids[0], quantity: 2 }] });
@@ -330,7 +347,7 @@ test('MEASURED partial shipping 5 of 8, transit isolation, lots/serials/packages
   assert.match(translate(kgOpts[0].warning, 'ar'), /[\u0600-\u06FF]/);
   assert.doesNotMatch(translate(kgOpts[0].warning, 'ar'), /can only provide/);
 
-  // Manufacturing order cannot consume stock in transit
+  // A manufacturing order consumes from its stock location, never from stock in transit: Stock goes negative instead
   const compProd = create(db, 'product', { name: 'Comp', type: 'goods', qty_available: 0, cost: 5 });
   const finProd = create(compProd.db, 'product', { name: 'Finished', type: 'goods', qty_available: 0, cost: 20 });
   const bom = create(finProd.db, 'mrp.bom', { name: 'BOM-1', product_id: finProd.id, product_qty: 1, components: [{ product_id: compProd.id, qty: 2 }] });
@@ -342,7 +359,9 @@ test('MEASURED partial shipping 5 of 8, transit isolation, lots/serials/packages
   const mo = create(moDb, 'mrp.production', { product_id: finProd.id, bom_id: bom.id, product_qty: 1 });
   const moConf = run(mo.db, 'mrp.production', mo.id, 'Confirm').db;
   assert.equal(read(moConf, 'mrp.production', mo.id).components_availability, 'waiting');
-  assert.throws(() => run(moConf, 'mrp.production', mo.id, 'Produce'), /Not enough/i);
+  const made = run(moConf, 'mrp.production', mo.id, 'Produce').db;
+  assert.equal(located(made, compProd.id, transitId), 2);
+  assert.equal(located(made, compProd.id, read(made, 'stock.warehouse', w).lot_stock_id), -2);
 });
 
 test('forecast at W/Stock and S/Stock, forecast report never double-counts, and cancel/return rules', () => {
@@ -354,10 +373,10 @@ test('forecast at W/Stock and S/Stock, forecast report never double-counts, and 
   db = stockAt(db, sWh.lot_stock_id, p, 10);
 
   const opWRes = create(db, 'stock.warehouse.orderpoint', {
-    product_id: p, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 5, product_max_qty: 8, route_id: 'resupply', resupply_route_id: route.id,
+    product_id: p, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 5, product_max_qty: 8, route_id: route.id,
   });
   const opSRes = create(opWRes.db, 'stock.warehouse.orderpoint', {
-    product_id: p, warehouse_id: s, location_id: sWh.lot_stock_id, product_min_qty: 0, product_max_qty: 10, route_id: 'buy',
+    product_id: p, warehouse_id: s, location_id: sWh.lot_stock_id, product_min_qty: 0, product_max_qty: 10, route_id: companyRouteId(opWRes.db, 'buy'),
   });
   db = orderOrderpoints(opSRes.db, [opWRes.id]);
 
@@ -441,11 +460,11 @@ test('orderpoint effective route, 0 lead_days, unlimited qty, resupplyOptions, c
   assert.equal(computeLeadDays(db, opRec), 0);
   assert.equal(computeOrderpointVendorId(db, opRec), null);
 
-  // Guard on orderpoint resupply_route_id refuses routes of other warehouses
+  // Guard on orderpoint route_id refuses resupply routes of other warehouses
   const opS = create(db, 'stock.warehouse.orderpoint', {
     product_id: p, warehouse_id: s, location_id: sWh.lot_stock_id, product_min_qty: 0, product_max_qty: 5,
   });
-  assert.throws(() => write(opS.db, 'stock.warehouse.orderpoint', opS.id, { resupply_route_id: route.id }), /warehouse/i);
+  assert.throws(() => write(opS.db, 'stock.warehouse.orderpoint', opS.id, { route_id: route.id }), /warehouse/i);
 
   // resupplyOptions with 5 free in S and 22 to order -> MEASURED warning
   db = stockAt(db, sWh.lot_stock_id, p, 5);
@@ -465,8 +484,7 @@ test('orderpoint effective route, 0 lead_days, unlimited qty, resupplyOptions, c
 
   // chooseResupply sets route and manual qty when available: true
   const chosenAvail = chooseResupply(db, op.id, route.id, { available: true });
-  assert.equal(read(chosenAvail, 'stock.warehouse.orderpoint', op.id).route_id, 'resupply');
-  assert.equal(read(chosenAvail, 'stock.warehouse.orderpoint', op.id).resupply_route_id, route.id);
+  assert.equal(read(chosenAvail, 'stock.warehouse.orderpoint', op.id).route_id, route.id);
   assert.equal(read(chosenAvail, 'stock.warehouse.orderpoint', op.id).qty_to_order_manual, 5);
 
   // Ordering with empty route_id (more than S has: 22 > 5) creates chain without RFQ, first step waits/holds partial
@@ -484,14 +502,17 @@ test('orderpoint effective route, 0 lead_days, unlimited qty, resupplyOptions, c
   archChain = run(archChain, 'stock.picking', rWait.id, 'Validate').db;
   assert.equal(located(archChain, p, wWh.lot_stock_id), 5);
 
-  // Steps changed while a chain is open: open chain keeps its path
+  // Steps changed while a chain is open: the transfers already made keep their places, and the push rules in force when
+  // a step is done decide what follows it (Odoo _push_apply): receiving in one step, nothing moves the goods on from Input.
   let stepDb = write(db, 'stock.warehouse', w, { reception_steps: 'two_steps' });
   stepDb = resupplyChain(stepDb, { route, product_id: p, qty: 3, origin: 'OP/STEPS' });
   stepDb = write(stepDb, 'stock.warehouse', w, { reception_steps: 'one_step' });
   const stepChain = search(stepDb, 'stock.picking').filter((pk) => pk.origin === 'OP/STEPS').sort((a, b) => a.id - b.id);
-  assert.equal(stepChain.length, 3);
+  assert.equal(stepChain.length, 2);
+  assert.equal(stepChain[1].location_dest_id, wWh.wh_input_stock_loc_id);
   for (const pk of stepChain) stepDb = run(stepDb, 'stock.picking', pk.id, 'Validate').db;
-  assert.equal(located(stepDb, p, wWh.lot_stock_id), 3);
+  assert.equal(search(stepDb, 'stock.picking').filter((pk) => pk.origin === 'OP/STEPS').length, 2);
+  assert.equal(located(stepDb, p, wWh.wh_input_stock_loc_id), 3);
 
   // Ring A <- B <- C <- A: replenish runs once with no endless loop
   let ringDb = cleanSetup().db;
@@ -507,9 +528,9 @@ test('orderpoint effective route, 0 lead_days, unlimited qty, resupplyOptions, c
   const rBC = search(ringDb, 'stock.route').find((r) => r.supplied_wh_id === whB && r.supplier_wh_id === whC);
   const rCA = search(ringDb, 'stock.route').find((r) => r.supplied_wh_id === whC && r.supplier_wh_id === whA);
   const ringProd = search(ringDb, 'product').find((x) => x.name === 'Resupply Widget').id;
-  ringDb = create(ringDb, 'stock.warehouse.orderpoint', { product_id: ringProd, warehouse_id: whA, location_id: read(ringDb, 'stock.warehouse', whA).lot_stock_id, product_min_qty: 5, product_max_qty: 5, route_id: 'resupply', resupply_route_id: rAB.id }).db;
-  ringDb = create(ringDb, 'stock.warehouse.orderpoint', { product_id: ringProd, warehouse_id: whB, location_id: read(ringDb, 'stock.warehouse', whB).lot_stock_id, product_min_qty: 5, product_max_qty: 5, route_id: 'resupply', resupply_route_id: rBC.id }).db;
-  ringDb = create(ringDb, 'stock.warehouse.orderpoint', { product_id: ringProd, warehouse_id: whC, location_id: read(ringDb, 'stock.warehouse', whC).lot_stock_id, product_min_qty: 5, product_max_qty: 5, route_id: 'resupply', resupply_route_id: rCA.id }).db;
+  ringDb = create(ringDb, 'stock.warehouse.orderpoint', { product_id: ringProd, warehouse_id: whA, location_id: read(ringDb, 'stock.warehouse', whA).lot_stock_id, product_min_qty: 5, product_max_qty: 5, route_id: rAB.id}).db;
+  ringDb = create(ringDb, 'stock.warehouse.orderpoint', { product_id: ringProd, warehouse_id: whB, location_id: read(ringDb, 'stock.warehouse', whB).lot_stock_id, product_min_qty: 5, product_max_qty: 5, route_id: rBC.id}).db;
+  ringDb = create(ringDb, 'stock.warehouse.orderpoint', { product_id: ringProd, warehouse_id: whC, location_id: read(ringDb, 'stock.warehouse', whC).lot_stock_id, product_min_qty: 5, product_max_qty: 5, route_id: rCA.id}).db;
   ringDb = replenish(ringDb);
   assert.equal(search(ringDb, 'stock.picking').length, 6);
 });
@@ -618,7 +639,7 @@ test('lifecycle: sale, credit/return, purchase/vendor-return invariants, and syn
   db = applyDiff(db, diffDb(db, renamedClient));
   assert.equal(read(db, 'stock.route', route.id).name, 'Hub W: Supply Product from Supplier Depot');
   const opS = create(db, 'stock.warehouse.orderpoint', { product_id: p, warehouse_id: s, location_id: sWh.lot_stock_id, product_min_qty: 0, product_max_qty: 5 });
-  const forgedOp = { ...opS.db, records: { ...opS.db.records, 'stock.warehouse.orderpoint': opS.db.records['stock.warehouse.orderpoint'].map((o) => (o.id === opS.id ? { ...o, resupply_route_id: route.id } : o)) } };
+  const forgedOp = { ...opS.db, records: { ...opS.db.records, 'stock.warehouse.orderpoint': opS.db.records['stock.warehouse.orderpoint'].map((o) => (o.id === opS.id ? { ...o, route_id: route.id } : o)) } };
   assert.throws(() => applyDiff(opS.db, diffDb(opS.db, forgedOp)), /warehouse/i);
 });
 
@@ -687,7 +708,7 @@ test('2: deleting a rule clears orderpoint_id on open, done, and cancelled trans
 
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: p, warehouse_id: w, location_id: wWh.lot_stock_id,
-    product_min_qty: 5, product_max_qty: 5, route_id: 'resupply', resupply_route_id: route.id,
+    product_min_qty: 5, product_max_qty: 5, route_id: route.id,
   });
   db = orderOrderpoints(op.db, [op.id]);
   const [openPick, waitPick] = search(db, 'stock.picking').filter((pk) => pk.orderpoint_id === op.id).sort((a, b) => a.id - b.id);
@@ -734,19 +755,21 @@ test('3: missing-way warning hidden for effective resupply route and shown for r
 
   // Explicit route_id 'resupply' with active route -> no missing_way warning
   const opExplicit = create(db, 'stock.warehouse.orderpoint', {
-    product_id: p, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 1, product_max_qty: 5, route_id: 'resupply', resupply_route_id: route.id,
+    product_id: p, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 1, product_max_qty: 5, route_id: route.id,
   });
   assert.equal(orderpointWarnings(read(opExplicit.db, 'stock.warehouse.orderpoint', opExplicit.id), opExplicit.db, at).some((x) => x.key === 'missing_way'), false);
 
-  // Route unticked / archived -> route_id 'resupply' without usable route MUST show missing_way warning
+  // Route unticked / archived: as Odoo's rule search, the warehouse's Buy route takes over for a product with a vendor,
+  // while a product without one is left with no way to be replenished (MUST show missing_way warning).
   const unticked = write(opExplicit.db, 'stock.warehouse', w, { resupply_wh_ids: [] });
-  assert.equal(orderpointWarnings(read(unticked, 'stock.warehouse.orderpoint', opExplicit.id), unticked, at).some((x) => x.key === 'missing_way'), true);
-
-  // Explicit route_id 'resupply' with no resupply_route_id and no product/category route -> MUST show missing_way warning
-  const bareResup = create(db, 'stock.warehouse.orderpoint', {
-    product_id: p, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 1, product_max_qty: 5, route_id: 'resupply', resupply_route_id: null,
-  });
-  assert.equal(orderpointWarnings(read(bareResup.db, 'stock.warehouse.orderpoint', bareResup.id), bareResup.db, at).some((x) => x.key === 'missing_way'), true);
+  const explicitRec = read(unticked, 'stock.warehouse.orderpoint', opExplicit.id);
+  assert.equal(orderpointKind(unticked, explicitRec), 'buy');
+  assert.equal(orderpointWarnings(explicitRec, unticked, at).some((x) => x.key === 'missing_way'), false);
+  const noWay = create(unticked, 'stock.warehouse.orderpoint', {
+    product_id: noVendorProd.id, warehouse_id: w, location_id: read(unticked, 'stock.warehouse', w).lot_stock_id, product_min_qty: 1, product_max_qty: 5, route_id: null,
+  }).db;
+  const noWayRec = read(noWay, 'stock.warehouse.orderpoint', search(noWay, 'stock.warehouse.orderpoint').find((o) => o.product_id === noVendorProd.id).id);
+  assert.equal(orderpointWarnings(noWayRec, noWay, at).some((x) => x.key === 'missing_way'), true);
 });
 
 test('4: new rule form onchange product_id and warehouse_id leave route empty when resupply route exists, and keep user-typed route', () => {
@@ -764,37 +787,44 @@ test('4: new rule form onchange product_id and warehouse_id leave route empty wh
 
   const baseInit = newDefaults(db, 'stock.warehouse.orderpoint', {}, new URLSearchParams(), null);
   assert.equal(baseInit.warehouse_id, wWh.id);
-  assert.equal(baseInit.route_id, 'buy');
+  // Odoo 20: a new rule has no route of its own; the rules found for its location decide (effective_route_id).
+  assert.equal(baseInit.route_id, null);
+  const buy = companyRouteId(db, 'buy');
+  const effective = (vals) => effectiveRouteId(db, { ...baseInit, ...vals });
 
-  // Product without resupply route -> 'buy'
+  // Product without resupply route -> still empty; nothing found to buy it with (no vendor), so no effective route
   let edited = new Set();
   let ch = changeFormValue('stock.warehouse.orderpoint', baseInit, {}, 'product_id', buyProd.id, db, false, edited);
-  assert.equal(ch.route_id, 'buy');
+  assert.equal(ch.route_id ?? null, null);
 
-  // Product with resupply route for W -> empty (null)
+  // Product with resupply route for W -> empty, the resupply route is the effective one
   edited = new Set();
   ch = changeFormValue('stock.warehouse.orderpoint', baseInit, {}, 'product_id', directProd.id, db, false, edited);
-  assert.equal(ch.route_id, null);
+  assert.equal(ch.route_id ?? null, null);
+  assert.equal(effective({ ...ch, product_id: directProd.id }), route.id);
 
-  // Category with resupply route for W -> empty (null)
+  // Category with resupply route for W -> empty, the category's resupply route is the effective one
   edited = new Set();
   ch = changeFormValue('stock.warehouse.orderpoint', baseInit, {}, 'product_id', catProd.id, db, false, edited);
-  assert.equal(ch.route_id, null);
+  assert.equal(ch.route_id ?? null, null);
+  assert.equal(effective({ ...ch, product_id: catProd.id }), route.id);
+  // In S, which no resupply route of the product supplies, there is none.
+  assert.equal(effective({ ...ch, product_id: catProd.id, warehouse_id: sWh.id, location_id: sWh.lot_stock_id }), null);
 
-  // Changing warehouse afterwards: W -> S (no resupply route for S) -> 'buy'; S -> W -> null
-  ch = changeFormValue('stock.warehouse.orderpoint', baseInit, ch, 'warehouse_id', sWh.id, db, false, edited);
-  assert.equal(ch.route_id, 'buy');
-  ch = changeFormValue('stock.warehouse.orderpoint', baseInit, ch, 'warehouse_id', wWh.id, db, false, edited);
-  assert.equal(ch.route_id, null);
-
-  // Route the user typed stays when product or warehouse changes afterwards
+  // A route the user typed stays when product or warehouse changes afterwards, while it can supply the location
   const typedEdited = new Set();
-  let typedCh = changeFormValue('stock.warehouse.orderpoint', baseInit, {}, 'route_id', 'buy', db, false, typedEdited);
+  let typedCh = changeFormValue('stock.warehouse.orderpoint', baseInit, {}, 'route_id', buy, db, false, typedEdited);
   typedCh = changeFormValue('stock.warehouse.orderpoint', baseInit, typedCh, 'product_id', directProd.id, db, false, typedEdited);
-  assert.equal(typedCh.route_id, 'buy');
+  assert.equal(typedCh.route_id, buy);
   typedCh = changeFormValue('stock.warehouse.orderpoint', baseInit, typedCh, 'warehouse_id', sWh.id, db, false, typedEdited);
-  typedCh = changeFormValue('stock.warehouse.orderpoint', baseInit, typedCh, 'warehouse_id', wWh.id, db, false, typedEdited);
-  assert.equal(typedCh.route_id, 'buy');
+  typedCh = changeFormValue('stock.warehouse.orderpoint', baseInit, typedCh, 'location_id', sWh.lot_stock_id, db, false, typedEdited);
+  assert.equal(typedCh.route_id, buy);
+
+  // W's resupply route typed, then the rule moves to S: that route cannot supply S and is cleared
+  let resCh = changeFormValue('stock.warehouse.orderpoint', baseInit, {}, 'route_id', route.id, db, false, new Set());
+  assert.equal(resCh.route_id, route.id);
+  resCh = changeFormValue('stock.warehouse.orderpoint', baseInit, { ...resCh, location_id: sWh.lot_stock_id }, 'warehouse_id', sWh.id, db, false, new Set());
+  assert.equal(resCh.route_id, null);
 });
 
 test('5: daily scheduler isolates broken orderpoint between two valid ones and reports error; manual Order still throws', () => {
@@ -810,13 +840,13 @@ test('5: daily scheduler isolates broken orderpoint between two valid ones and r
   db = p3.db;
 
   const op1 = create(db, 'stock.warehouse.orderpoint', {
-    product_id: p1.id, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 5, product_max_qty: 5, trigger: 'auto', route_id: 'buy',
+    product_id: p1.id, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 5, product_max_qty: 5, trigger: 'auto', route_id: companyRouteId(db, 'buy'),
   });
   const op2 = create(op1.db, 'stock.warehouse.orderpoint', {
-    product_id: p2.id, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 5, product_max_qty: 5, trigger: 'auto', route_id: 'resupply', resupply_route_id: route.id,
+    product_id: p2.id, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 5, product_max_qty: 5, trigger: 'auto', route_id: route.id,
   });
   const op3 = create(op2.db, 'stock.warehouse.orderpoint', {
-    product_id: p3.id, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 5, product_max_qty: 5, trigger: 'auto', route_id: 'buy',
+    product_id: p3.id, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 5, product_max_qty: 5, trigger: 'auto', route_id: companyRouteId(op2.db, 'buy'),
   });
   // Break op2 by unticking S from W
   db = write(op3.db, 'stock.warehouse', w, { resupply_wh_ids: [] });
@@ -882,7 +912,7 @@ test('7: ReplenishmentInfo hides vendor part/tab for resupply, shows Warehouses 
   // Rule without resupply options: no Warehouses tab
   const plainProd = create(db, 'product', { name: 'Plain Item', type: 'goods', vendor_id: 2 });
   const opPlain = create(plainProd.db, 'stock.warehouse.orderpoint', {
-    product_id: plainProd.id, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, route_id: 'buy',
+    product_id: plainProd.id, warehouse_id: w, location_id: wWh.lot_stock_id, product_min_qty: 5, product_max_qty: 10, route_id: companyRouteId(plainProd.db, 'buy'),
   });
   db = opPlain.db;
   const infoPlain = computeOrderpointInfo(db, opPlain.id, { at });
@@ -947,8 +977,7 @@ test('7: ReplenishmentInfo hides vendor part/tab for resupply, shows Warehouses 
     assert.ok(allFind(host, (e) => e.textContent?.includes('can only provide 0.0 Units, while the quantity to order is 10.0 Units.')).length >= 1);
     assert.equal(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Order available quantity').length, 0);
     await React.act(async () => elProps(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Order full quantity')[0]).onClick());
-    assert.equal(read(committed, 'stock.warehouse.orderpoint', opRes.id).route_id, 'resupply');
-    assert.equal(read(committed, 'stock.warehouse.orderpoint', opRes.id).resupply_route_id, route.id);
+    assert.equal(read(committed, 'stock.warehouse.orderpoint', opRes.id).route_id, route.id);
     assert.equal(read(committed, 'stock.warehouse.orderpoint', opRes.id).qty_to_order_manual ?? null, null);
     assert.equal(search(committed, 'stock.picking').length, pickingsBefore);
 
@@ -964,8 +993,7 @@ test('7: ReplenishmentInfo hides vendor part/tab for resupply, shows Warehouses 
     await React.act(async () => elProps(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Select')[0]).onClick());
     assert.ok(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Order available quantity').length === 1);
     await React.act(async () => elProps(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Order available quantity')[0]).onClick());
-    assert.equal(read(committed, 'stock.warehouse.orderpoint', opRes.id).route_id, 'resupply');
-    assert.equal(read(committed, 'stock.warehouse.orderpoint', opRes.id).resupply_route_id, route.id);
+    assert.equal(read(committed, 'stock.warehouse.orderpoint', opRes.id).route_id, route.id);
     assert.equal(read(committed, 'stock.warehouse.orderpoint', opRes.id).qty_to_order_manual, 4);
     assert.equal(search(committed, 'stock.picking').length, search(db4, 'stock.picking').length);
 
@@ -980,8 +1008,7 @@ test('7: ReplenishmentInfo hides vendor part/tab for resupply, shows Warehouses 
     await React.act(async () => elProps(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Warehouses')[0]).onClick());
     assert.equal(allFind(host, (e) => e.tagName === 'TD' && String(elProps(e)?.className || '').includes('text-danger')).length, 0);
     await React.act(async () => elProps(allFind(host, (e) => e.tagName === 'BUTTON' && e.textContent === 'Select')[0]).onClick());
-    assert.equal(read(committed, 'stock.warehouse.orderpoint', opRes.id).route_id, 'resupply');
-    assert.equal(read(committed, 'stock.warehouse.orderpoint', opRes.id).resupply_route_id, route.id);
+    assert.equal(read(committed, 'stock.warehouse.orderpoint', opRes.id).route_id, route.id);
     assert.equal(search(committed, 'stock.picking').length, search(db15, 'stock.picking').length);
   } finally {
     await React.act(async () => root.unmount());
@@ -1002,7 +1029,7 @@ test('9: plan cache distinguishes effective resupply route when product route ch
   });
   const opRec = read(op.db, 'stock.warehouse.orderpoint', op.id);
   assert.equal(resolvedRulePlan(op.db, opRec, at).route, 'resupply');
-  assert.equal(resolvedRulePlan(op.db, { ...opRec, route_id: 'buy' }, at).route, 'buy');
-  assert.equal(resolvedRulePlan(op.db, { ...opRec, route_id: 'buy' }, at).leadDays, 9);
+  assert.equal(resolvedRulePlan(op.db, { ...opRec, route_id: companyRouteId(db, 'buy') }, at).route, 'buy');
+  assert.equal(resolvedRulePlan(op.db, { ...opRec, route_id: companyRouteId(db, 'buy') }, at).leadDays, 9);
   assert.equal(resolvedRulePlan(op.db, opRec, at).leadDays, 0);
 });

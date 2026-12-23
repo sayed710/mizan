@@ -27,7 +27,23 @@ export function Pivot({ db, model, records, groupBy, onDrill, onAxisChange, grou
   const rows = rowField ? groupRecords(db, model, records, rowField).filter((g) => g.records.length) : [];
   const cols = colField ? groupRecords(db, model, records, colField).filter((g) => g.records.length) : [];
   const cell = (recs) => fmt(aggregate(recs, measure, model));
-  const inCol = (recs, col) => recs.filter((r) => col.records.includes(r));
+  // Each record's columns, found once, so a row splits into its cells in one pass (not a search per row and column).
+  const colsOf = new Map();
+  cols.forEach((c, i) => {
+    for (const r of c.records) {
+      const at = colsOf.get(r);
+      if (!at) colsOf.set(r, [i]);
+      else if (at.at(-1) !== i) at.push(i);
+    }
+  });
+  const cellsOf = new Map();
+  const split = (recs) => {
+    if (cellsOf.has(recs)) return cellsOf.get(recs);
+    const buckets = cols.map(() => []);
+    for (const r of recs) for (const i of colsOf.get(r) ?? []) buckets[i].push(r);
+    cellsOf.set(recs, buckets);
+    return buckets;
+  };
   const cellNode = (recs) => {
     const text = cell(recs);
     if (onDrill && recs.length > 0) {
@@ -42,7 +58,7 @@ export function Pivot({ db, model, records, groupBy, onDrill, onAxisChange, grou
 
   const exportCsv = () => {
     const head = [t(listFields?.[rowField]?.label ?? models[model].fields[rowField]?.label ?? ''), ...cols.map((c) => t(c.label)), t('Total')];
-    const body = rows.map((r) => [t(r.label), ...cols.map((c) => aggregate(inCol(r.records, c), measure, model)), aggregate(r.records, measure, model)]);
+    const body = rows.map((r) => [t(r.label), ...split(r.records).map((recs) => aggregate(recs, measure, model)), aggregate(r.records, measure, model)]);
     const csv = [head, ...body].map((line) => line.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' }));
@@ -73,7 +89,7 @@ export function Pivot({ db, model, records, groupBy, onDrill, onAxisChange, grou
             {rows.map((r) => (
               <tr key={String(r.key)}>
                 <th scope="row">{onDrill ? <button type="button" className="tax-drill-toggle" onClick={() => onDrill(r.records)}>{t(r.label)}</button> : t(r.label)}</th>
-                {cols.map((c) => <td key={String(c.key)} className="num">{cellNode(inCol(r.records, c))}</td>)}
+                {split(r.records).map((recs, i) => <td key={String(cols[i].key)} className="num">{cellNode(recs)}</td>)}
                 <td className="num"><b>{cellNode(r.records)}</b></td>
               </tr>
             ))}

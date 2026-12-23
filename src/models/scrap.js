@@ -8,6 +8,7 @@ import { defaultStockLocationId, locationWarehouseId, mainWarehouse, scrapLocati
 import { deliver, moveValued } from './valuation.js';
 import { lineDestination } from './putaway.js';
 import { childLocationIds } from './location-strategy.js';
+import { freeTakenReservations } from './free-reservation.js';
 import { moveQuantStock } from './quant.js';
 import { consigned, consignmentOn, ownerError, sameOwner } from './consignment.js';
 
@@ -16,6 +17,9 @@ function lotByName(db, productId, name, company) {
   return (db.records['stock.lot'] ?? [])
     .find((l) => l.product_id === productId && l.name === name && (l.company_id ?? 1) === company) ?? null;
 }
+
+/** Odoo's Insufficient Quantity To Scrap warning, with what the location holds. */
+export const insufficientScrapMessage = (product, qty, available, location) => `${product.name}: Insufficient Quantity To Scrap. The scrap of ${qty} is more than the ${available} at ${location.complete_name || location.name}. Scrap anyway?`;
 
 /** Default source location for a scrap linked to `picking`, else the company's warehouse stock location. */
 export function scrapSourceLocationId(db, picking, company = 1, line = null) {
@@ -64,8 +68,14 @@ function availableAtLocation(db, product, source, lot, company, owner = null) {
     .reduce((sum, q) => sum + (Number(q.quantity) || 0), 0);
 }
 
-/** Write off a quantity at a location (and lot), book loss valuation, and create a draft replenishment if requested. */
-export function validateScrap(db, scrap, date = today()) {
+/**
+ * Write off a quantity at a location (and lot), book loss valuation, and create a draft replenishment if requested.
+ * Scrapping more than the location holds asks first, as Odoo's Insufficient Quantity warning
+ * (`stock.warn.insufficient.qty.scrap`); scrapped anyway, the stock goes negative. `confirmInsufficient` answers it
+ * (true: scrap anyway, false: keep the draft); without it the user is asked, and where no one can be asked
+ * (no browser prompt) the scrap is refused.
+ */
+export function validateScrap(db, scrap, date = today(), { confirmInsufficient } = {}) {
   if (scrap.state === 'done') throw new Error('This scrap is already done');
   const product = read(db, 'product', scrap.product_id);
   const qty = Number(scrap.scrap_qty) || 0;
@@ -93,7 +103,12 @@ export function validateScrap(db, scrap, date = today()) {
     if (product.type === 'goods') {
       const available = availableAtLocation(db, product, source, lot, company, owner);
       if (available < qty - 1e-8) {
-        throw new Error(`Only ${available} ${product.name} in stock at ${location.complete_name || location.name}`);
+        // Without the browser's prompt nobody can answer the warning, so only an explicit answer scraps anyway.
+        if (confirmInsufficient === undefined && typeof confirm !== 'function') {
+          throw new Error(`Only ${available} ${product.name} in stock at ${location.complete_name || location.name}`);
+        }
+        const ok = confirmInsufficient ?? confirm(insufficientScrapMessage(product, qty, available, location));
+        if (!ok) return db;
       }
     }
     let next = db;
@@ -141,6 +156,9 @@ export function validateScrap(db, scrap, date = today()) {
       picking_id: scrap.picking_id ?? move.id,
       scrap_picking_id: move.id,
     });
+    // Stock scrapped from under a reservation is given back by its holders, the transfer it was scrapped from first
+    // (Odoo's scrap is a move of that transfer).
+    next = freeTakenReservations(db, next, { company, first: scrap.picking_id ?? null });
     if (scrap.should_replenish) {
       const whId = locationWarehouseId(next, read(next, 'stock.location', source)) ?? mainWarehouse(next, company)?.id;
       const wh = whId ? read(next, 'stock.warehouse', whId) : null;

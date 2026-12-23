@@ -30,7 +30,7 @@ export const nextSequence = (db, model, step = 10) =>
 export const SHARED_MODELS = new Set(['res.bank', 'res.partner', 'res.partner.category', 'res.partner.industry', 'product', 'product.combo', 'account.account', 'account.journal', 'res.currency', 'product.pricelist', 'discuss.channel',
   'mail.activity', 'mail.activity.type', 'mail.template', 'sms.template', 'hr.department', 'website.page', 'mailing.list', 'mailing.contact', 'lunch.product', 'room.room', 'appointment.type',
   'account.tax', 'account.cash.rounding', 'uom.category', 'uom.uom', 'product.packaging', 'account.payment.term', 'account.fiscal.position', 'delivery.carrier', 'crm.team', 'hr.payroll.structure', 'hr.payslip.input.type', 'product.public.category',
-  'account.incoterm', 'account.account.tag', 'account.asset.model', 'account.analytic.plan', 'account.analytic.account', 'account.payment.method', 'payment.method', 'res.country.group', 'account.return.audit.cycle']);
+  'account.incoterm', 'account.account.tag', 'account.asset.model', 'account.analytic.plan', 'account.analytic.account', 'account.payment.method', 'payment.method', 'res.country.group', 'account.return.audit.cycle', 'ir.sequence']);
 let activeCompany = null; // null = no filtering (server, tests)
 export const setActiveCompany = (id) => { activeCompany = Number(id) || null; };
 export const getActiveCompany = () => activeCompany;
@@ -191,6 +191,7 @@ function stripComputed(model, vals) {
 let author = 'Admin';
 /** Name stamped on chatter messages created by this client/process. */
 export const setAuthor = (name) => { author = name; };
+export const currentAuthor = () => author;
 
 const message = (model, resId, body, kind, record, source, meta = null) => ({
   id: crypto.randomUUID(),
@@ -675,8 +676,25 @@ export const updateSettings = (db, vals) => {
   return { ...db, settings: { ...db.settings, ...cleanVals } };
 };
 
+/** ISO 8601 week of a `YYYY-MM-DD` day as a sortable key, e.g. `2026-W05` (Odoo's `date:week` grouping). */
+export function isoWeekKey(day) {
+  const d = new Date(`${String(day).slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return false;
+  const thursday = new Date(d);
+  thursday.setUTCDate(d.getUTCDate() + 3 - ((d.getUTCDay() + 6) % 7));
+  const year = thursday.getUTCFullYear();
+  const week = 1 + Math.floor((thursday.getTime() - Date.UTC(year, 0, 1)) / 604800000);
+  return `${year}-W${String(week).padStart(2, '0')}`;
+}
+
+// Dates group by month unless the field asks for another interval (`groupInterval: 'day' | 'week'`).
 const groupKey = (field, v) => {
-  if (field.type === 'date' || field.type === 'datetime') return v ? v.slice(0, 7) : false;
+  if (field.type === 'date' || field.type === 'datetime') {
+    if (!v) return false;
+    if (field.groupInterval === 'day') return String(v).slice(0, 10);
+    if (field.groupInterval === 'week') return isoWeekKey(v);
+    return String(v).slice(0, 7);
+  }
   if (field.type === 'boolean') return !!v;
   if (field.type === 'many2many') return Array.isArray(v) && v.length ? [...v].sort((a, b) => a - b).join(',') : false;
   return v ?? false;
@@ -685,7 +703,10 @@ const groupKey = (field, v) => {
 export function groupLabel(db, field, key) {
   if (key === false || key == null || key === '') return field.type === 'boolean' ? 'No' : 'None';
   switch (field.type) {
-    case 'date': case 'datetime': return new Date(key + '-01T00:00').toLocaleDateString(dateLocale, { month: 'long', year: 'numeric' });
+    case 'date': case 'datetime':
+      if (field.groupInterval === 'day') return new Date(`${key}T00:00`).toLocaleDateString(dateLocale, { day: 'numeric', month: 'short', year: 'numeric' });
+      if (field.groupInterval === 'week') return `W${Number(String(key).slice(6))} ${String(key).slice(0, 4)}`;
+      return new Date(key + '-01T00:00').toLocaleDateString(dateLocale, { month: 'long', year: 'numeric' });
     case 'selection': return field.options.find((o) => o[0] === key)?.[1] ?? key;
     case 'many2one': {
       const rec = read(db, field.relation, key);
@@ -727,7 +748,9 @@ export function groupRecords(db, model, records, name, context = {}) {
         : [],
   );
   for (const r of records) {
-    let k = groupKey(field, field.compute ? field.compute(r, db) : r[name]);
+    // A lazy field read through the ORM carries its own getter that keeps the first value: grouping reuses it.
+    const value = !field.compute ? r[name] : field.lazy && Object.getOwnPropertyDescriptor(r, name)?.get ? r[name] : field.compute(r, db);
+    let k = groupKey(field, value);
     if (isStageRel && typeof k === 'string') {
       const match = stageList.find((s) => s.name.toLowerCase() === k.toLowerCase() || (k === 'won' && s.is_won));
       if (match) k = match.id;
@@ -765,10 +788,22 @@ export function aggregate(records, measure, model = null) {
   return records.reduce((s, r) => s + (Number(r[measure]) || 0), 0);
 }
 
+/**
+ * The active filter ids that count: a filter hidden by a setting (`hiddenWhen`, e.g. Expired without Expiration Dates)
+ * stays in the search or a favourite but neither filters nor shows until the setting is back.
+ */
+export function effectiveFilterIds(filterGroups, activeIds, db = null) {
+  if (!db) return activeIds;
+  const hidden = new Set(filterGroups.flat().filter((f) => f.hiddenWhen?.(db)).map((f) => f.id));
+  return hidden.size ? activeIds.filter((id) => !hidden.has(id)) : activeIds;
+}
+
 /** Filters in the same group are OR-ed, groups are AND-ed (search-panel semantics). */
 export function applyFilters(model, records, activeIds, db = null, filterGroups = null) {
-  const groups = (filterGroups ?? models[model].filters ?? [])
-    .map((g) => g.filter((f) => activeIds.includes(f.id)))
+  const all = filterGroups ?? models[model].filters ?? [];
+  const active = effectiveFilterIds(all, activeIds, db);
+  const groups = all
+    .map((g) => g.filter((f) => active.includes(f.id)))
     .filter((g) => g.length);
   return records.filter((r) => groups.every((g) => g.some((f) => f.fn(r, db))));
 }

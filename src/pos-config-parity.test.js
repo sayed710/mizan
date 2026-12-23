@@ -838,7 +838,10 @@ test('shared product POS valuation opens and consumes only the session company s
   db = create(db, 'stock.quant', { product_id: prod.id, location_id: loc2.id, company_id: company.id, quantity: 3 }).db;
   const old = create(db, 'stock.valuation.layer', { product_id: prod.id, company_id: 1, date: '0001-01-01', quantity: 2, value: 20, remaining_qty: 2, remaining_value: 20, unit_cost: 10, kind: 'in' }); db = old.db;
   db = startSession(db, 0, cfg.id).db;
-  assert.throws(() => payOrder(db, { lines: [{ product_id: prod.id, qty: 4, price_unit: 30, tax: 0 }], method: method.id }), /not enough stock/i);
+  // More than the session company holds is sold anyway (Odoo 20 negative stock), out of that company's stock only.
+  const oversold = (payOrder(db, { lines: [{ product_id: prod.id, qty: 4, price_unit: 30, tax: 0 }], method: method.id }).db.records['stock.valuation.layer'] ?? []).filter((l) => l.product_id === prod.id);
+  assert.equal(oversold.find((l) => l.id === old.id).remaining_qty, 2);
+  assert.equal(oversold.filter((l) => l.company_id === company.id).reduce((sum, l) => sum + l.remaining_qty, 0), -1);
   const paid = payOrder(db, { lines: [{ product_id: prod.id, qty: 1, price_unit: 30, tax: 0 }], method: method.id });
   const ls = (paid.db.records['stock.valuation.layer'] ?? []).filter((l) => l.product_id === prod.id);
   assert.equal(ls.find((l) => l.id === old.id).remaining_qty, 2);
@@ -911,7 +914,7 @@ test('migration 11 repairs schema 10 databases by resolving tenders within order
     seq: { ...base.seq, 'pos.payment.method': 102, 'pos.config': 2, 'pos.order': 1 },
   };
   const repaired = migrate(schema10Db);
-  assert.equal(repaired.schema_version, 115);
+  assert.equal(repaired.schema_version, 118);
   const order = read(repaired, 'pos.order', 1);
   assert.equal(order.payment_method_id, 102, 'Order tender repaired to match the configuration payment method');
   assert.equal(order.payment_ids[0].payment_method_id, 102);

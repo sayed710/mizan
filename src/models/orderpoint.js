@@ -1,6 +1,6 @@
 // Reordering rules (stock.warehouse.orderpoint) for automated and manual replenishment.
 import { create, read, search, write } from '../orm.js';
-import { isFieldEdited, pad, today } from './common.js';
+import { addDays, pad, today } from './common.js';
 import { stockUomId, unitsCompatible } from './uom.js';
 import { ensureMainWarehouse, mainWarehouse } from './warehouse.js';
 import {
@@ -11,14 +11,15 @@ import {
   computeLeadHorizonDate,
   computeOrderpointVendorId,
   computeQtyToOrder,
-  defaultRuleRoute,
   getForecast,
   getForecastAtHorizon,
   getOnHand,
   getQtyInProgress,
   orderpointRoute,
   qtyToOrderMax,
+  resolvedRulePlan,
 } from './orderpoint-forecast.js';
+import { manufactureBom } from './rule-lead-days.js';
 import {
   computeDailyDemand,
   computeMinMaxFromDemand,
@@ -27,8 +28,9 @@ import {
   MIN_MAX_BASED_ON_OPTIONS,
 } from './orderpoint-demand.js';
 import { forecastHref } from './forecast-pool.js';
-import { buyOrderpoint } from './orderpoint-buy.js';
-import { defaultOrderpointRoute, effectiveResupplyRoute, orderpointResupplyError, resupplyOrderpoint } from './orderpoint-resupply.js';
+import { buyOrderpoint, buyOrderpointOrder } from './orderpoint-buy.js';
+import { orderpointRouteError, pullOrderpoint, resupplyOrderpoint } from './orderpoint-resupply.js';
+import { effectiveRouteId, legacyOrderpointVals, orderpointRouteFits, orderpointSupply } from './orderpoint-route.js';
 import { deleteUnusedAutoOrderpoints, hasManualQty, orderpointWarnings, orderWithNotice } from './orderpoint-auto.js';
 import {
   computeSnoozeInfo,
@@ -61,6 +63,72 @@ export {
   orderpointWarnings,
 };
 
+/**
+ * A draft manufacturing order of `qty` for a rule (or a rule-like object with an `origin`). With `date` (when the goods
+ * are needed: the Replenish window's Scheduled Date, or a reordering rule's procurement date) it is due then and starts
+ * the bill of materials' manufacturing lead time earlier, as Odoo's _prepare_mo_vals sets date_deadline and date_start
+ * (_get_date_planned) from the procurement date.
+ */
+export function manufactureOrderpoint(db, op, prod, qty, { date = null } = {}) {
+  // Odoo _get_matching_bom (_bom_find, bom_type 'normal'): the bill of materials the lead days are counted from.
+  const bom = manufactureBom(db, prod ?? read(db, 'product', op.product_id), op.company_id ?? 1);
+  if (!bom) throw new Error(`${prod?.name || 'Product'}: create a bill of materials to manufacture`);
+  return create(db, 'mrp.production', {
+    product_id: op.product_id,
+    bom_id: bom.id,
+    product_qty: qty,
+    state: 'draft',
+    origin: op.origin ?? 'Replenishment',
+    company_id: op.company_id ?? 1,
+    ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
+    ...(date ? { date_start: addDays(date, -(Number(bom.produce_delay) || 0)), date_deadline: date } : {}),
+    ...(op.move_dest_picking_id ? { move_dest_picking_id: op.move_dest_picking_id } : {}),
+  });
+}
+
+/**
+ * The dates a reordering rule's ordering gives what it creates (Odoo _procure_orderpoint_confirm: the procurement is
+ * due its lead days from today, the lead horizon less the company's horizon; each pull rule's move is due its delay
+ * earlier, so the buy or manufacture step is due the pull rules' delays before the need). `need`: the need's date,
+ * `supply`: the buy or manufacture step's date, `orderDate`: the RFQ's order date (Odoo date_order: the supply date
+ * less the vendor's lead time).
+ */
+export function orderpointDates(db, op, at = today()) {
+  const plan = resolvedRulePlan(db, op, at);
+  const need = addDays(at, plan.leadDays);
+  const supply = addDays(need, -(plan.lead?.pull ?? 0));
+  const vendorDelay = Number(plan.chosen?.seller?.delay) || 0;
+  return { need, supply, orderDate: addDays(supply, -vendorDelay), vendorDelay };
+}
+
+/**
+ * A reordering rule with the date its buy step is due (`supply_date`), for its RFQ: the line is due then and a new
+ * RFQ is ordered the lead time of the vendor the RFQ goes to earlier (orderpoint-buy.js; Odoo _run_buy picks the
+ * supplier for the quantity ordered, then _prepare_purchase_order: date_planned less that supplier's delay), which can
+ * be another vendor than the one the lead days were counted with.
+ */
+export const datedBuyRule = (op, { supply }) => ({ ...op, supply_date: supply });
+
+/**
+ * A buy or manufacture rule reached through make-to-order pulls (Odoo: the pull rule's move asks its source for the
+ * goods, and the rule found there buys or manufactures): the transfers into the reordering rule's location, waiting
+ * for the order, with the purchase line or manufacturing order linked to the first of them, then the purchase or manufacturing order.
+ * Returns { db, id } (id: the order made or extended), the database unchanged with id null when there is no vendor to
+ * buy from, or null when the chain has no transfers (a buy or manufacture rule into the location itself). `at` dates
+ * the transfers, `buyAt` the purchase, `date` the manufacturing order; `dates` (orderpointDates) gives the purchase
+ * its buy step's date (datedBuyRule).
+ */
+export function supplyThroughPulls(db, op, prod, supply, qty, at, { date = null, buyAt = at, dates = null } = {}) {
+  if (!['buy', 'manufacture'].includes(supply?.kind) || !supply.chain?.steps?.length) return null;
+  const known = new Set((db.records['stock.picking'] ?? []).map((p) => p.id));
+  const pulled = pullOrderpoint(db, op, supply.chain, qty, at, { supplied: true });
+  const firstId = (pulled.records['stock.picking'] ?? []).map((p) => p.id).filter((id) => !known.has(id)).sort((a, b) => a - b)[0] ?? null;
+  const linked = { ...op, move_dest_picking_id: firstId };
+  if (supply.kind === 'manufacture') return manufactureOrderpoint(pulled, linked, prod, qty, { date });
+  const bought = buyOrderpointOrder(pulled, dates ? datedBuyRule(linked, dates) : linked, prod, qty, buyAt);
+  return bought.orderId ? { db: bought.db, id: bought.orderId } : { db, id: null };
+}
+
 function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
   let next = db;
   const orderedIds = [];
@@ -76,23 +144,22 @@ function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
     if (!(qty > 0)) continue;
 
     const prod = read(next, 'product', op.product_id);
-    const resupplyRoute = effectiveResupplyRoute(next, op, prod);
-    if (resupplyRoute || op.route_id === 'resupply') {
-      next = resupplyOrderpoint(next, op, resupplyRoute, qty, at);
-    } else if (orderpointRoute(op, prod) === 'manufacture') {
-      const bom = search(next, 'mrp.bom').find((b) => b.product_id === op.product_id);
-      if (!bom) throw new Error(`${prod?.name || 'Product'}: create a bill of materials to manufacture`);
-      next = create(next, 'mrp.production', {
-        product_id: op.product_id,
-        bom_id: bom.id,
-        product_qty: qty,
-        state: 'draft',
-        origin: 'Replenishment',
-        company_id: op.company_id ?? 1,
-        ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
-      }).db;
+    // Odoo _procure_orderpoint_confirm: the rule found for the location (the rule's own route first) is run.
+    const supply = orderpointSupply(next, op, prod);
+    const dates = orderpointDates(next, op, at);
+    // The pulls are due at the need, the buy or manufacture step behind them the pull rules' delays earlier.
+    const throughPulls = supplyThroughPulls(next, op, prod, supply, qty, dates.need, { date: dates.supply, buyAt: at, dates });
+    if (throughPulls) {
+      if (!throughPulls.id) continue;
+      next = throughPulls.db;
+    } else if (supply.kind === 'resupply') {
+      next = resupplyOrderpoint(next, op, supply.route, qty, dates.need);
+    } else if (supply.kind === 'pull') {
+      next = pullOrderpoint(next, op, supply.chain, qty, dates.need);
+    } else if (supply.kind === 'manufacture') {
+      next = manufactureOrderpoint(next, op, prod, qty, { date: dates.supply }).db;
     } else {
-      const bought = buyOrderpoint(next, op, prod, qty, at);
+      const bought = buyOrderpoint(next, datedBuyRule(op, dates), prod, qty, at);
       if (bought === next) continue;
       next = bought;
     }
@@ -165,9 +232,6 @@ export function syncProductOrderpoint(db, prod) {
     (o) => o.product_id === prod.id && o.location_id === locId && (o.company_id ?? 1) === company,
   );
 
-  const bom = search(next, 'mrp.bom').find((b) => b.product_id === prod.id);
-  const route = defaultRuleRoute(prod, Boolean(bom));
-
   if (!existing) {
     const seq = (next.seq?.['stock.warehouse.orderpoint'] ?? 0) + 1;
     next = create(next, 'stock.warehouse.orderpoint', {
@@ -178,7 +242,6 @@ export function syncProductOrderpoint(db, prod) {
       product_min_qty: min,
       product_max_qty: Math.max(max, min),
       trigger: 'auto',
-      route_id: route,
       company_id: company,
       active: true,
     }).db;
@@ -240,17 +303,20 @@ export const orderpointModels = {
         },
       },
       company_id: { type: 'many2one', relation: 'res.company', label: 'Company', readonly: true },
+      // Odoo 20 route_id: empty, the rules found for the location decide (effective_route_id shows which route).
       route_id: {
-        type: 'selection',
-        label: 'Route',
-        options: [['buy', 'Buy'], ['manufacture', 'Manufacture'], ['resupply', 'Resupply from Warehouse']],
-      },
-      resupply_route_id: {
         type: 'many2one',
         relation: 'stock.route',
-        label: 'Resupply Route',
-        domain: (route, r) => route.active !== false && Boolean(route.supplied_wh_id) && route.supplied_wh_id === r?.warehouse_id,
-        hideWhen: (r) => r?.route_id !== 'resupply' && !r?.resupply_route_id,
+        label: 'Route',
+        domain: (route, r, db) => (db ? orderpointRouteFits(db, route, r) : route.active !== false),
+      },
+      effective_route_id: {
+        type: 'many2one',
+        relation: 'stock.route',
+        label: 'Effective Route',
+        readonly: true,
+        help: 'Either the route set directly or the one computed to be used by this replenishment',
+        compute: (r, db) => effectiveRouteId(db, r),
       },
       supplier_id: {
         type: 'many2one',
@@ -362,36 +428,34 @@ export const orderpointModels = {
         qty_to_order_manual: null,
         warehouse_id: wh?.id ?? 1,
         location_id: wh?.lot_stock_id ?? null,
-        route_id: 'buy',
+        route_id: null,
         company_id: db ? (db.settings?.current_company_id ?? 1) : 1,
       };
     },
+    // Callers older than stock.route routes may still send the old selection (orderpoint-route.js legacyOrderpointVals).
+    prepareCreate: (db, vals) => legacyOrderpointVals(db, vals, vals?.company_id ?? db.settings?.current_company_id ?? 1),
+    prepareWrite: (db, vals, before) => legacyOrderpointVals(db, vals, before?.company_id ?? vals?.company_id ?? 1),
     onRead: (r, db) => (
       effectiveBasedOn(r.min_max_based_on) !== 'custom' ? { ...r, daily_demand: computeDailyDemand(db, r) } : r
     ),
-    onchange: (r, key, db, context) => {
-      const keepRoute = isFieldEdited('route_id', context);
+    onchange: (r, key, db) => {
+      // A route the rule can no longer use (another warehouse's resupply route, one that cannot supply the location) is cleared.
+      const routeOut = (rec) => (rec.route_id && !orderpointRouteFits(db, read(db, 'stock.route', rec.route_id), rec) ? { route_id: null } : {});
+      // Odoo purchase_stock show_supplier: the vendor pricelist applies while the rule buys.
+      const supplierOut = (rec) => (rec.supplier_id && orderpointSupply(db, rec).kind !== 'buy' ? { supplier_id: null } : {});
       if (key === 'product_id' && r.product_id) {
-        const p = read(db, 'product', r.product_id);
-        const route = keepRoute ? r.route_id : defaultOrderpointRoute(db, r, p);
-        const nextRec = { ...r, route_id: route, supplier_id: null };
+        const nextRec = { ...r, ...routeOut(r), supplier_id: null };
         return {
-          ...(keepRoute ? {} : { route_id: route, ...(route !== 'resupply' ? { resupply_route_id: null } : {}) }),
+          ...routeOut(r),
           supplier_id: null,
           ...(effectiveBasedOn(r.min_max_based_on) !== 'custom' ? { daily_demand: computeDailyDemand(db, nextRec) } : {}),
         };
       }
-      if (key === 'route_id' && (!r.route_id || r.route_id === 'manufacture')) return { supplier_id: null, resupply_route_id: null };
-      if (key === 'route_id' && r.route_id === 'resupply') return { supplier_id: null };
-      if (key === 'route_id' && r.route_id === 'buy') return { resupply_route_id: null };
-      if (key === 'warehouse_id') {
-        const out = {};
-        if (r.resupply_route_id && read(db, 'stock.route', r.resupply_route_id)?.supplied_wh_id !== r.warehouse_id) out.resupply_route_id = null;
-        if (!r.id && r.product_id && !keepRoute) {
-          const route = defaultOrderpointRoute(db, r, read(db, 'product', r.product_id));
-          out.route_id = route;
-          if (route !== 'resupply') out.resupply_route_id = null;
-        }
+      // Odoo purchase_stock _inverse_route_id: clearing the route clears the vendor pricelist.
+      if (key === 'route_id') return !r.route_id && r.supplier_id ? { supplier_id: null } : supplierOut(r);
+      if (key === 'warehouse_id' || key === 'location_id') {
+        const out = routeOut(r);
+        Object.assign(out, supplierOut({ ...r, ...out }));
         if (effectiveBasedOn(r.min_max_based_on) !== 'custom') out.daily_demand = computeDailyDemand(db, { ...r, ...out });
         return out;
       }
@@ -402,7 +466,7 @@ export const orderpointModels = {
           return { product_max_qty: r.product_min_qty };
         }
       }
-      if (['min_max_based_on', 'min_max_based_on_factor', 'location_id'].includes(key) && effectiveBasedOn(r.min_max_based_on) !== 'custom') {
+      if (['min_max_based_on', 'min_max_based_on_factor'].includes(key) && effectiveBasedOn(r.min_max_based_on) !== 'custom') {
         return { daily_demand: computeDailyDemand(db, r) };
       }
       return {};
@@ -454,7 +518,7 @@ export const orderpointModels = {
           && (op.company_id ?? 1) === (r.company_id ?? 1),
       );
       if (duplicate) return 'A reordering rule already exists for this product and location';
-      return orderpointResupplyError(db, before, r);
+      return orderpointRouteError(db, before, r);
     },
     list: [
       'product_id', 'location_id', 'qty_on_hand', 'qty_forecast', 'route_id', 'vendor_id', 'trigger', 'product_min_qty', 'product_max_qty',
@@ -475,7 +539,7 @@ export const orderpointModels = {
       return next;
     },
     listWarnings: (r, db) => orderpointWarnings(r, db),
-    optionalList: ['warehouse_id', 'qty_in_progress', 'supplier_id', 'snooze_info'],
+    optionalList: ['warehouse_id', 'effective_route_id', 'qty_in_progress', 'supplier_id', 'snooze_info'],
     editableList: ['qty_to_order_manual', 'product_min_qty', 'product_max_qty', 'replenishment_uom_id', 'route_id', 'trigger'],
     groupBys: ['warehouse_id', 'location_id', 'product_id', 'product_categ_id', 'trigger'],
     filters: [
@@ -534,7 +598,7 @@ export const orderpointModels = {
       title: 'name',
       prepare: (r, db) => (effectiveBasedOn(r?.min_max_based_on) !== 'custom' && r?.product_id ? { ...r, daily_demand: computeDailyDemand(db, r) } : r),
       groups: [
-        ['product_id', 'location_id', 'warehouse_id', 'route_id', 'resupply_route_id', 'supplier_id', 'vendor_id', 'trigger', 'active', 'auto_created'],
+        ['product_id', 'location_id', 'warehouse_id', 'route_id', 'effective_route_id', 'supplier_id', 'vendor_id', 'trigger', 'active', 'auto_created'],
         ['product_min_qty', 'product_max_qty', 'replenishment_uom_id', 'qty_to_order_manual', 'deadline_date', 'snoozed_until', 'snooze_reason'],
         ['qty_on_hand', 'qty_forecast', 'qty_in_progress', 'qty_to_order_computed', 'qty_to_order', 'lead_days', 'lead_horizon_date'],
         ['min_max_based_on', 'min_max_based_on_factor', 'daily_demand'],

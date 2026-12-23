@@ -1,6 +1,8 @@
 import { create, read, search, write } from '../orm.js';
-import { transitLocationId } from './stock-location.js';
+import { locationWarehouseId, transitLocationId } from './stock-location.js';
 import { createChain, ensureWarehouseLocations, warehouseStepPath } from './warehouse.js';
+import { ruleChain, stepForecast } from './rule-steps.js';
+import { addDays, today } from './common.js';
 
 export { transitLocationId };
 
@@ -36,6 +38,9 @@ export function resupplyWarehouseError(db, wh, before = null) {
 const findResupplyRoute = (db, suppliedId, supplierId) => search(db, 'stock.route', { includeArchived: true })
   .find((r) => r.supplied_wh_id === suppliedId && r.supplier_wh_id === supplierId);
 
+/** Odoo _get_inter_warehouse_route_values: a resupply route applies on products, categories and warehouses, not on order lines. */
+export const RESUPPLY_ROUTE_FLAGS = Object.freeze({ product_selectable: true, product_categ_selectable: true, warehouse_selectable: true, sale_selectable: false });
+
 function upsertResupplyRoute(db, supplied, supplier, active, sentRoutes) {
   const name = resupplyRouteName(supplied.name, supplier.name);
   const existing = findResupplyRoute(db, supplied.id, supplier.id);
@@ -55,7 +60,8 @@ function upsertResupplyRoute(db, supplied, supplier, active, sentRoutes) {
     company_id: supplied.company_id ?? 1,
     supplied_wh_id: supplied.id,
     supplier_wh_id: supplier.id,
-    rule_ids: [{ sequence: 10, action: 'stock' }],
+    ...RESUPPLY_ROUTE_FLAGS,
+    supply_rule_ids: [{ sequence: 10, action: 'stock' }],
   }).db;
 }
 
@@ -97,7 +103,10 @@ const stepSpecs = (wh, path, lines, isOutgoing) => path.slice(1).map((location_d
   move_ids: lines.map((l) => ({ ...l })),
 }));
 
-/** Create a linked `S -> transit -> W` resupply transfer chain reusing warehouse step paths and `createChain`. */
+/**
+ * Create a linked `S -> transit -> W` resupply transfer chain reusing warehouse step paths and `createChain`. `link`
+ * adds values to every transfer (e.g. the sale it serves), `move` to the move of `product_id` (e.g. its order line).
+ */
 export function resupplyChain(db, opts = {}) {
   const routeRec = typeof opts.route === 'number' ? read(db, 'stock.route', opts.route) : opts.route;
   if (opts.route && (!routeRec?.supplied_wh_id || !routeRec?.supplier_wh_id)) throw new Error('Select a resupply route');
@@ -109,7 +118,7 @@ export function resupplyChain(db, opts = {}) {
   if (!s || !w) throw new Error('Select existing warehouses');
   if (s.id === w.id) throw new Error('Select two different warehouses');
   if ((s.company_id ?? 1) !== (w.company_id ?? 1)) throw new Error('Resupply warehouses must belong to the same company');
-  const lines = opts.lines?.length ? opts.lines : opts.product_id && Number(opts.qty) > 0 ? [{ product_id: opts.product_id, qty: Number(opts.qty) }] : [];
+  const lines = opts.lines?.length ? opts.lines : opts.product_id && Number(opts.qty) > 0 ? [{ product_id: opts.product_id, qty: Number(opts.qty), ...(opts.move ?? {}) }] : [];
   if (!lines.length) throw new Error('Add at least one move line');
   if (!s.lot_stock_id || !w.lot_stock_id) {
     next = ensureWarehouseLocations(ensureWarehouseLocations(next, s.id), w.id);
@@ -121,14 +130,46 @@ export function resupplyChain(db, opts = {}) {
   next = ensured.db;
   const sPath = warehouseStepPath(next, s, 'outgoing', ensured.id);
   const wPath = warehouseStepPath(next, w, 'incoming', ensured.id);
-  const specs = [...stepSpecs(s, sPath, lines, true), ...stepSpecs(w, wPath, lines, false)];
+  const fixed = [...stepSpecs(s, sPath, [], true), ...stepSpecs(w, wPath, [], false)];
+  const route = routeRec ?? search(next, 'stock.route').find((r) => r.supplied_wh_id === w.id && r.supplier_wh_id === s.id);
+  const groups = new Map();
+  for (const line of lines) {
+    const specs = (route && resupplyRuleSpecs(next, route, w, line.product_id, opts.date)) || fixed.map(({ move_ids: _none, ...spec }) => spec);
+    const key = JSON.stringify(specs);
+    if (!groups.has(key)) groups.set(key, { specs, lines: [] });
+    groups.get(key).lines.push(line);
+  }
   const vals = {
     company_id: company,
     origin: opts.origin ?? routeRec?.name ?? '',
     ...(opts.date ? { scheduled_date: opts.date } : {}),
     ...(opts.orderpoint_id ? { orderpoint_id: opts.orderpoint_id } : {}),
+    ...(opts.link ?? {}),
   };
-  return createChain(next, specs, vals);
+  return [...groups.values()].reduce((acc, group) => createChain(acc, group.specs.map(({ date_offset: offset, ...spec }) => ({
+    ...spec, move_ids: group.lines.map((l) => ({ ...l, ...(offset && l.date ? { date: addDays(l.date, offset) } : {}) })),
+  })), vals), next);
+}
+
+/**
+ * The steps of a resupply read from the route's rules (Odoo create_resupply_routes): the need in the supplied
+ * warehouse's stock pulls from transit, which pulls from the supplier warehouse's stock; each side's push rules add
+ * its other steps once the step before is done (push-steps.js). Every step is an internal transfer (transit stock is no company stock). Null when the rules do
+ * not lead from the supplier's stock through transit.
+ */
+function resupplyRuleSpecs(db, route, w, productId, date) {
+  const chain = ruleChain(db, productId, w.lot_stock_id, { route_ids: [route.id], warehouse_id: w.id, company_id: w.company_id ?? 1 });
+  if (!chain?.steps.length || chain.supply || !chain.reached || !chain.steps.some((step) => read(db, 'stock.location', step.location_id)?.usage === 'transit')) return null;
+  const shifted = chain.steps.some((step) => step.offset);
+  return chain.steps.map((step) => {
+    const wh = step.warehouse_id ?? locationWarehouseId(db, read(db, 'stock.location', step.location_id)) ?? w.id;
+    return {
+      warehouse_id: wh, location_id: step.location_id, location_dest_id: step.location_dest_id, picking_type: 'internal',
+      ...(step.picking_type_id ? { picking_type_id: step.picking_type_id } : {}),
+      ...stepForecast(db, step),
+      ...(shifted ? { scheduled_date: addDays(date ?? today(), step.offset), date_offset: step.offset } : {}),
+    };
+  });
 }
 
 const isTransit = (db, id) => Boolean(id && read(db, 'stock.location', id)?.usage === 'transit');
@@ -146,7 +187,10 @@ function transitSourceAllowed(db, p, src, dest) {
   }
   if (p.move_orig_picking_id) {
     const orig = read(db, 'stock.picking', p.move_orig_picking_id);
-    const origDest = orig?.location_dest_id === src.id || (orig?.move_ids ?? []).some((l) => l.location_dest_id === src.id);
+    // An open step whose goods are needed in transit (its forecasted location) brings them there through the step its
+    // push rule adds once it is done; the receipt then waits for that step instead (push-steps.js).
+    const origDest = orig?.location_dest_id === src.id || (orig?.move_ids ?? []).some((l) => l.location_dest_id === src.id)
+      || (orig && orig.state !== 'done' && orig.forecasted_location_id === src.id);
     if (!orig || !origDest) return false;
     const dup = (db.records['stock.picking'] ?? []).some(
       (x) => x.id !== p.id && !x.backorder_id && x.move_orig_picking_id === orig.id && x.state !== 'cancel',

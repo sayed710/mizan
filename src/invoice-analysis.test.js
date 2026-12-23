@@ -26,9 +26,9 @@ function buildInvoiceAnalysisFixture() {
   const categB = create(db, 'product.category', { name: 'Services' });
   db = categB.db;
 
-  const prodA = create(db, 'product', { name: 'Laptop', type: 'goods', categ_id: categA.id, list_price: 500, standard_price: 300 });
+  const prodA = create(db, 'product', { name: 'Laptop', type: 'goods', categ_id: categA.id, list_price: 500, cost: 300 });
   db = prodA.db;
-  const prodB = create(db, 'product', { name: 'Consulting', type: 'service', categ_id: categB.id, list_price: 100, standard_price: 0 });
+  const prodB = create(db, 'product', { name: 'Consulting', type: 'service', categ_id: categB.id, list_price: 100, cost: 0 });
   db = prodB.db;
 
   const parentPartner = create(db, 'res.partner', { name: 'Acme Corp', is_company: true, country: 'Egypt' });

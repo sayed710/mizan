@@ -1,19 +1,20 @@
 // Pure reporting helpers for Moves History (stock.picking lines) and Stock by Location (stock.quant).
 import { getActiveCompany, read } from '../orm.js';
 import { dayOf, today } from './common.js';
-import { pastRemoval } from './location-strategy.js';
-import { heldQty, quantReservationMap } from './picking.js';
+import { pastRemoval, productExpiryOn } from './location-strategy.js';
+import { heldQty, pickingDisplayState, quantReservationMap } from './picking.js';
 import { categoryPath } from './productconfig-helpers.js';
 import { lineDestination } from './putaway.js';
 import { uomForLegacy } from './uom.js';
 
 const EPS = 1e-8;
 const activeCompany = (db, companyId) => companyId ?? getActiveCompany() ?? db.settings?.current_company_id ?? 1;
-const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
+export const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
 const isAppliedCount = (p) => p.origin === 'Physical Inventory' && p.state === 'done';
 
 export const MOVE_STATUS_LABELS = {
   draft: 'Draft',
+  waiting_another: 'Waiting Another Move',
   waiting: 'Waiting',
   ready: 'Ready',
   done: 'Done',
@@ -40,11 +41,12 @@ function buildLocationLabelMap(db) {
   return { byId, labelOf: (id) => (id ? memo.get(id) ?? '' : '') };
 }
 
-function buildScrapPickingIds(db, company, locById) {
+/** Transfers that carried a done scrap, in `company` (every company when null). */
+export function buildScrapPickingIds(db, company, locById) {
   const ids = new Set();
   const pickingById = new Map((db.records['stock.picking'] ?? []).map((p) => [p.id, p]));
   for (const s of db.records['stock.scrap'] ?? []) {
-    if ((s.company_id ?? 1) !== company || s.state !== 'done') continue;
+    if ((company != null && (s.company_id ?? 1) !== company) || s.state !== 'done') continue;
     if (s.scrap_picking_id) { ids.add(s.scrap_picking_id); continue; }
     const p = s.picking_id ? pickingById.get(s.picking_id) : null;
     if (p && locById.get(p.location_dest_id)?.usage === 'inventory') ids.add(p.id);
@@ -52,7 +54,8 @@ function buildScrapPickingIds(db, company, locById) {
   return ids;
 }
 
-function moveKind(picking, fromLoc, toLoc, scrapIds) {
+/** What a transfer line did: scrap, inventory (adjustment), incoming, outgoing or internal. */
+export function moveKind(picking, fromLoc, toLoc, scrapIds) {
   if (scrapIds.has(picking.id)) return 'scrap';
   if (isAppliedCount(picking) || fromLoc?.usage === 'inventory' || toLoc?.usage === 'inventory') return 'inventory';
   if (picking.picking_type === 'incoming') return 'incoming';
@@ -101,7 +104,8 @@ function matchesMoveFilters(row, opts) {
   if (opts.statuses?.length) {
     const allowed = new Set();
     for (const s of opts.statuses) {
-      if (s === 'todo') { allowed.add('waiting'); allowed.add('ready'); }
+      if (s === 'todo') { allowed.add('waiting_another'); allowed.add('waiting'); allowed.add('ready'); }
+      else if (s === 'waiting') { allowed.add('waiting_another'); allowed.add('waiting'); }
       else allowed.add(s);
     }
     if (!allowed.has(row.status)) return false;
@@ -128,6 +132,10 @@ function buildMoveRow(p, line, lineIndex, ctx) {
   const fromId = line.location_id ?? p.location_id ?? null;
   const toId = lineDestination(p, line);
   const lot = line.lot_id ? lotById.get(line.lot_id) : (line.lot_name ? lotByName.get(`${product.id}|${line.lot_name}`) : null);
+  // A waiting line shows Odoo's "Waiting Another Move" while an earlier operation must bring its goods.
+  // Once per transfer: every line of it shares the transfer's status.
+  let status = ctx.statusOf.get(p.id);
+  if (status === undefined) ctx.statusOf.set(p.id, (status = pickingDisplayState(db, p)));
   return {
     id: `${p.id}:${lineIndex}`,
     pickingId: p.id,
@@ -149,8 +157,8 @@ function buildMoveRow(p, line, lineIndex, ctx) {
     partnerName: p.partner_id ? (partners.get(p.partner_id)?.name ?? '') : '',
     qty: isDone ? doneQty(line) : (Number(line.qty) || 0),
     uomName: uomNameFor(db, product, uoms),
-    status: p.state || 'draft',
-    statusLabel: MOVE_STATUS_LABELS[p.state] ?? p.state ?? '',
+    status,
+    statusLabel: MOVE_STATUS_LABELS[status] ?? status,
     kind: moveKind(p, locById.get(fromId), locById.get(toId), scrapIds),
   };
 }
@@ -160,7 +168,7 @@ export function movesHistory(db, options = {}) {
   const company = activeCompany(db, options.companyId);
   const { byId: locById, labelOf: locLabel } = buildLocationLabelMap(db);
   const scrapIds = buildScrapPickingIds(db, company, locById);
-  const ctx = { db, locById, locLabel, scrapIds, ...buildLookups(db, company) };
+  const ctx = { db, locById, locLabel, scrapIds, statusOf: new Map(), ...buildLookups(db, company) };
   const rows = [];
 
   for (const p of db.records['stock.picking'] ?? []) {
@@ -216,7 +224,7 @@ function reservedProductIds(db, company) {
 }
 
 function isLotExpired(db, lot, refDate) {
-  if (!lot) return false;
+  if (!lot || !productExpiryOn(db)) return false;
   if (pastRemoval(db, lot, refDate)) return true;
   return Boolean(lot.expiration_date && dayOf(lot.expiration_date) <= dayOf(refDate));
 }
@@ -244,6 +252,7 @@ export function stockByLocation(db, options = {}) {
   }
 
   const rows = [];
+  const expiryOn = productExpiryOn(db);
   for (const q of candidates) {
     const product = products.get(q.product_id);
     const lot = q.lot_id ? lotById.get(q.lot_id) : null;
@@ -266,8 +275,9 @@ export function stockByLocation(db, options = {}) {
       // Consignment: whose goods these are (Odoo stock.quant owner_id).
       ownerId: q.owner_id ?? null,
       ownerName: q.owner_id ? (read(db, 'res.partner', q.owner_id)?.name ?? '') : '',
-      expirationDate: lot?.expiration_date || '',
-      removalDate: lot?.removal_date || '',
+      // Expiration Dates off: lots have no dates to show (Odoo product_expiry adds them).
+      expirationDate: (expiryOn && lot?.expiration_date) || '',
+      removalDate: (expiryOn && lot?.removal_date) || '',
       isExpired: expired,
       quantity: qty,
       reserved,

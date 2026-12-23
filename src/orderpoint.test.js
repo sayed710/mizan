@@ -9,6 +9,7 @@ import { replenish } from './models/routes.js';
 import { runScheduledJobs } from './models/scheduler.js';
 import { migrate } from './migrations.js';
 import { applyDiff, diffDb } from './sync.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 
 // Register orderpoint models in case not yet registered
 Object.assign(models, orderpointModels);
@@ -43,7 +44,7 @@ test('forecast math calculates on-hand from location and children, plus incoming
     product_min_qty: 15,
     product_max_qty: 30,
     trigger: 'auto',
-    route_id: 'buy',
+    route_id: companyRouteId(db, 'buy'),
   });
   db = opRes.db;
   const opId = opRes.id;
@@ -110,7 +111,7 @@ test('ordering brings forecast to max, rounding up to vendor minimum and packagi
     product_min_qty: 20,
     product_max_qty: 50,
     trigger: 'auto',
-    route_id: 'buy',
+    route_id: companyRouteId(db, 'buy'),
   });
   db = opRes.db;
   let op = read(db, 'stock.warehouse.orderpoint', opRes.id);
@@ -147,11 +148,11 @@ test('Buy route creates a draft RFQ or extends/merges into an existing draft RFQ
 
   const op1 = create(db, 'stock.warehouse.orderpoint', {
     product_id: p1.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 25, trigger: 'manual', route_id: 'buy',
+    product_min_qty: 10, product_max_qty: 25, trigger: 'manual', route_id: companyRouteId(db, 'buy'),
   });
   const op2 = create(op1.db, 'stock.warehouse.orderpoint', {
     product_id: p2.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 5, product_max_qty: 15, trigger: 'manual', route_id: 'buy',
+    product_min_qty: 5, product_max_qty: 15, trigger: 'manual', route_id: companyRouteId(op1.db, 'buy'),
   });
   db = op2.db;
 
@@ -183,8 +184,8 @@ test('replenishment keeps separate durable requirements for rules sharing a prod
   const vendor = search(base, 'res.partner').find((p) => p.is_company);
   const product = create(base, 'product', { name: 'Shared reorder product', type: 'goods', cost: 10, vendor_id: vendor.id });
   const location = create(product.db, 'stock.location', { name: 'Second stock', usage: 'internal', company_id: 1 });
-  const first = create(location.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: stockLocId, product_min_qty: 1, product_max_qty: 10, route_id: 'buy' });
-  const second = create(first.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: location.id, product_min_qty: 1, product_max_qty: 20, route_id: 'buy' });
+  const first = create(location.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: stockLocId, product_min_qty: 1, product_max_qty: 10, route_id: companyRouteId(location.db, 'buy') });
+  const second = create(first.db, 'stock.warehouse.orderpoint', { product_id: product.id, warehouse_id: wh.id, location_id: location.id, product_min_qty: 1, product_max_qty: 20, route_id: companyRouteId(first.db, 'buy') });
   const order = orderpointModels['stock.warehouse.orderpoint'].listActions.find((action) => action.label === 'Order').run;
   let db = order(second.db, [first.id, second.id]).db;
   const rfq = search(db, 'purchase.order').find((po) => po.origin === 'Replenishment' && po.partner_id === vendor.id);
@@ -209,7 +210,7 @@ test('Manufacture route creates a draft manufacturing order from BoM', () => {
 
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: table.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 5, product_max_qty: 12, trigger: 'manual', route_id: 'manufacture',
+    product_min_qty: 5, product_max_qty: 12, trigger: 'manual', route_id: companyRouteId(db, 'manufacture'),
   });
   db = op.db;
 
@@ -232,11 +233,11 @@ test('scheduler runs auto trigger automatically and ignores manual trigger', () 
 
   const opAuto = create(db, 'stock.warehouse.orderpoint', {
     product_id: pAuto.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'auto', route_id: 'buy',
+    product_min_qty: 10, product_max_qty: 20, trigger: 'auto', route_id: companyRouteId(db, 'buy'),
   });
   const opManual = create(opAuto.db, 'stock.warehouse.orderpoint', {
     product_id: pManual.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: 'buy',
+    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: companyRouteId(opAuto.db, 'buy'),
   });
   db = opManual.db;
 
@@ -259,7 +260,7 @@ test('snooze delays rule until snoozed_until date, and automate switches to auto
 
   const op = create(db, 'stock.warehouse.orderpoint', {
     product_id: prod.id, warehouse_id: wh.id, location_id: stockLocId,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: 'buy',
+    product_min_qty: 10, product_max_qty: 20, trigger: 'manual', route_id: companyRouteId(db, 'buy'),
   });
   db = op.db;
 
@@ -360,11 +361,11 @@ test('company isolation ensures orderpoints and replenishment respect company bo
   // Orderpoints in Company 1 and Company 2
   const op1 = create(db, 'stock.warehouse.orderpoint', {
     product_id: p1.id, warehouse_id: wh.id, location_id: wh.lot_stock_id,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'auto', route_id: 'buy', company_id: 1,
+    product_min_qty: 10, product_max_qty: 20, trigger: 'auto', route_id: companyRouteId(db, 'buy'), company_id: 1,
   });
   const op2 = create(op1.db, 'stock.warehouse.orderpoint', {
     product_id: p2.id, warehouse_id: wh2.id, location_id: loc2.id,
-    product_min_qty: 10, product_max_qty: 20, trigger: 'auto', route_id: 'buy', company_id: 2,
+    product_min_qty: 10, product_max_qty: 20, trigger: 'auto', route_id: companyRouteId(op1.db, 'buy', 2), company_id: 2,
   });
   db = op2.db;
 

@@ -40,7 +40,6 @@ function createTax(db, { name, type_tax_use, amount, tax_account_id, company_id 
     type_tax_use,
     amount_type: 'percent',
     amount,
-    tax_account_id,
     company_id,
     invoice_repartition_line_ids: [
       { repartition_type: 'base', factor_percent: 100 },

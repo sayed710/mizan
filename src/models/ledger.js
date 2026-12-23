@@ -282,6 +282,17 @@ export const isBalanced = (lines = [], currency = null) =>
     return Number.isFinite(value) && Math.abs(value - roundCurrency(value, currency)) < 1e-9;
   })) && lines.reduce((s, l) => s + currencyUnits(l.debit, currency) - currencyUnits(l.credit, currency), 0) === 0;
 
+/**
+ * Why `account` cannot be newly selected on a journal item or invoice line: archived (Odoo 20) or
+ * carrying Odoo 18's `deprecated` flag, which Odoo 18 refused exactly like Odoo 20 refuses an archived
+ * account (account.move.line `_check_constrains_account_id_journal_id` / `write`, account.move `_post`).
+ */
+export function retiredLineAccountError(account) {
+  if (account?.active === false) return 'Archived accounts cannot be selected on journal items or invoice lines';
+  if (account?.deprecated) return 'Deprecated accounts cannot be selected on journal items or invoice lines';
+  return null;
+}
+
 /** Accounts legitimately carried by linked posted documents (used when system workflows settle, copy, or reverse them). */
 export function historicalOriginAccounts(db, originIds, { includeCashBasisTargets = false } = {}) {
   const allowed = new Set();
@@ -1331,7 +1342,8 @@ export function postEntry(db, { journal, journal_id = null, date = today(), ref 
     if (!accId) throw new Error(`Account not found: ${l.account}`);
     const acc = read(db, 'account.account', accId);
     if (!acc) throw new Error(`Account not found: ${accId}`);
-    if (acc.active === false && !allowedArchived.has(acc.id)) throw new Error('Archived accounts cannot be selected on journal items or invoice lines');
+    const retired = allowedArchived.has(acc.id) ? null : retiredLineAccountError(acc);
+    if (retired) throw new Error(retired);
     if (company && !accountInCompany(acc, company)) throw new Error(`Account ${acc.code || acc.name} belongs to another company`);
 
     // Keep both columns non-negative: a negative debit is a credit and vice versa.
@@ -1713,6 +1725,41 @@ export function isPaymentMatched(db, payment, excludeLineId = null) {
   return matches.some((lineId) => !excludeLineId || lineId !== excludeLineId);
 }
 
+/**
+ * Odoo 20 books no entry for a payment whose method line has no outstanding account. Mizan keeps its journal and
+ * company fallbacks, so this mode needs the company to opt in (`payments_without_entry`) and no outstanding account
+ * to resolve for the payment; otherwise the payment is booked exactly as before.
+ */
+export function noEntryPaymentAllowed(db, journal, company, inbound, methodLine = null) {
+  if (read(db, 'res.company', company ?? 1)?.payments_without_entry !== true || !isLiquidityJournal(journal)) return false;
+  return !outstandingAccount(db, journal, company ?? 1, inbound, methodLine);
+}
+
+/** A posted invoice payment that has no journal entry; the bank match of its invoice settles it. */
+export const isNoEntryPayment = (p) => Boolean(p && p.state === 'posted' && !p.move_id && p.invoice_id != null
+  && !p.is_internal_transfer && !p.is_tax_payment && !p.return_id);
+
+const noEntryIndexes = new WeakMap();
+
+/** Posted no-entry payments of an invoice, built once per immutable payments array. */
+export function noEntryPaymentsOf(db, invoiceId) {
+  const records = db.records?.['account.payment'];
+  if (!records?.length) return [];
+  let index = noEntryIndexes.get(records);
+  if (!index) {
+    index = new Map();
+    for (const p of records) {
+      if (isNoEntryPayment(p)) index.set(p.invoice_id, [...(index.get(p.invoice_id) ?? []), p]);
+    }
+    noEntryIndexes.set(records, index);
+  }
+  return index.get(invoiceId) ?? [];
+}
+
+/** No-entry payments of an invoice that no bank statement line has matched yet, in payment order. */
+export const pendingNoEntryPayments = (db, invoice) => (invoice?.id == null ? [] : noEntryPaymentsOf(db, invoice.id)
+  .filter((p) => !isPaymentMatched(db, p)).sort((a, b) => a.id - b.id));
+
 const paymentStatementLinesCache = new WeakMap();
 
 /** Statement lines currently matched to a payment, using the same index as matching guards. */
@@ -1768,6 +1815,7 @@ function reconcileIndex(db) {
     for (const allocation of statement.allocations ?? []) {
       markPaymentMove(allocation.payment_move_id, statement.id);
       for (const paymentId of allocation.payment_ids ?? []) markPaymentId(paymentId, statement.id);
+      for (const paymentId of allocation.no_entry_payment_ids ?? []) markPaymentId(paymentId, statement.id);
     }
     if (statement.state === 'reconciled') {
       markPaymentMove(statement.payment_move_id, statement.id);

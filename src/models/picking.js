@@ -1,11 +1,14 @@
 // Transfer operations: availability/reservation, validation of done quantities with backorders, and returns.
 import { queuedDeliveryMail } from './delivery-mail.js';
-import { create, getActiveCompany, read, search, write } from '../orm.js';
+import { queuedDeliverySms } from './delivery-sms.js';
+import { productSupplyKind } from './product-routes.js';
+import { create, getActiveCompany, read, readStoredField, search, write } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
 import { lineToStockQty } from './uom.js';
-import { defaultStockLocationId, effectivePickingType } from './stock-location.js';
+import { defaultStockLocationId, effectivePickingType, mainWarehouse } from './stock-location.js';
 import { childLocationIds, pastRemoval, removalOrder } from './location-strategy.js';
 import { lineDestination } from './putaway.js';
+import { freeTakenReservations } from './free-reservation.js';
 import {
   applyPackageReservation, applyPackageValidationUpdates, isReusablePackage,
   prepareValidationPackageData, validatePackagesBeforeMove,
@@ -76,10 +79,32 @@ const lotNameLookup = (db) => {
 /** Free stock of the default location and its shelves after reservations in the active company; lots past their removal date are not free. */
 export function freeQty(db, productId, exceptPickingId = null, exceptMoId = null) {
   const company = getActiveCompany() ?? db.settings?.current_company_id ?? 1;
+  return freeQtyAt(db, productId, { company, exceptPickingId, exceptMoId });
+}
+
+/** The quants of `productId` that are free to use in `locationId` and its shelves for `company` (lots past their removal date are not). */
+const usableQuants = (db, productId, company, locationId) => {
+  const places = childLocationIds(db, locationId);
+  return (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId && (q.company_id ?? 1) === company && places.has(q.location_id) && !(q.lot_id && pastRemoval(db, q.lot_id)));
+};
+
+/**
+ * Free stock of `productId` in `locationId` (default: the company's stock location) and its shelves for `company`,
+ * after reservations, in the product's stock unit (Odoo product free_qty read with a location context, as the
+ * Take From Stock, if unavailable, Trigger Another Rule method does at the rule's source).
+ */
+export function freeQtyAt(db, productId, { company = getActiveCompany() ?? db.settings?.current_company_id ?? 1, locationId = null, exceptPickingId = null, exceptMoId = null } = {}) {
   const location = defaultStockLocationId(db, company);
-  const places = childLocationIds(db, location);
+  if (locationId && locationId !== location) {
+    // Another location: what its quants hold, less what is reserved on them (a database without quants keeps its
+    // stock in the default location only).
+    const usable = usableQuants(db, productId, company, locationId);
+    if (!usable.length) return 0;
+    const allocation = quantReservationMap(db, productId, company, { exceptPickingId, exceptMoId });
+    return usable.reduce((sum, q) => sum + (Number(q.quantity) || 0) - (allocation.get(q.id) || 0), 0);
+  }
   const quants = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId);
-  const usable = quants.filter((q) => (q.company_id ?? 1) === company && places.has(q.location_id) && !(q.lot_id && pastRemoval(db, q.lot_id)));
+  const usable = usableQuants(db, productId, company, location);
   const onHand = quants.length ? usable.reduce((sum, q) => sum + q.quantity, 0)
     : company === (read(db, 'product', productId)?.company_id ?? 1) ? Number(read(db, 'product', productId)?.qty_available) || 0 : 0;
   if (quants.length) {
@@ -98,12 +123,25 @@ export function freeQty(db, productId, exceptPickingId = null, exceptMoId = null
  * Assign each open reservation once to matching company, location and lot quants. A reserved line without its own
  * location holds stock of the source itself before that of the shelves below it.
  */
-export function quantReservationMap(db, productId, company, { exceptPickingId = null, exceptMoId = null } = {}) {
+export function quantReservationMap(db, productId, company, options = {}) {
+  return allocateReservations(db, productId, company, options).reserved;
+}
+
+/**
+ * What the open reservations of a product hold beyond its stock: the part of their demand no quant covers once each
+ * has taken its share (quantReservationMap's order). Odoo keeps a move line's reservation within its quant, so stock
+ * taken from under a reservation leaves a shortfall to free (stock.move.line `_free_reservation`).
+ */
+export function reservationShortfall(db, productId, company, options = {}) {
+  return allocateReservations(db, productId, company, options).unmet;
+}
+
+function allocateReservations(db, productId, company, { exceptPickingId = null, exceptMoId = null } = {}) {
   const product = read(db, 'product', productId);
   const defaultLocation = defaultStockLocationId(db, company);
   const quants = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId && (q.company_id ?? 1) === company).sort((a, b) => a.id - b.id);
   const reserved = new Map(quants.map((q) => [q.id, 0]));
-  if (!quants.length) return reserved;
+  if (!quants.length) return { reserved, unmet: 0 };
   const orderedByLoc = new Map();
   const orderedFor = (loc) => {
     const key = loc ?? '';
@@ -128,6 +166,7 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
   }
   const deepest = deepestFirst(db, (d) => d.place);
   demands.sort((a, b) => constraints(b.lot, b.packageId, b.place, b.owner) - constraints(a.lot, a.packageId, a.place, a.owner) || deepest(a, b));
+  let unmet = 0;
   for (const demand of demands) {
     let left = demand.qty;
     for (const q of orderedFor(demand.location)) {
@@ -140,8 +179,35 @@ export function quantReservationMap(db, productId, company, { exceptPickingId = 
       reserved.set(q.id, reserved.get(q.id) + take); left -= take;
       if (left <= 1e-8) break;
     }
+    if (left > 1e-8) unmet += left;
   }
-  return reserved;
+  return { reserved, unmet };
+}
+
+const SALE_INDEX = new WeakMap();
+/** The purchase orders, manufacturing orders or transfers of a sale; indexed once per table state, as transfer lists ask for every row. */
+function ordersOfSale(db, model, saleId) {
+  const rows = db.records[model];
+  if (!rows) return [];
+  if (!SALE_INDEX.has(rows)) SALE_INDEX.set(rows, Map.groupBy(rows, (r) => r.sale_id));
+  return SALE_INDEX.get(rows).get(saleId) ?? [];
+}
+
+/**
+ * What the sale's own resupply chain brought into its warehouse's stock for an order line: the done steps of that
+ * chain (transfers of the sale whose moves of the line take the supplier's stock) that end in the stock, less what
+ * their returns took back out (a return of a return brings it in again).
+ */
+function resuppliedQty(db, order, line) {
+  const wh = read(db, 'stock.warehouse', order.warehouse_id) ?? mainWarehouse(db, order.company_id ?? 1);
+  if (!wh?.lot_stock_id) return 0;
+  const stock = childLocationIds(db, wh.lot_stock_id);
+  const done = ordersOfSale(db, 'stock.picking', order.id).filter((p) => p.state === 'done');
+  const moved = (p, counts = () => true) => (p.move_ids ?? []).filter((m) => m.so_line === line.so_line && m.product_id === line.product_id && counts(m))
+    .reduce((sum, m) => sum + (Number(m.qty) || 0), 0);
+  const returned = (p) => done.filter((r) => r.return_of === p.id).reduce((sum, r) => sum + moved(r) - returned(r), 0);
+  return done.filter((p) => !p.return_of && stock.has(p.location_dest_id) && !stock.has(p.location_id))
+    .reduce((sum, p) => { const qty = moved(p, (m) => m.procurement_route === 'stock'); return qty ? sum + qty - returned(p) : sum; }, 0);
 }
 
 /** Quantities on MTO moves must be supplied by this sale's own procurement. */
@@ -150,19 +216,23 @@ function procurementAvailable(db, picking, line) {
   const order = read(db, 'sale.order', picking.sale_id);
   const saleLine = order?.order_line?.[line.so_line];
   const product = read(db, 'product', line.product_id);
-  const route = line.procurement_route ?? product?.route;
-  if (!saleLine || !['mto_buy', 'mto_make'].includes(route)) return Infinity;
-  const supplied = route === 'mto_buy'
-    ? (db.records['purchase.order'] ?? []).filter((po) => po.sale_id === order.id && po.state === 'purchase').flatMap((po) => po.order_line ?? [])
+  const route = line.procurement_route ?? (product ? productSupplyKind(db, product) : undefined);
+  if (!saleLine || !['mto_buy', 'mto_make', 'mto_resupply'].includes(route)) return Infinity;
+  const supplied = route === 'mto_resupply' ? resuppliedQty(db, order, line)
+    : route === 'mto_buy'
+    ? ordersOfSale(db, 'purchase.order', order.id).filter((po) => po.state === 'purchase').flatMap((po) => po.order_line ?? [])
       .filter((l) => l.so_line === line.so_line && l.product_id === product.id)
       .reduce((sum, l) => sum + lineToStockQty(db, { ...l, qty: Number(l.qty_delivered) || 0 }, product), 0)
-    : (db.records['mrp.production'] ?? []).filter((mo) => mo.sale_id === order.id && mo.so_line === line.so_line && mo.state === 'done').reduce((sum, mo) => sum + Number(mo.product_qty || 0), 0);
+    : ordersOfSale(db, 'mrp.production', order.id).filter((mo) => mo.so_line === line.so_line && mo.state === 'done').reduce((sum, mo) => sum + Number(mo.product_qty || 0), 0);
   const delivered = lineToStockQty(db, { ...saleLine, qty: Number(saleLine.qty_delivered) || 0 }, product);
   return Math.max(0, supplied - delivered);
 }
 
 /**
  * Allocate constrained lines (lot, package, location, owner) first, then unrestricted demand from non-past-removal stock.
+ * `short` is the first line its free stock cannot cover; `blocked` the first of those whose stock is partly reserved
+ * for other operations, so that covering it would take that reservation. A line short where nothing is reserved is not
+ * blocked: what it takes beyond the stock on hand leaves it negative.
  * A line without an owner may use anyone's stock, as a reservation would; `strictOwner` (validation) limits it to stock
  * without an owner, which is what it moves.
  */
@@ -189,7 +259,9 @@ function pickingShortage(db, picking, moveLines, { strictOwner = false } = {}) {
     if (state.has(productId)) return state.get(productId);
     const all = (db.records['stock.quant'] ?? []).filter((q) => q.product_id === productId);
     if (!all.length) {
-      const entry = { quantBased: false, unquantFree: source === defaultLocation ? Math.max(0, freeQty(db, productId, picking.id)) : 0 };
+      const free = source === defaultLocation ? Math.max(0, freeQty(db, productId, picking.id)) : 0;
+      const onHand = source === defaultLocation ? Math.max(0, Number(read(db, 'product', productId)?.qty_available) || 0) : 0;
+      const entry = { quantBased: false, unquantFree: free, unquantHeld: Math.max(0, onHand - free) };
       state.set(productId, entry);
       return entry;
     }
@@ -203,19 +275,22 @@ function pickingShortage(db, picking, moveLines, { strictOwner = false } = {}) {
         ownerId: q.owner_id || null,
         past: q.lot_id ? pastRemoval(db, q.lot_id, date) : false,
         free: Math.max(0, q.quantity - (reserved.get(q.id) || 0)),
+        held: Math.min(reserved.get(q.id) || 0, Math.max(0, q.quantity)),
       }));
     const entry = { quantBased: true, buckets };
     state.set(productId, entry);
     return entry;
   };
-  let allocated = 0, short = null;
+  let allocated = 0, short = null, blocked = null;
   for (const line of lines) {
     const st = stateFor(line.product_id);
     let take = 0;
+    let held = 0;
     if (!st.quantBased) {
       const avail = line.lot_name ? 0 : st.unquantFree;
       take = Math.min(Math.max(0, line.qty), avail);
       st.unquantFree -= take;
+      held = line.lot_name ? 0 : st.unquantHeld;
     } else {
       let left = Math.max(0, line.qty);
       for (const b of line.places ? [...st.buckets].sort(ownFirst(line.location_id, (x) => x.locationId)) : st.buckets) {
@@ -223,6 +298,7 @@ function pickingShortage(db, picking, moveLines, { strictOwner = false } = {}) {
         if (line.package_id && b.packageId !== line.package_id) continue;
         if ((line.owner_id || strictOwner) && !sameOwner(b.ownerId, line.owner_id)) continue;
         if (line.places && !line.places.has(b.locationId)) continue;
+        held += b.held;
         const used = Math.min(left, b.free);
         b.free -= used;
         left -= used;
@@ -232,8 +308,9 @@ function pickingShortage(db, picking, moveLines, { strictOwner = false } = {}) {
     }
     allocated += take;
     if (line.qty > take + 1e-8 && !short) short = line;
+    if (line.qty > take + 1e-8 && held > 1e-8 && !blocked) blocked = line;
   }
-  return { short, allocated };
+  return { short, allocated, blocked };
 }
 
 /** Availability for outgoing and internal transfers at their source. */
@@ -367,8 +444,69 @@ function partlyReserved(line, chunks, isSerial) {
   return [...splitReservedLine(line, chunks, isSerial).map(held), ...(rest > EPS ? [{ ...line, quantity: 0, auto_qty: 0, qty: rest }] : [])];
 }
 
-/** Whether the transfer that brings this one its goods is still to be validated. */
-const awaitsStep = (db, picking) => picking.move_orig_picking_id != null && read(db, 'stock.picking', picking.move_orig_picking_id)?.state !== 'done';
+const SUPPLY_INDEX = new WeakMap();
+/** The rows of a table by the transfer they were ordered for (`move_dest_picking_id`); indexed once per table state. */
+function suppliesOf(db, model, linksOf, pickingId) {
+  const rows = db.records[model];
+  if (!rows) return [];
+  if (!SUPPLY_INDEX.has(rows)) SUPPLY_INDEX.set(rows, Map.groupBy(rows.flatMap((row) => linksOf(row).filter((l) => l.move_dest_picking_id).map((link) => ({ row, link }))), ({ link }) => link.move_dest_picking_id));
+  return SUPPLY_INDEX.get(rows).get(pickingId) ?? [];
+}
+
+/**
+ * Whether the purchase or manufacturing order made for this transfer (supplyThroughPulls) has still to bring its goods:
+ * Odoo's make-to-order move takes only what its origin move brings. A cancelled order, or one whose receipts were
+ * cancelled, brings nothing more: the transfer then takes what there is in stock.
+ */
+function awaitsSupply(db, picking) {
+  const bought = suppliesOf(db, 'purchase.order', (po) => po.order_line ?? [], picking.id);
+  const made = suppliesOf(db, 'mrp.production', (mo) => [mo], picking.id);
+  if (bought.some(({ link }) => Number(link.qty_delivered) > 0) || made.some(({ row }) => row.state === 'done')) return false;
+  return made.some(({ row }) => row.state !== 'cancel') || bought.some(({ row }) => row.state !== 'cancel'
+    && (row.state !== 'purchase' || (db.records['stock.picking'] ?? []).some((p) => p.purchase_id === row.id && !['done', 'cancel'].includes(p.state))));
+}
+
+/** Whether the transfer, or the order, that brings this one its goods is still to be done. */
+const awaitsStep = (db, picking) => (picking.move_orig_picking_id != null
+  ? readStoredField(db, 'stock.picking', picking.move_orig_picking_id, 'state') !== 'done' : awaitsSupply(db, picking));
+
+/**
+ * Odoo's state of one open line (stock.move): `waiting` ("Waiting Another Move") while the step before it or the order's
+ * own purchase or manufacturing has not brought its goods, `assigned` or `partially_available` for what it holds, and
+ * `confirmed` ("Waiting") when it waits for stock. A line that needs no stock is available at once.
+ */
+function lineState(db, picking, line) {
+  const demand = Number(line.qty) || 0;
+  if (!demand || !isGoods(db, line)) return 'assigned';
+  const held = heldQty(picking, line);
+  if (held >= demand - EPS) return 'assigned';
+  if (held > EPS) return 'partially_available';
+  return procurementAvailable(db, picking, line) < demand - EPS ? 'waiting' : 'confirmed';
+}
+
+/**
+ * Whether a waiting transfer waits for another operation rather than for stock (Odoo's `waiting` against `confirmed`,
+ * stock_picking.py `_compute_state` through stock_move.py `_get_relevant_state_among_moves`): a later step of a route
+ * whose previous step is not done, or a transfer whose lines wait on the order's procurement. "When all products are
+ * ready" waits for stock as soon as one line does; "As soon as possible" waits for another operation as soon as one
+ * line does.
+ */
+export function waitsAnotherOperation(db, picking) {
+  if (picking?.state !== 'waiting' || !RESERVING.includes(picking.picking_type)) return false;
+  if (awaitsStep(db, picking)) return true;
+  const states = (picking.move_ids ?? []).filter((l) => Number(l.qty) > 0).map((l) => lineState(db, picking, l)).filter((s) => s !== 'assigned');
+  if (!states.includes('waiting')) return false;
+  return shippingPolicy(db, picking) === 'one' ? !states.some((s) => s === 'confirmed' || s === 'partially_available') : true;
+}
+
+/** Odoo's transfer states in its order, with Mizan's keys: `waiting_another` is Odoo's `waiting`, `waiting` its `confirmed`. */
+export const PICKING_DISPLAY_STATES = [['draft', 'Draft'], ['waiting_another', 'Waiting Another Operation'], ['waiting', 'Waiting'], ['ready', 'Ready'], ['done', 'Done'], ['cancel', 'Cancelled']];
+
+/**
+ * The status Odoo shows for a transfer. Mizan stores one `waiting` state; it reads as "Waiting Another Operation" while
+ * another operation must bring the goods first, and as "Waiting" while the transfer waits for stock.
+ */
+export const pickingDisplayState = (db, picking) => (picking?.state === 'waiting' && db && waitsAnotherOperation(db, picking) ? 'waiting_another' : picking?.state ?? 'draft');
 
 /** Lines that differ only by quantity become one: a later delivery of stock can add to a place the line already uses. */
 export function joinHeld(lines) {
@@ -518,12 +656,21 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
       : backorder !== undefined ? backorder
         : !rest.length || typeof confirm !== 'function' || confirm('Create a backorder for the remaining quantities?');
   const sign = picking.picking_type === 'incoming' ? 1 : picking.picking_type === 'outgoing' ? -1 : 0;
-  // Stock reserved for other transfers or manufacturing orders cannot be shipped by this one.
-  if (sign < 0 || picking.picking_type === 'internal') {
-    const { short } = pickingShortage(db, picking, done, { strictOwner: true });
-    if (short && short.lot_name && ['lot', 'serial'].includes(read(db, 'product', short.product_id)?.tracking) && !(db.records['stock.lot'] ?? []).some((lot) => lot.name === short.lot_name && lot.product_id === short.product_id && (lot.company_id ?? 1) === (picking.company_id ?? 1))) throw new Error(`Lot ${short.lot_name} is not in stock`);
-    if (short?.location_id) throw new Error(`Not enough free stock for ${read(db, 'product', short.product_id)?.name ?? 'a product'} in ${read(db, 'stock.location', short.location_id)?.name ?? 'its location'}: use Unreserve and Check Availability to take it from other locations`);
-    if (short) throw new Error(`Not enough free stock for ${read(db, 'product', short.product_id)?.name ?? 'a product'}: the rest is reserved for other operations`);
+  const outgoing = sign < 0 || picking.picking_type === 'internal';
+  if (outgoing) {
+    // A quantity the user set beyond the free stock is shipped (Odoo 20): what is not on hand leaves the stock negative,
+    // and the stock other operations reserved is taken from them (freeTakenReservations below). A line left at its
+    // demand ships only what is reserved (Odoo's move quantity is the reserved one until the user sets it), so those
+    // lines are weighed by themselves and refused when short.
+    const { short: lacking } = pickingShortage(db, picking, done, { strictOwner: true });
+    if (lacking && lacking.lot_name && ['lot', 'serial'].includes(read(db, 'product', lacking.product_id)?.tracking) && !(db.records['stock.lot'] ?? []).some((lot) => lot.name === lacking.lot_name && lot.product_id === lacking.product_id && (lot.company_id ?? 1) === (picking.company_id ?? 1))) throw new Error(`Lot ${lacking.lot_name} is not in stock`);
+    const nameOf = (line) => read(db, 'product', line.product_id)?.name ?? 'a product';
+    const set = (l) => entered(l) && !autoQuantity(l);
+    const { short: unset, blocked } = lacking && done.some((l) => !set(l)) ? pickingShortage(db, picking, done.filter((l) => !set(l)), { strictOwner: true }) : {};
+    if (blocked?.location_id) throw new Error(`Not enough free stock for ${nameOf(blocked)} in ${read(db, 'stock.location', blocked.location_id)?.name ?? 'its location'}: use Unreserve and Check Availability to take it from other locations`);
+    if (blocked) throw new Error(`Not enough free stock for ${nameOf(blocked)}: the rest is reserved for other operations`);
+    if (unset?.location_id) throw new Error(`Not enough stock for ${nameOf(unset)} in ${read(db, 'stock.location', unset.location_id)?.name ?? 'its location'}: set the quantity to ship beyond the stock on hand, or use Unreserve and Check Availability to take it from other locations`);
+    if (unset) throw new Error(`Not enough stock for ${nameOf(unset)}: set the quantity to ship beyond the stock on hand`);
   }
   // A package keeps its name only when all of it leaves; a part of it arrives loose.
   const whole = sign > 0 ? null : wholePackages(db, done, picking.location_id ?? defaultStockLocationId(db, picking.company_id ?? 1), picking.company_id ?? 1);
@@ -536,9 +683,11 @@ export function validatePicking(db, picking, { backorder, apply, date = today() 
   const appliedDone = applied.move_ids ?? leaving;
   let next = write(applied.db ?? applied, 'stock.picking', picking.id, {
     state: 'done', date_done: date, move_ids: appliedDone.map(({ quantity, auto_qty, ...l }) => l),
-    package_history_ids: pkgPrep.historyRows, ...queuedDeliveryMail(db, picking),
+    package_history_ids: pkgPrep.historyRows, ...queuedDeliveryMail(db, picking), ...queuedDeliverySms(db, picking),
   });
   next = applyPackageValidationUpdates(next, pkgPrep, picking.id);
+  // Other operations give back the stock this one took from under their reservation, before a backorder reserves.
+  if (outgoing) next = freeTakenReservations(db, next, { company: picking.company_id ?? getActiveCompany() ?? 1, exceptPickingId: picking.id });
   let backorderId = null;
   if (rest.length && createBackorder) {
     // Odoo's _compute_scheduled_date: the earliest date of the moves left (a move without its own date has the transfer's).
@@ -567,7 +716,11 @@ const lotKey = (l) => `${l.product_id}|${l.lot_name ?? ''}`;
 const returnsOf = (db, picking, excludePickingId = null) => search(db, 'stock.picking')
   .filter((p) => p.return_of === picking.id && p.state !== 'cancel' && p.id !== excludePickingId);
 
-/** Per product, what a done transfer still has to return: its quantities minus those of its other returns. */
+/**
+ * Per product, what a done transfer still has to return: its quantities minus those of its other returns. A return is
+ * itself returned within what it moved (Odoo 20 `_create_return` on a return, `action_return_all`): each transfer of a
+ * chain of returns is limited by its own quantities and its own returns.
+ */
 export function returnableQty(db, picking, excludePickingId = null) {
   const left = new Map();
   for (const l of picking.move_ids ?? []) left.set(l.product_id, (left.get(l.product_id) ?? 0) + doneQty(l));
@@ -580,7 +733,6 @@ export function returnableQty(db, picking, excludePickingId = null) {
 /** Build the return operation type and returnable move lines for a done transfer. */
 export function buildReturnSpec(db, picking, { excludePickingId = null, allowEmpty = false } = {}) {
   if (picking.state !== 'done') throw new Error('Only done transfers can be returned');
-  if (picking.return_of) throw new Error('A return cannot be returned; create a new transfer instead');
   const left = returnableQty(db, picking, excludePickingId);
   const byLot = new Map();
   for (const p of returnsOf(db, picking, excludePickingId)) {

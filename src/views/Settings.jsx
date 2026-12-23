@@ -377,6 +377,9 @@ export function validateCompanySettingWrite(db, company, vals) {
   if (vals.days_to_purchase !== undefined && vals.days_to_purchase !== null && (!Number.isInteger(vals.days_to_purchase) || vals.days_to_purchase < 0)) {
     return 'Days to purchase must be a nonnegative integer';
   }
+  if (vals.security_lead !== undefined && vals.security_lead !== null && (!Number.isInteger(vals.security_lead) || vals.security_lead < 0)) {
+    return 'Security lead time must be a nonnegative integer';
+  }
   if (vals.annual_inventory_month !== undefined && vals.annual_inventory_month !== null && vals.annual_inventory_month !== '' && !ANNUAL_MONTH_OPTIONS.some(([key]) => key === vals.annual_inventory_month)) {
     return 'Select a valid annual inventory month';
   }
@@ -1161,6 +1164,12 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
       {/** Bank & Cash block */}
       <div className="settings-block" data-block="bank_cash">
         <h3>{t('Bank & Cash')}</h3>
+        {hasField('payments_without_entry') && (
+          <SettingRow id="payments_without_entry" label="Payments Without Journal Entry" description="Payments registered without an outstanding account post no journal entry; the bank match of the invoice settles it. Existing outstanding accounts keep booking as before.">
+            <input id="payments_without_entry" type="checkbox" checked={!!company?.payments_without_entry} disabled={readOnly || !company}
+              onChange={(e) => onWriteCompany({ payments_without_entry: e.target.checked })} />
+          </SettingRow>
+        )}
         <SettingRow
           id="bank_feeds"
           label="Bank Feeds"

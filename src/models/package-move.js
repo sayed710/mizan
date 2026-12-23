@@ -53,7 +53,7 @@ export function unpackPackageTree(db, pkg, assertAccess) {
     const qty = Number(q.quantity) || 0;
     const owner_id = q.owner_id || null;
     next = moveQuantStock(next, [{ product_id: q.product_id, location_id: q.location_id, lot_id: q.lot_id || null, package_id: pkg.id, owner_id, company_id: q.company_id ?? company, qty }], -1);
-    next = moveQuantStock(next, [{ product_id: q.product_id, location_id: q.location_id, lot_id: q.lot_id || null, package_id: null, owner_id, company_id: q.company_id ?? company, qty, arrival_order: arrivalOrder(q) }], 1);
+    next = moveQuantStock(next, [{ product_id: q.product_id, location_id: q.location_id, lot_id: q.lot_id || null, package_id: null, owner_id, company_id: q.company_id ?? company, qty, arrival_order: arrivalOrder(q), arrival_in_date: q.in_date ?? null }], 1);
   }
   return next;
 }

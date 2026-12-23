@@ -87,7 +87,7 @@ test('migration fills budget_type: both on legacy budgets and allows status chan
 
   // Migrating upgrades database to schema_version 78 and fills budget_type: 'both'
   const upgraded = migrate(unmigrated);
-  assert.equal(upgraded.schema_version, 115);
+  assert.equal(upgraded.schema_version, 118);
   assert.equal(read(upgraded, 'account.budget', 991).budget_type, 'both');
 
   // Status transition on migrated budget succeeds

@@ -21,6 +21,7 @@ import { ensureActivityTypes } from './models/mail.js';
 import { migrateTimeOff } from './models/timeoff.js';
 import { sanitizeAccountNumber } from './models/partnerbank.js';
 import { migrateOrderpoints } from './models/orderpoint.js';
+import { migrateOrderpointRoutes } from './models/orderpoint-route.js';
 import { migrateSupplierinfoCompany } from './models/purchaseplus.js';
 import { normalizeHorizontalGroupVals } from './models/configurableReports.js';
 import { migrateProductCategories } from './models/productconfig.js';
@@ -42,6 +43,8 @@ import { withRepartitionUseInTaxClosing } from './models/taxes.js';
 import { isValidCompanyAccount, isValidCompanyJournal } from './models/company.js';
 import { ensureIndirectCashFlowTags } from './models/cashFlowIndirect.js';
 import { ensureWarehousePickingTypes } from './models/picking-type.js';
+import { migrateStockRules } from './models/stock-rules.js';
+import { migrateProductRoutes } from './models/product-routes.js';
 
 export function migrateStages(db) {
   const next = db;
@@ -3150,6 +3153,15 @@ MIGRATIONS.push({ version: 115, name: 'stock-line-count-date', up: (db) => {
   if (!quants?.some((q) => !q.inventory_date)) return db;
   return { ...db, records: { ...db.records, 'stock.quant': quants.map((q) => (q.inventory_date ? q : { ...q, inventory_date: nextQuantInventoryDate(db, q.location_id, q.company_id) })) } };
 } });
+// Routes become rule based (Odoo stock.rule): each warehouse gets its Receipt and Delivery routes and its rules in the
+// MTO, Buy and Manufacture routes from its current steps, resupply routes get their transit rules, and the supply lines
+// routes kept before (rule_ids) move to supply_rule_ids, so procurement behaves as before.
+MIGRATIONS.push({ version: 116, name: 'stock-rules', up: migrateStockRules });
+// Products and categories carry Odoo's route_ids: a product's old supply selection becomes the global routes that supply
+// that way (Replenish on Order with Buy or Manufacture, or Dropship) with its single route, a category's route its routes.
+MIGRATIONS.push({ version: 117, name: 'product-route-ids', up: migrateProductRoutes });
+// Reordering rule route_id becomes a stock.route: Buy and Manufacture to the company's routes, resupply to its route.
+MIGRATIONS.push({ version: 118, name: 'orderpoint-route-ids', up: migrateOrderpointRoutes });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

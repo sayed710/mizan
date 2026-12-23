@@ -4,7 +4,7 @@ import { CHART_TEMPLATE_OPTIONS, chartTemplateInvariantError, hasPostedEntries, 
 import { create, read, updateSettings, write } from '../orm.js';
 import { fiscalPositionFor, lineTaxOf, productTax, taxAmount, taxGroups, taxSnapshot } from './taxes.js';
 import { DEFERRED_COMPUTATION_OPTIONS, DEFERRED_EXPENSE_GENERATION_OPTIONS, DEFERRED_PERIODICITY_OPTIONS, DEFERRED_REVENUE_GENERATION_OPTIONS, mapLegacyDeferredGenerationMethod, normalizeDeferredComputationMethod, postCompanyDeferrals } from './deferred.js';
-import { SHIPPING_POLICIES, companyRoundingMethod, today, validDate } from './common.js';
+import { SHIPPING_POLICIES, STOCK_CONFIRMATION_TYPES, companyRoundingMethod, today, validDate } from './common.js';
 import { companyCurrencyRecord, documentCurrency } from '../money.js';
 import { ensureReturnTypes } from './taxreturn.js';
 import { ensureStatementReports } from './statementReports.js';
@@ -315,7 +315,7 @@ export function withCompany(models) {
 // Accounting settings shown in General Settings are company controls and can only be changed by administrators over sync.
 const CONTROL_FIELDS = [
   'lock_date', 'sale_lock_date', 'purchase_lock_date', 'tax_lock_date', 'hard_lock_date',
-  'group_analytic_accounting', 'audit_trail', 'three_way_matching', 'autopost_bills', 'invoice_qr', 'quick_edit_mode', 'vat', 'tax_agency_name', 'tan', 'tax_agent_name', 'taan', 'company_iban', 'tax_periodicity', 'tax_start_date', 'account_return_reminder_day', 'account_tax_return_journal_id', 'tax_return_template',
+  'group_analytic_accounting', 'audit_trail', 'payments_without_entry', 'three_way_matching', 'autopost_bills', 'invoice_qr', 'quick_edit_mode', 'vat', 'tax_agency_name', 'tan', 'tax_agent_name', 'taan', 'company_iban', 'tax_periodicity', 'tax_start_date', 'account_return_reminder_day', 'account_tax_return_journal_id', 'tax_return_template',
   'fiscalyear_last_day', 'fiscalyear_last_month',
   'po_lock', 'po_double_validation', 'po_double_validation_amount',
   'currency_id', 'currency_provider', 'currency_interval_unit', 'currency_next_execution_date',
@@ -346,7 +346,7 @@ const CONTROL_FIELDS = [
   'down_payment_account_id', 'gain_account_id', 'loss_account_id',
   'rental_deposit_account_id', 'rental_withheld_deposit_account_id',
   ...Object.keys(STOCK_CHART_ROLES),
-  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'lc_journal_id', 'horizon_days', 'days_to_purchase', 'annual_inventory_month', 'annual_inventory_day', 'stock_move_email_validation', 'picking_policy', 'anglo_saxon_accounting',
+  'inventory_valuation', 'inventory_period', 'account_stock_journal_id', 'lc_journal_id', 'horizon_days', 'days_to_purchase', 'annual_inventory_month', 'annual_inventory_day', 'stock_move_email_validation', 'stock_text_confirmation', 'stock_confirmation_type', 'stock_sms_confirmation_template_id', 'picking_policy', 'anglo_saxon_accounting', 'use_security_lead', 'security_lead',
   'default_payroll_structure_id',
   'account_storno', 'account_check_printing_layout',
   'account_use_credit_limit', 'account_default_credit_limit',
@@ -454,6 +454,7 @@ function companyGuard(db, before, r, ctx) {
   const isDays = (value) => value == null || value === '' || (Number.isInteger(value) && value >= 0);
   if (!isDays(r.horizon_days)) return 'Replenishment horizon days must be a nonnegative integer';
   if (!isDays(r.days_to_purchase)) return 'Days to purchase must be a nonnegative integer';
+  if (!isDays(r.security_lead)) return 'Security lead time must be a nonnegative integer';
   if (r.annual_inventory_month != null && r.annual_inventory_month !== '' && !ANNUAL_MONTH_OPTIONS.some(([key]) => key === r.annual_inventory_month)) {
     return 'Select a valid annual inventory month';
   }
@@ -1111,9 +1112,15 @@ export const companyModels = {
       lc_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Default Landed Cost Journal' },
       horizon_days: { type: 'integer', label: 'Replenishment Horizon (Days)' }, // unset: 365
       days_to_purchase: { type: 'integer', label: 'Days to Purchase' },
+      // Odoo 20 sale_stock res.company security_lead, used while the Security Lead Time for Sales setting is on.
+      use_security_lead: { type: 'boolean', label: 'Security Lead Time for Sales', default: false, help: 'Margin of error for dates promised to customers. Products will be scheduled for delivery that many days earlier than the promised date, to cope with unexpected delays in the supply chain.' },
+      security_lead: { type: 'integer', label: 'Sales Safety Days', help: 'Margin of error for dates promised to customers. Products will be scheduled for procurement and delivery that many days earlier than the promised date, to cope with unexpected delays in the supply chain.' },
       annual_inventory_month: { type: 'selection', label: 'Annual Inventory Month', options: ANNUAL_MONTH_OPTIONS },
       annual_inventory_day: { type: 'integer', label: 'Annual Inventory Day' },
       stock_move_email_validation: { type: 'boolean', label: 'Confirmation Email', default: false },
+      stock_text_confirmation: { type: 'boolean', label: 'Text Confirmation', default: false },
+      stock_confirmation_type: { type: 'selection', label: 'Confirmation Type', options: STOCK_CONFIRMATION_TYPES, default: 'sms' },
+      stock_sms_confirmation_template_id: { type: 'many2one', relation: 'sms.template', label: 'SMS Template', help: 'SMS sent to the customer once the order is delivered.', domain: (tpl) => tpl.model === 'stock.picking' },
       picking_policy: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, default: 'direct' },
       scrap_location_id: { type: 'many2one', relation: 'stock.location', label: 'Scrap Location', readonly: true, lazy: true, compute: (c, db) => scrapLocationId(db, c.id) },
       intercompany_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Inter-company Purchase Journal' },
@@ -1250,6 +1257,7 @@ export const companyModels = {
       tax_cash_basis_journal_id: { type: 'many2one', relation: 'account.journal', label: 'Cash Basis Journal' },
       account_storno: { type: 'boolean', label: 'Storno accounting', default: false },
       three_way_matching: { type: 'boolean', label: 'Three-Way Matching' },
+      payments_without_entry: { type: 'boolean', label: 'Payments Without Journal Entry', help: 'Odoo 20 behaviour: a payment whose method line has no outstanding account posts no journal entry; the bank match settles the invoice.' },
       // Purchase approval and lock settings (purchase-order-control.js); unset means one step and editable orders.
       po_lock: { type: 'selection', label: 'Purchase Order Modification', options: PO_LOCK_OPTIONS, help: 'Purchase Order Modification used when you want to purchase order editable after confirm' },
       po_double_validation: { type: 'selection', label: 'Levels of Approvals', options: PO_DOUBLE_VALIDATION_OPTIONS, help: 'Provide a double validation mechanism for purchases' },

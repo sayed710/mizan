@@ -122,7 +122,7 @@ function setupTxr1Data({ template = 'generic' } = {}) {
       qty: 1,
       price_unit: 200,
       ...replaceTaxSnapshot(snapA),
-      taxIds: [saleTaxA.id, saleTaxB.id],
+      tax_ids: [saleTaxA.id, saleTaxB.id],
       tax_breakdown: [snapA, snapB],
     }],
   });

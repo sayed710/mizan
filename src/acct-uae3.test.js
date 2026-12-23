@@ -96,6 +96,9 @@ function setupUae() {
     vat: '100123456700003',
     email: 'billing@alnoor.ae',
     phone: '+97143001000',
+    company_registry: 'CN-1234567',
+    pint_ae_legal_id_type: 'TL',
+    pint_ae_legal_authority: 'Dubai DET',
   });
   db = withDefaultBankJournal(coRes.db, coRes.id);
   const co = coRes.id;
@@ -104,6 +107,7 @@ function setupUae() {
   db = upsertCurrencyRate(db, aed.id, { date: '2026-01-01', rate: 4, companyId: co });
 
   const tax = (name, use = 'sale') => search(db, 'account.tax').find((t) => t.company_id === co && t.type_tax_use === use && t.name === name).id;
+  db = write(db, 'account.tax', tax('0% EXT'), { tax_exemption_reason_code: 'DL8.46.2' });
   const partner = (vals) => {
     const r = create(db, 'res.partner', vals);
     db = r.db;
@@ -118,6 +122,9 @@ function setupUae() {
     city: 'Abu Dhabi',
     vat: '100987654300003',
     email: 'ap@horizon.ae',
+    company_registry: 'TL-998877',
+    pint_ae_legal_id_type: 'TL',
+    pint_ae_legal_authority: 'Abu Dhabi DED',
   });
   const buyerUs = partner({
     name: 'Pacific Imports Inc.',
@@ -207,8 +214,11 @@ test('UAE-3: standard 5% invoice to UAE VAT-registered customer emits valid PINT
   assert.equal(textOf(supplier, 'cac:PartyTaxScheme', 'cbc:CompanyID'), '100123456700003');
   assert.equal(textOf(supplier, 'cac:PartyTaxScheme', 'cac:TaxScheme', 'cbc:ID'), 'VAT');
   assert.equal(textOf(supplier, 'cac:PartyLegalEntity', 'cbc:RegistrationName'), 'Al Noor Trading LLC');
-  // No declared registration: the legal entity carries no CompanyID instead of a fabricated one.
-  assert.equal(textOf(supplier, 'cac:PartyLegalEntity', 'cbc:CompanyID'), null);
+  // IBR-150-AE: the declared registration goes out with its type and authority.
+  const sellerLegal = child(child(supplier, 'cac:PartyLegalEntity'), 'cbc:CompanyID');
+  assert.equal(sellerLegal.text, 'CN-1234567');
+  assert.equal(sellerLegal.attrs.schemeAgencyID, 'TL');
+  assert.equal(sellerLegal.attrs.schemeAgencyName, 'Dubai DET');
 
   // Buyer party
   const customer = child(child(root, 'cac:AccountingCustomerParty'), 'cac:Party');
@@ -309,7 +319,7 @@ test('UAE-3: mixed lines (5%, zero-rated, exempt, out-of-scope), line discount, 
   assert.equal(textOf(paidMonetary, 'cbc:PayableAmount'), '1245.00');
 
   // Sales Order down payment & final invoice deduction.
-  const prod = create(paidDb, 'product', { name: 'Server Rack', type: 'service', price: 2000, taxes_id: [ctx.tax('5% DU')] });
+  const prod = create(paidDb, 'product', { name: 'Server Rack', type: 'service', list_price: 2000, taxes_id: [ctx.tax('5% DU')] });
   const orderLine = models['sale.order'].fields.order_line.onchange(
     { product_id: prod.id, name: 'Server Rack', qty: 1, price_unit: 2000, tax_ids: [ctx.tax('5% DU')] },
     'tax_ids',
@@ -399,10 +409,10 @@ test('UAE-3: USD invoice emits document-currency amounts plus AED tax total and 
   assert.equal(child(monetary, 'cbc:TaxExclusiveAmount').attrs.currencyID, 'USD');
   assert.equal(textOf(monetary, 'cbc:TaxExclusiveAmount'), '100.00');
   assert.equal(textOf(monetary, 'cbc:TaxInclusiveAmount'), '105.00');
-  // Finding 6: each foreign-currency line carries its AED net amount and VAT (IBR-104-AE).
+  // BTAE-10 / BTAE-08 (IBR-104-AE): each line carries its AED amount with VAT, and that VAT.
   const ext = child(child(root, 'cac:InvoiceLine'), 'cac:ItemPriceExtension');
   assert.equal(child(ext, 'cbc:Amount').attrs.currencyID, 'AED');
-  assert.equal(textOf(ext, 'cbc:Amount'), '400.00');
+  assert.equal(textOf(ext, 'cbc:Amount'), '420.00');
   assert.equal(textOf(ext, 'cac:TaxTotal', 'cbc:TaxAmount'), '20.00');
 });
 
@@ -642,7 +652,7 @@ test('UAE-3 review 4/13: the legal buyer gives name and TRN, the contact the add
 test('UAE-3 review 5/10: seller registration is declared with its type and authority; a seller without TRN uses its TIN', () => {
   const ctx = setupUae();
   const invId = createAndPostInvoice(ctx, { lines: [stdLine(ctx)] });
-  ctx.db = write(ctx.db, 'res.company', ctx.co, { company_registry: 'CN-1234567', pint_ae_legal_id_type: 'TL' });
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { company_registry: 'CN-1234567', pint_ae_legal_id_type: 'TL', pint_ae_legal_authority: '' });
   assert.ok(validatePintAeDocument(ctx.db, invId).includes('Seller trade license authority is missing'));
   ctx.db = write(ctx.db, 'res.company', ctx.co, { pint_ae_legal_authority: 'Dubai DET' });
   const legal = child(child(child(child(parseXml(buildPintAeXml(ctx.db, invId)), 'cac:AccountingSupplierParty'), 'cac:Party'), 'cac:PartyLegalEntity'), 'cbc:CompanyID');
@@ -715,4 +725,79 @@ test('UAE-3 review 15/16/17: unmapped units refuse, copies get their own identif
   const arabic = translate(message, 'ar').split('\n');
   assert.equal(arabic.length, 2);
   assert.ok(arabic.every((l) => !l.startsWith('Unsupported')));
+});
+
+test('PINT AE 1.0.4 rules: seller registration, exemption reason, exempt lines, line AED amounts and price allowance', () => {
+  const ctx = setupUae();
+  const invId = createAndPostInvoice(ctx, { lines: [stdLine(ctx), makeInvoiceLine(ctx.db, ctx.co, { name: 'Residential Lease', price_unit: 400, taxId: ctx.tax('0% EXT') })] });
+  const root = parseXml(buildPintAeXml(ctx.db, invId));
+  const [std, exempt] = children(root, 'cac:InvoiceLine');
+  // IBR-121-AE / aligned-ibrp-e-05: an exempt category states no rate; IBR-163-AE: no line VAT either.
+  assert.equal(textOf(exempt, 'cac:Item', 'cac:ClassifiedTaxCategory', 'cbc:Percent'), null);
+  assert.equal(textOf(exempt, 'cac:ItemPriceExtension', 'cbc:Amount'), '400.00');
+  assert.equal(child(child(exempt, 'cac:ItemPriceExtension'), 'cac:TaxTotal'), null);
+  // IBR-104-AE: a taxed line carries its AED amount with VAT and that VAT.
+  assert.equal(textOf(std, 'cac:ItemPriceExtension', 'cbc:Amount'), '1050.00');
+  assert.equal(textOf(std, 'cac:ItemPriceExtension', 'cac:TaxTotal', 'cbc:TaxAmount'), '50.00');
+  // IBR-125-AE / IBR-126-AE: the item description and the price allowance are always present.
+  assert.equal(textOf(std, 'cac:Item', 'cbc:Description'), 'Service');
+  assert.equal(textOf(std, 'cac:Price', 'cac:AllowanceCharge', 'cbc:Amount'), '0.00');
+  assert.equal(textOf(std, 'cac:Price', 'cac:AllowanceCharge', 'cbc:BaseAmount'), '1000.00');
+  const exemptSub = children(child(root, 'cac:TaxTotal'), 'cac:TaxSubtotal').find((s) => textOf(s, 'cac:TaxCategory', 'cbc:ID') === 'E');
+  assert.equal(textOf(exemptSub, 'cac:TaxCategory', 'cbc:TaxExemptionReasonCode'), 'DL8.46.2');
+
+  // A posted line keeps its exemption code when the tax changes afterwards.
+  ctx.db = write(ctx.db, 'account.tax', ctx.tax('0% EXT'), { tax_exemption_reason_code: 'DL8.46.3' });
+  assert.equal(textOf(children(child(parseXml(buildPintAeXml(ctx.db, invId)), 'cac:TaxTotal'), 'cac:TaxSubtotal').find((s) => textOf(s, 'cac:TaxCategory', 'cbc:ID') === 'E'), 'cac:TaxCategory', 'cbc:TaxExemptionReasonCode'), 'DL8.46.2');
+  // IBR-167-AE: an exempt tax without its reason code is refused; IBR-150-AE: so is a seller without registration.
+  ctx.db = write(ctx.db, 'account.tax', ctx.tax('0% EXT'), { tax_exemption_reason_code: null });
+  ctx.db = write(ctx.db, 'res.company', ctx.co, { company_registry: '' });
+  const laterId = createAndPostInvoice(ctx, { lines: [makeInvoiceLine(ctx.db, ctx.co, { name: 'Residential Lease', price_unit: 400, taxId: ctx.tax('0% EXT') })] });
+  const errors = validatePintAeDocument(ctx.db, laterId);
+  assert.ok(errors.includes('Set the VAT exemption reason code of the tax on line "Residential Lease"'));
+  assert.ok(errors.includes('Seller legal registration is missing'));
+  assert.ok(errors.every((e) => translate(e, 'ar') !== e));
+  // The reason code is offered only on exempt taxes.
+  const field = models['account.tax'].fields.tax_exemption_reason_code;
+  assert.equal(field.hideWhen(read(ctx.db, 'account.tax', ctx.tax('0% EXT')), ctx.db), false);
+  assert.equal(field.hideWhen(read(ctx.db, 'account.tax', ctx.tax('5% DU')), ctx.db), true);
+});
+
+test('PINT AE 1.0.4 rules: exempt-only documents are 480/81 and carry the buyer registration; foreign currency states its AED rate', () => {
+  const ctx = setupUae();
+  const line = () => makeInvoiceLine(ctx.db, ctx.co, { name: 'Residential Lease', price_unit: 400, taxId: ctx.tax('0% EXT') });
+  const invId = createAndPostInvoice(ctx, { lines: [line()] });
+  const root = parseXml(buildPintAeXml(ctx.db, invId));
+  assert.equal(textOf(root, 'cbc:InvoiceTypeCode'), '480');
+  const legal = child(child(child(child(root, 'cac:AccountingCustomerParty'), 'cac:Party'), 'cac:PartyLegalEntity'), 'cbc:CompanyID');
+  assert.equal(legal.text, 'TL-998877');
+  assert.equal(legal.attrs.schemeAgencyID, 'TL');
+  assert.equal(legal.attrs.schemeAgencyName, 'Abu Dhabi DED');
+  const cnId = postCreditNote(ctx, invId, 'DL8.61.1.D');
+  const cn = parseXml(buildPintAeXml(ctx.db, cnId));
+  assert.equal(textOf(cn, 'cbc:CreditNoteTypeCode'), '81');
+
+  // IBR-136-AE: without the customer's registration and its type the 480 document is refused.
+  ctx.db = write(ctx.db, 'res.partner', ctx.buyerUae, { pint_ae_legal_id_type: null });
+  assert.ok(validatePintAeDocument(ctx.db, invId).includes('Customer legal registration and its type are required when every line is exempt or out of scope'));
+  // IBR-101-AE / IBR-010-AE: a trade license names its authority, a passport its country.
+  ctx.db = write(ctx.db, 'res.partner', ctx.buyerUae, { pint_ae_legal_id_type: 'PAS', pint_ae_legal_authority: '' });
+  assert.ok(validatePintAeDocument(ctx.db, invId).includes('Customer passport issuing country is missing'));
+
+  // A taxed document stays 380, and a foreign-currency one states the AED rate before its tax totals.
+  ctx.db = write(ctx.db, 'res.partner', ctx.buyerUae, { pint_ae_legal_id_type: 'TL', pint_ae_legal_authority: 'Abu Dhabi DED' });
+  const usdId = createAndPostInvoice(ctx, { currencyId: ctx.usd.id, lines: [stdLine(ctx, { price_unit: 100 }), line()] });
+  const usd = parseXml(buildPintAeXml(ctx.db, usdId));
+  assert.equal(textOf(usd, 'cbc:InvoiceTypeCode'), '380');
+  const rate = child(usd, 'cac:TaxExchangeRate');
+  assert.equal(textOf(rate, 'cbc:SourceCurrencyCode'), 'USD');
+  assert.equal(textOf(rate, 'cbc:TargetCurrencyCode'), 'AED');
+  assert.equal(Number(textOf(rate, 'cbc:CalculationRate')), 4);
+  assert.ok(usd.children.indexOf(rate) < usd.children.indexOf(child(usd, 'cac:TaxTotal')));
+
+  // The contact tab follows the same UAE test as the export: an AE country is enough.
+  const tab = models['res.partner'].form.tabs.find((tb) => tb.label === 'UAE E-Invoicing');
+  const companies = ctx.db.records['res.company'].map((c) => (c.id === ctx.co ? { ...c, chart_template: 'generic_coa', tax_return_template: null } : c));
+  const db = { ...ctx.db, records: { ...ctx.db.records, 'res.company': companies }, settings: { ...ctx.db.settings, current_company_id: ctx.co } };
+  assert.equal(tab.when({}, db), true);
 });

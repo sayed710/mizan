@@ -8,8 +8,10 @@ import { refundOrder } from './pos.js';
 import { invoiceCounterpartAccount, partnerAccount, paymentJournal, postEntry } from './ledger.js';
 import { lineToStockQty } from './uom.js';
 import { freeQty, isShort, reserveArrivals, reservePicking } from './picking.js';
+import { freeTakenReservations } from './free-reservation.js';
 import { round as round2 } from '../money.js';
 import { expenseDebits } from './expense-accounts.js';
+import { moProductionLocation, productionCounterpart } from './production-location.js';
 import { computeLineTaxes, productTax, taxSnapshot } from './taxes.js';
 
 const employee = (label = 'Employee') => ({ type: 'many2one', relation: 'hr.employee', label });
@@ -58,7 +60,7 @@ export function explode(db, mo) {
 }
 
 // Components count as available only when free: stock reserved by deliveries or other MOs is left alone.
-const availability = (db, moves, moId) => (moves.every((m) => {
+export const availability = (db, moves, moId) => (moves.every((m) => {
   const p = read(db, 'product', m.product_id);
   return p?.type !== 'goods' || freeQty(db, p.id, null, moId) >= m.to_consume;
 }) ? 'available' : 'waiting');
@@ -107,17 +109,16 @@ export function produce(db, mo, { allowUnderConsumption = false } = {}) {
   const { moves, planned, producing, ratio, used } = consumption(db, mo);
   const short = underConsumed(db, mo);
   if (short.length && !allowUnderConsumption) throw new Error(`Less than the bill of materials is consumed for ${short.map((c) => read(db, 'product', c.product_id)?.name).join(', ')}; confirm to produce anyway`);
-  const needed = new Map();
-  for (const c of used) needed.set(c.product_id, (needed.get(c.product_id) ?? 0) + c.qty);
-  const missing = [...needed].map(([product_id, qty]) => ({ product_id, qty })).find((c) => {
-    const p = read(db, 'product', c.product_id);
-    return p?.type === 'goods' && freeQty(db, p.id, null, mo.id) < c.qty;
-  });
-  if (missing) throw new Error(`Not enough ${read(db, 'product', missing.product_id).name} in stock`);
+  // Components are consumed like any done move (Odoo's raw moves go through stock.move._action_done): what is not on
+  // hand, of the product or of a named lot, leaves the stock negative, and stock other operations reserved is taken
+  // from them (freeTakenReservations below).
   const product = read(db, 'product', mo.product_id);
   if (product?.tracking && product.tracking !== 'none' && !mo.lot_name) throw new Error(`Set a lot/serial number for ${product.name}`);
   if (product?.tracking === 'serial' && producing !== 1) throw new Error('Serial-tracked products are produced one at a time');
   const finished = [{ product_id: mo.product_id, qty: producing, lot_name: mo.lot_name || undefined }];
+  // Components go to the order's production location and the product comes from it, booked against its account.
+  const location = moProductionLocation(db, mo);
+  const via = productionCounterpart(db, location, mo.company_id ?? 1);
   let consumed = db;
   let value = 0;
   for (const l of used) {
@@ -129,22 +130,23 @@ export function produce(db, mo, { allowUnderConsumption = false } = {}) {
       consumed = moveValued(consumed, [l], -1);
       value += l.qty * (Number(lot ? lot.cost : p.cost) || 0);
     } else {
-      const out = deliver(consumed, p.id, l.qty, { reference: mo.name, counterpart_role: 'production', company_id: mo.company_id ?? 1, ...(l.lot_name ? { stockLine: { lot_name: l.lot_name } } : {}) });
+      const out = deliver(consumed, p.id, l.qty, { reference: mo.name, ...via, company_id: mo.company_id ?? 1, ...(l.lot_name ? { stockLine: { lot_name: l.lot_name } } : {}) });
       consumed = out.db;
       value += out.value;
     }
   }
-  let stocked = moveValued(applyLots(consumed, { company_id: mo.company_id ?? 1, move_ids: finished }, 1), finished.map((l) => ({ ...l, unit_cost: producing ? value / producing : 0 })), 1, { reference: mo.name, counterpart_role: 'production', company_id: mo.company_id ?? 1 });
+  let stocked = moveValued(applyLots(consumed, { company_id: mo.company_id ?? 1, move_ids: finished }, 1), finished.map((l) => ({ ...l, unit_cost: producing ? value / producing : 0 })), 1, { reference: mo.name, ...via, company_id: mo.company_id ?? 1 });
   if (mo.operation_cost_move_id && product?.valuation !== 'manual_periodic') {
     const operation = read(stocked, 'account.move', mo.operation_cost_move_id);
     const cost = (operation?.line_ids ?? []).reduce((s, l) => s + (Number(l.debit) || 0), 0);
     if (cost) stocked = capitalizeStock(stocked, mo.product_id, cost, { reference: `Operation costs ${mo.name}`, moveId: operation.id, company_id: mo.company_id ?? 1, ...(mo.lot_name ? { lot_name: mo.lot_name } : {}) });
   }
   let closed = write(stocked, 'mrp.production', mo.id, {
-    state: 'done', date_finished: today(), product_qty: producing, qty_producing: producing,
+    state: 'done', date_finished: today(), product_qty: producing, qty_producing: producing, production_location_id: location?.id ?? null,
     move_raw: moves.map((m, i) => ({ ...m, to_consume: round2((Number(m.to_consume) || 0) * ratio), consumed: used[i].qty })),
     workorders: (mo.workorders ?? []).map((w) => ({ ...w, state: 'done', duration: Number(w.duration) || Number(w.duration_expected) || 0 })),
   });
+  closed = freeTakenReservations(db, closed, { company: mo.company_id ?? 1, exceptMoId: mo.id });
   if (mo.sale_id) for (const waiting of search(closed, 'stock.picking').filter((p) => p.sale_id === mo.sale_id && isShort(p) && !p.move_orig_picking_id)) closed = reservePicking(closed, waiting);
   closed = reserveArrivals(closed, mo.company_id ?? 1, finished.map((l) => ({ product_id: l.product_id, location_id: l.location_id })));
   if (producing >= planned) return { db: closed };
@@ -235,6 +237,9 @@ export const moreModels = {
       name: { type: 'char', label: 'Reference', required: true },
       product_id: { type: 'many2one', relation: 'product', label: 'Product', required: true },
       product_qty: { type: 'float', label: 'Quantity' },
+      // Odoo mrp.bom: the lead days a manufacture rule adds to reordering and the Replenish window's date.
+      produce_delay: { type: 'integer', label: 'Manufacturing Lead Time', help: 'Average lead time in days to manufacture this product.' },
+      days_to_prepare_mo: { type: 'integer', label: 'Days to prepare', help: 'Create and confirm Manufacturing Orders this many days in advance, to have enough time to replenish components or manufacture semi-finished products.' },
       components,
       operations: {
         type: 'one2many', label: 'Operations',
@@ -246,7 +251,7 @@ export const moreModels = {
     kanban: { title: 'name', lines: ['product_id'] },
     list: ['name', 'product_id', 'product_qty'],
     views: ['list', 'kanban'],
-    form: { title: 'name', groups: [['product_id', 'product_qty'], []], tabs: [{ label: 'Components', fields: ['components'] }, { label: 'Operations', fields: ['operations'] }], chatter: true },
+    form: { title: 'name', groups: [['product_id', 'product_qty'], ['produce_delay', 'days_to_prepare_mo']], tabs: [{ label: 'Components', fields: ['components'] }, { label: 'Operations', fields: ['operations'] }], chatter: true },
   },
 
   'mrp.workcenter': {

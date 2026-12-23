@@ -4,6 +4,8 @@ import { read } from '../orm.js';
 import { lotExpiryModels } from './lot-expiry.js';
 import { defaultStockLocationId } from './stock-location.js';
 import { lineDestination } from './putaway.js';
+import { moProductionLocation } from './production-location.js';
+import { lotRecallButton } from './lot-recall.js';
 
 const matchesLot = (lot, item) => item?.product_id === lot.product_id
   && (item.lot_id === lot.id || (Boolean(item.lot_name) && item.lot_name === lot.name));
@@ -33,8 +35,11 @@ export function lotTraceability(db, lotId) {
   const scraps = (db.records['stock.scrap'] ?? []).filter((s) => s.state === 'done' && (s.company_id ?? 1) === company);
   const mos = (db.records['mrp.production'] ?? []).filter((mo) => mo.state === 'done' && (mo.company_id ?? 1) === company);
   const scrapPickingIds = new Set(scraps.map((s) => s.scrap_picking_id).filter(Boolean));
-  const prodLoc = (db.records['stock.location'] ?? []).find((l) => l.usage === 'production' && (l.company_id ?? 1) === company);
-  const prodLocName = prodLoc ? (prodLoc.complete_name ?? prodLoc.name) : 'Production';
+  // Each order's own production location (Odoo `production_location_id`).
+  const prodLocName = (mo) => {
+    const prodLoc = moProductionLocation(db, mo);
+    return prodLoc ? (prodLoc.complete_name ?? prodLoc.name) : 'Production';
+  };
   const stockLocName = locationLabel(db, defaultStockLocationId(db, company)) || 'Stock';
 
   const walk = (lot, scope, depth, visited) => {
@@ -68,7 +73,7 @@ export function lotTraceability(db, lotId) {
           if (compLot) out.push(...walk(compLot, 'upstream', depth - 1, seen));
         }
         out.push({
-          date, document, from: prodLocName, to: stockLocName,
+          date, document, from: prodLocName(mo), to: stockLocName,
           quantity: Number(mo.qty_producing ?? mo.product_qty) || 0, partner: '',
           _depth: depth, _phase: 0, _id: mo.id,
         });
@@ -77,7 +82,7 @@ export function lotTraceability(db, lotId) {
         const consumed = (mo.move_raw ?? []).filter((raw) => matchesLot(lot, raw));
         for (const raw of consumed) {
           out.push({
-            date, document, from: stockLocName, to: prodLocName,
+            date, document, from: stockLocName, to: prodLocName(mo),
             quantity: Number(raw.consumed ?? raw.to_consume) || 0, partner: '',
             _depth: depth, _phase: 2, _id: mo.id,
           });
@@ -140,6 +145,8 @@ export const lotTraceModels = {
       form: {
         ...base.form,
         tabs: [...(base.form.tabs ?? []), { label: 'Traceability', fields: ['traceability_lines'], readonly: true }],
+        // Odoo 20: Transfers button > select the delivery lines > Actions > Send email (the product recall template).
+        buttons: [...(base.form.buttons ?? []), lotRecallButton],
       },
     };
   },

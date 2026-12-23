@@ -5,6 +5,7 @@ import { isValidAccrualAccount } from './ledger.js';
 import { categoryPath, categoryProperty, valuationTransitionError } from './productconfig-helpers.js';
 export { categoryPath, categoryProperty, productProperty, migrateProductCategories } from './productconfig-helpers.js';
 import { ecommerceModels } from './ecommerce.js';
+import { categoryRouteIds } from './stock-rule-search.js';
 
 const relation = (relation, label) => ({ type: 'many2one', relation, label });
 const many = (relation, label) => ({ type: 'many2many', relation, label });
@@ -21,11 +22,20 @@ const valuation = {
   options: [['periodic', 'Periodic (at closing)'], ['real_time', 'Perpetual (at invoicing)']],
 };
 
+/** A category's old single `route_id` (clients older than route_ids) replaces its routes; null clears them. */
+const categoryRouteVals = (vals) => {
+  if (!vals || !('route_id' in vals)) return vals;
+  const { route_id: routeId, ...rest } = vals;
+  return 'route_ids' in rest ? rest : { ...rest, route_ids: routeId ? [routeId] : [] };
+};
+
 const categoryFields = {
   name: { type: 'char', label: 'Product Categories', required: true, placeholder: 'e.g. Lamps' },
   display_name: { type: 'char', label: 'Full Path', compute: (r, db) => categoryPath(db, r.id) },
   parent_id: { ...relation('product.category', 'Parent Category'), placeholder: 'None' },
-  route_id: relation('stock.route', 'Routes'),
+  // Odoo product.category route_ids domain: routes applicable on product categories (or already on the category).
+  route_ids: { ...many('stock.route', 'Routes'), widget: 'many2many_tags', domain: (route, r) => route.product_categ_selectable === true || (r?.route_ids ?? []).includes(route.id) },
+  total_route_ids: { ...many('stock.route', 'Total routes'), readonly: true, hidden: true, compute: (r, db) => (r?.id == null ? [] : categoryRouteIds(db, r.id)) },
   company_id: relation('res.company', 'Company'),
   property_cost_method: costing,
   property_valuation: valuation,
@@ -108,6 +118,9 @@ export const productConfigModels = {
     label: 'Product Categories',
     views: ['list'],
     fields: categoryFields,
+    // Clients older than route_ids send the single route a category had: it becomes its routes.
+    prepareCreate: (db, vals) => ({ db, vals: categoryRouteVals(vals) }),
+    prepareWrite: (db, vals) => ({ db, vals: categoryRouteVals(vals) }),
     createDefaults: (db, vals) => ({ property_cost_method: categoryProperty(db, vals?.parent_id, 'property_cost_method') ?? 'standard' }),
     guard: (db, before, after) => guardProductCategory(db, before, after) ?? valuationTransitionError(db, before, after, 'product.category'),
     onWrite: provisionCategoryOutput,
@@ -149,7 +162,7 @@ export const productConfigModels = {
         },
         {
           label: 'Inventory',
-          fields: ['route_id', 'removal_strategy'],
+          fields: ['route_ids', 'removal_strategy'],
         },
       ],
       chatter: true,

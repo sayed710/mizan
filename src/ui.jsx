@@ -468,6 +468,13 @@ export function OptionalColsMenu({ items, optionalState, onToggle }) {
   );
 }
 
+/** A value a field colours by record (`field.tone`: success, warning or danger), as a badge; `href` makes it a link titled `title` (`field.hrefTitle`). */
+function ToneValue({ tone, href, title, text }) {
+  if (!text) return null;
+  const badge = tone ? <span className={`badge badge-${tone}`}>{text}</span> : <span className="readonly">{text}</span>;
+  return href ? <a href={href} title={title ? t(title) : undefined} onClick={(e) => e.stopPropagation()}>{badge}</a> : badge;
+}
+
 /** Editable one2many table driven by `field.fields`; `field.onchange` reacts to sub-field edits. */
 function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly, record }) {
   const multiCompany = isMultiCompany(db);
@@ -568,7 +575,7 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
             return (
               <tr key={i}>
                 {cols.map(([k, f]) => {
-                  const rawVal = f.compute ? f.compute(cellRec, db, record) : l[k];
+                  const rawVal = f.compute ? f.compute(cellRec, db, record, i) : l[k];
                   const cellVal = f.valueFallback && !(rawVal?.length) ? f.valueFallback(l, db) : rawVal;
                   // A field may explain a value it has no record for (e.g. a tax rate with no tax record).
                   const rateText = (Array.isArray(cellVal) ? !cellVal.length : !cellVal) ? f.rateOnlyText?.(l) : null;
@@ -580,7 +587,7 @@ function Lines({ db, model, fieldName, id, field, value = [], onChange, readonly
                         // A column can be shown without an input inside an editable table (for example a generated entry);
                         // it stays an ordinary field for the server, unlike `readonly`.
                         : readonly || f.displayOnly === true
-                          ? (field.openRelated && field.relation && l.id != null && k === cols[0]?.[0] ? <a href={`#/open/${field.relation}/${l.id}`}>{rateText ?? display(db, f, cellVal, cellRec)}</a> : (rateText ?? display(db, f, cellVal, cellRec)))
+                          ? (field.openRelated && field.relation && l.id != null && k === cols[0]?.[0] ? <a href={`#/open/${field.relation}/${l.id}`}>{rateText ?? display(db, f, cellVal, cellRec)}</a> : f.tone ? <ToneValue tone={f.tone(cellVal, cellRec, db)} href={f.href?.(cellVal, cellRec, db)} title={f.hrefTitle} text={display(db, f, cellVal, cellRec)} /> : (rateText ?? display(db, f, cellVal, cellRec)))
                           : <><FieldInput db={db} field={f} value={cellVal} record={cellRec} onChange={(v) => set(i, k, v)} label={`${t(f.label)} ${rowIdx + 1}`} placeholder={cellPlaceholder} />{rateText && <span className="readonly rate-only">{rateText}</span>}</>}
                     </td>
                   );
@@ -1343,6 +1350,7 @@ export function FieldInput({ db, model, fieldName, field, value, onChange, id, r
       return <pre className="readonly">{text}</pre>;
     }
     if (field.type === 'boolean' && field.badge && value) return <span className={`badge badge-${field.badge[value]}`}>{t(field.label)}</span>;
+    if (field.tone) return <ToneValue tone={field.tone(value, record, db)} href={field.href?.(value, record, db)} title={field.hrefTitle} text={display(db, field, value, record)} />;
     return <span className="readonly">{display(db, field, value, record)}</span>;
   }
   // aria-required rather than required: saving is validated by the app, not by native form validation.

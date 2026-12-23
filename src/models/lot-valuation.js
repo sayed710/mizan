@@ -182,7 +182,8 @@ export function revalueLotCostChange(db, before, after, { date = today() } = {},
   const company = after.company_id ?? 1;
   let next = db;
   const qty = lotStockQuantity(next, p, company, after.id);
-  if (!(qty > 1e-8)) return next;
+  // A lot short of stock (negative) is revalued too, once it has layers to carry the change.
+  if (!(qty > 1e-8) && !(qty < -1e-8 && ops.layers(next, p.id, company, after.id).length)) return next;
   const allLs = ops.layers(next, p.id, company);
   if (!allLs.length) {
     next = withStoredLotCost(ops.prepare(withStoredLotCost(next, after.id, oldCost), p.id, date, company), after.id, cost);
@@ -216,7 +217,8 @@ export function revalueLotValuatedProduct(db, productId, newUnitCost, { date = t
     for (const lotId of onHandLots) {
       const lotLs = ops.layers(next, productId, company, lotId);
       const lotQty = lotLs.reduce((s, l) => s + (Number(l.remaining_qty) || 0), 0);
-      if (!(lotQty > 1e-8)) continue;
+      // Stock on hand and stock short of it (negative) both take the new cost.
+      if (!(Math.abs(lotQty) > 1e-8)) continue;
       const currentVal = round(lotLs.reduce((s, l) => s + (Number(l.remaining_value) || 0), 0));
       if (!round(round(lotQty * newUnitCost) - currentVal)) continue;
       next = ops.revalue(next, productId, newUnitCost, { date, company_id: company, lot_id: lotId, description });
@@ -272,15 +274,15 @@ export function correctLotValuatedMethodChange(db, productId, fromMethod, { date
       const lotCost = to === 'standard' ? lotPrice : (newLotQty > 1e-8 ? target / newLotQty : lot?.cost ?? 0);
       if (lot) next = setLotCost(next, lotId, lotCost);
       const diff = round(target - lotRemVal);
-      if (diff) changes.push({ company, lot_id: lotId, value: diff, unit_cost: lotCost });
+      if (diff) changes.push({ company, lot_id: lotId, value: diff, unit_cost: lotCost, figures: ops.costChange(newLotQty, lotRemVal, target, lotCost) });
     }
   }
   const cost = to === 'standard' ? productPrice : round(totals('remaining_value')) / totals('remaining_qty');
   next = ops.writeCost(next, productId, cost);
-  for (const { company, lot_id, value, unit_cost } of changes) {
+  for (const { company, lot_id, value, unit_cost, figures } of changes) {
     next = ops.addLayer(next, {
       product_id: productId, lot_id, date, quantity: 0, unit_cost, value, method_change: true,
-      description: `Costing method changed from ${fromMethod} to ${to}`, kind: 'revaluation', company_id: company,
+      description: `Costing method changed from ${fromMethod} to ${to}`, kind: 'revaluation', company_id: company, ...figures,
     });
   }
   return next;

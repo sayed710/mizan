@@ -12,21 +12,25 @@ const deliveries = (db, origin) => search(db, 'stock.picking').filter((p) => p.o
 const validate = (db, id) => models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', id)).db;
 const ship = (db, product_id, qty, origin) => createOrderTransfers(db, { type: 'outgoing', origin, lines: [{ product_id, qty }] });
 
-test('a delivery holds only the free stock and cannot take what is reserved for another', () => {
+test('a delivery holds only the free stock, and takes what another reserved only for a quantity the user set', () => {
   const p = goods(seed(), { name: 'Lamp', qty_available: 20 });
   let db = ship(ship(p.db, p.id, 15, 'D1'), p.id, 15, 'D2');
   const [d1] = deliveries(db, 'D1');
   const [d2] = deliveries(db, 'D2');
   assert.deepEqual([d1.state, d2.state, d2.move_ids[0].quantity], ['ready', 'ready', 5]);
-  // The second delivery cannot ship the 15 reserved for the first one.
-  assert.throws(() => validate(write(db, 'stock.picking', d2.id, { move_ids: [{ ...d2.move_ids[0], quantity: 15 }] }), d2.id), /reserved for other operations/);
+  // Set to 15, the second delivery ships them: the first gives up the ten it no longer finds and keeps five (Odoo 20).
+  const taken = validate(write(db, 'stock.picking', d2.id, { move_ids: [{ ...d2.move_ids[0], quantity: 15 }] }), d2.id);
+  assert.equal(read(taken, 'product', p.id).qty_available, 5);
+  assert.deepEqual([read(taken, 'stock.picking', d1.id).state, read(taken, 'stock.picking', d1.id).move_ids.map((l) => [l.qty, l.auto_qty])], ['ready', [[15, 5]]]);
   db = validate(db, d1.id);
   assert.equal(read(db, 'product', p.id).qty_available, 5);
 });
 
-test('periodic products cannot be delivered below zero', () => {
+test('periodic products go below zero like any other (Odoo 20 negative stock)', () => {
   const p = goods(seed(), { name: 'Bolt', valuation: 'manual_periodic', qty_available: 0 });
-  assert.throws(() => moveValued(p.db, [{ product_id: p.id, qty: 50 }], -1), /Not enough stock/);
+  const out = moveValued(p.db, [{ product_id: p.id, qty: 50 }], -1);
+  assert.equal(read(out, 'product', p.id).qty_available, -50);
+  assert.equal(read(moveValued(out, [{ product_id: p.id, qty: 50 }], 1), 'product', p.id).qty_available, 0);
   assert.equal(read(moveValued(p.db, [{ product_id: p.id, qty: 50 }], 1), 'product', p.id).qty_available, 50);
 });
 

@@ -116,8 +116,11 @@ test('a line that names an owner takes only that owner\'s stock', () => {
 test('validation takes stock without an owner for a line without one: the reservation assigns consigned stock', () => {
   const { db: base, vendor, product } = setup();
   const db = receipt(base, product, 4, vendor).db;
-  const made = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'waiting', move_ids: [{ product_id: product, qty: 2, quantity: 2 }] });
-  assert.throws(() => run(made.db, 'stock.picking', made.id, 'Validate'), /Not enough free stock/);
+  const made = create(db, 'stock.picking', { picking_type: 'outgoing', state: 'waiting', move_ids: [{ product_id: product, qty: 2 }] });
+  assert.throws(() => run(made.db, 'stock.picking', made.id, 'Validate'), /Not enough stock for/);
+  // A quantity the user sets ships anyway: the stock without an owner goes negative, the vendor's stays (Odoo).
+  const forced = write(made.db, 'stock.picking', made.id, { move_ids: [{ product_id: product, qty: 2, quantity: 2 }] });
+  assert.deepEqual(quants(run(forced, 'stock.picking', made.id, 'Validate'), product).map((q) => [q.owner_id ?? null, q.quantity]).sort(), [[null, -2], [vendor, 4]].sort());
   const reserved = run(made.db, 'stock.picking', made.id, 'Check Availability');
   assert.equal(read(reserved, 'stock.picking', made.id).move_ids[0].owner_id, vendor);
   const done = run(reserved, 'stock.picking', made.id, 'Validate');
@@ -396,11 +399,31 @@ test('a later route step takes each owner\'s goods as the earlier step brought t
   db = receipt(db, product, 2, vendor, { location_dest_id: wh.lot_stock_id }).db;
   db = write(db, 'stock.warehouse', wh.id, { delivery_steps: 'pick_ship' });
   db = createOrderTransfers(db, { type: 'outgoing', partner_id: 1, origin: 'OWN', lines: [{ product_id: product, qty: 5 }], warehouse_id: wh.id });
-  const [first, second] = search(db, 'stock.picking').filter((x) => x.origin === 'OWN').sort((x, y) => x.id - y.id);
+  const steps = () => search(db, 'stock.picking').filter((x) => x.origin === 'OWN').sort((x, y) => x.id - y.id);
+  const [first] = steps();
   assert.deepEqual(read(db, 'stock.picking', first.id).move_ids.map((l) => [l.owner_id ?? null, l.qty]).sort(), [[null, 3], [vendor, 2]].sort());
   db = run(db, 'stock.picking', first.id, 'Validate');
+  const second = steps()[1];
   assert.deepEqual(read(db, 'stock.picking', second.id).move_ids.map((l) => [l.owner_id ?? null, l.qty]).sort(), [[null, 3], [vendor, 2]].sort());
   db = run(db, 'stock.picking', second.id, 'Validate');
   assert.deepEqual(quants(db, product), []);
   assert.deepEqual(layersOf(db, product).map((l) => l.quantity), [3, -3]);
+});
+
+test("stock taken from one owner frees only the reservations on that owner's goods", () => {
+  const { db: base, vendor, product, stock } = setup();
+  let db = receipt(base, product, 4, vendor).db;
+  db = receipt(db, product, 3, null).db;
+  const theirs = delivery(db, product, 4);
+  const ours = delivery(theirs.db, product, 3);
+  const owners = (d, id) => read(d, 'stock.picking', id).move_ids.map((l) => [l.owner_id ?? null, l.qty]);
+  const held = [owners(ours.db, theirs.id), owners(ours.db, ours.id)];
+  assert.ok(held.flat().every(([, qty]) => qty > 0));
+  const vendorHolder = owners(ours.db, theirs.id).some(([o]) => o === vendor) ? theirs.id : ours.id;
+  const ownHolder = vendorHolder === theirs.id ? ours.id : theirs.id;
+  const before = read(ours.db, 'stock.picking', ownHolder);
+  const scrap = create(ours.db, 'stock.scrap', { product_id: product, scrap_qty: 2, location_id: stock, company_id: 1, owner_id: vendor });
+  const after = run(scrap.db, 'stock.scrap', scrap.id, 'Validate');
+  assert.deepEqual(read(after, 'stock.picking', ownHolder), before, 'the other owner keeps its reservation');
+  assert.notDeepEqual(read(after, 'stock.picking', vendorHolder), read(ours.db, 'stock.picking', vendorHolder));
 });

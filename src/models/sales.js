@@ -1,28 +1,33 @@
 import { DELIVERY_MAIL_STATES, deliveryMailGuard } from './delivery-mail.js';
+import { deliverySmsGuard } from './delivery-sms.js';
 import { accountInCompany } from './account-company.js';
 import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { incrementPartnerRank, pickingInstructions, vendorWarnings } from './crm.js';
 import { inventoryFeature } from './inventory-features.js';
 import { consigned, consignmentOn, lineOwner, pickingOwnerGuard as consignmentGuard } from './consignment.js';
 import { models } from '../registry.js';
-import { purchaseLineId } from './purchase-links.js';
+import { billLineOf, purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
+import { canSeeCost } from '../access.js';
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
-import { addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
+import { addLotCustomer, addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
 import { findLotByName } from './lot-valuation.js';
-import { procure, routeAction } from './routes.js';
+import { procure, supplyLines } from './routes.js';
+import { legacyRouteIds } from './product-routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
-import { arrivedWith, isShort, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking, withHoldsInDemand, withPolicyState } from './picking.js';
+import { reversesFlow, rootPickingType } from './return-chain.js';
+import { arrivedWith, isShort, PICKING_DISPLAY_STATES, pickingDisplayState, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking, withHoldsInDemand, withPolicyState } from './picking.js';
 import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { isLocationDescendantOrSelf, lineDestination } from './putaway.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
 import { applicablePrograms, applyCode, computeRewardLines, consumeOrderCodes, restoreOrderCodes } from './loyalty.js';
 import { dueDate } from './terms.js';
-import { convert, convertPrice, lineToStockQty, uomForLegacy } from './uom.js';
+import { convert, convertPrice, uomForLegacy } from './uom.js';
 import { rateAt } from './currency.js';
 import { fiscalPositionFor, isSectionOrNote, productTax, replaceTaxSnapshot, taxSnapshot } from './taxes.js';
+import { commitmentWarning, leadDaysError, orderExpectedDate, productSaleDelay, saleProcurementDates, transferDate } from './sale-lead-time.js';
 import { LANDED_SPLIT_METHODS, SHIPPING_POLICIES, addDays, amounts, amountFields, monthFilters, pad, parseAmount, productLines, today } from './common.js';
 import { invoiceConversionDate, invoiceCurrencyRate, mapLineAccount, resolveDocumentJournal } from './ledger.js';
 import { productProperty } from './productconfig-helpers.js';
@@ -37,9 +42,29 @@ const notEgyptProduct = (r, db) => {
 
 const stableValue = (value) => JSON.stringify(value ?? null, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 
+/** Odoo stock_dropshipping stock.move.line._get_lot_partner: purchase drop-ship address, sale delivery address, transfer partner. */
+function dropshipCustomer(db, picking) {
+  const po = picking.purchase_id ? read(db, 'purchase.order', picking.purchase_id) : null;
+  const so = picking.sale_id ? read(db, 'sale.order', picking.sale_id) : null;
+  return po?.dropship_partner_id ?? so?.partner_shipping_id ?? picking.partner_id ?? null;
+}
+
 /** Adjust on-hand quantity of stockable products by `sign` × line quantity. */
 export function moveStock(db, lines = [], sign) {
   return moveQuantStock(db, lines, sign);
+}
+
+/**
+ * A product's old supply selection (`route`) and single route (`route_id`), sent by code and clients older than
+ * route_ids, become its routes (product-routes.js legacyRouteIds); the old keys are not stored.
+ */
+function productRouteVals(db, vals, before = null) {
+  if (!vals || !('route' in vals || 'route_id' in vals)) return { db, vals };
+  const { route, route_id: routeId, ...rest } = vals;
+  if ('route_ids' in rest) return { db, vals: rest };
+  const company = rest.company_id !== undefined ? rest.company_id : before?.company_id ?? null;
+  const res = legacyRouteIds(db, { route: route ?? undefined, route_id: 'route_id' in vals ? routeId ?? null : undefined, company, current: before?.route_ids ?? [] });
+  return { db: res.db, vals: { ...rest, route_ids: res.ids } };
 }
 
 /** Create a ready transfer (delivery or receipt) for the stockable lines of an order; no-op when nothing to move. */
@@ -58,8 +83,9 @@ const fromStock = (db, l, qty) => (l.uom_id ? convert(db, qty, stockUnitOf(db, l
 const sourceLine = (order, m) => (Number.isInteger(m.so_line) && order.order_line[m.so_line]?.product_id === m.product_id ? m.so_line : null);
 
 /**
- * Add per-product quantities to the order lines' `field` (qty_delivered / qty_invoiced). A delivered move goes to the
- * line it came from; everything else fills the matching lines in order.
+ * Add per-product quantities to the order lines' `field` (qty_delivered / qty_invoiced). A delivered move goes whole to
+ * the line it came from, more than that line ordered included (Odoo counts a line's own moves); everything else fills
+ * the matching lines in order, and what is left goes on the product's last line.
  */
 export function linesWithAddedQty(db, order, field, moves) {
   const left = new Map();
@@ -70,14 +96,19 @@ export function linesWithAddedQty(db, order, field, moves) {
     const qty = Number(m.qty) || 0;
     const ix = field === 'qty_delivered' ? sourceLine(order, m) : null;
     if (ix == null) { left.set(m.product_id, (left.get(m.product_id) ?? 0) + (field === 'qty_invoiced' ? toStock(db, m, qty) : qty)); continue; }
-    const take = Math.max(0, Math.min(room(lines[ix]), qty));
-    if (take) put(lines[ix], take);
-    if (qty - take > 1e-9) left.set(m.product_id, (left.get(m.product_id) ?? 0) + qty - take);
+    if (qty) put(lines[ix], qty);
   }
   for (const l of lines) {
     const take = Math.max(0, Math.min(room(l), left.get(l.product_id) ?? 0));
     left.set(l.product_id, (left.get(l.product_id) ?? 0) - take);
     if (take) put(l, take);
+  }
+  // More than was ordered still counts, on the product's last line.
+  for (const [productId, over] of left) {
+    if (!(over > 1e-9)) continue;
+    const line = lines.findLast((l) => l.product_id === productId && !l.is_downpayment);
+    if (line) put(line, over);
+    left.set(productId, 0);
   }
   // Billing is signed: a product's unlinked credits beyond its unlinked bills (a credit note linked to the order only
   // by its header) take billed quantity back off the matching lines, from the last one backwards, down to zero.
@@ -119,41 +150,24 @@ export function linesWithRemovedQty(db, order, field, moves) {
 }
 const removeLineQty = (db, model, order, field, moves) => write(db, model, order.id, { order_line: linesWithRemovedQty(db, order, field, moves) });
 
-/** Per product, the order quantity not delivered yet, in stock units. */
-function undelivered(db, order) {
-  const left = new Map();
-  for (const l of order.order_line ?? []) {
-    const qty = Math.max(0, (Number(l.qty) || 0) - (Number(l.qty_delivered) || 0));
-    // Rounded up like the transfer demand.
-    left.set(l.product_id, (left.get(l.product_id) ?? 0) + lineToStockQty(db, { ...l, qty }, read(db, 'product', l.product_id)));
-  }
-  return left;
-}
-
 /**
- * Why a transfer cannot be validated with these done quantities: a delivery may not ship more than its sales order
- * still has to deliver, and returns of one transfer may not exceed what it moved.
+ * Why a return cannot be validated with these done quantities: returns of one transfer may not exceed what it moved.
+ * A delivery may ship more than its sales order asked for, as in Odoo.
  */
-export function overDeliveryError(db, picking) {
+export function overReturnError(db, picking) {
+  if (!picking.return_of) return null;
   const done = new Map();
   for (const l of picking.move_ids ?? []) {
     const qty = l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0;
     done.set(l.product_id, (done.get(l.product_id) ?? 0) + qty);
   }
   const name = (id) => read(db, 'product', id)?.name ?? `#${id}`;
-  if (picking.return_of) {
-    const original = read(db, 'stock.picking', picking.return_of);
-    const left = original ? returnableQty(db, original) : new Map();
-    // returnableQty already counts this return's demand; its done quantity must fit what that leaves plus the demand.
-    for (const l of picking.move_ids ?? []) left.set(l.product_id, (left.get(l.product_id) ?? 0) + (Number(l.qty) || 0));
-    const over = [...done].find(([id, qty]) => qty > (left.get(id) ?? 0) + 1e-9);
-    return over ? `Returning ${over[1]} ${name(over[0])} is more than ${original?.name ?? 'the original transfer'} has left to return (${left.get(over[0]) ?? 0})` : null;
-  }
-  const order = ['outgoing', 'dropship'].includes(picking.picking_type) && !picking.return_of && picking.sale_id && read(db, 'sale.order', picking.sale_id);
-  if (!order) return null;
-  const left = undelivered(db, order);
+  const original = read(db, 'stock.picking', picking.return_of);
+  const left = original ? returnableQty(db, original) : new Map();
+  // returnableQty already counts this return's demand; its done quantity must fit what that leaves plus the demand.
+  for (const l of picking.move_ids ?? []) left.set(l.product_id, (left.get(l.product_id) ?? 0) + (Number(l.qty) || 0));
   const over = [...done].find(([id, qty]) => qty > (left.get(id) ?? 0) + 1e-9);
-  return over ? `Delivering ${over[1]} ${name(over[0])} is more than ${order.name} still has to deliver (${left.get(over[0]) ?? 0})` : null;
+  return over ? `Returning ${over[1]} ${name(over[0])} is more than ${original?.name ?? 'the original transfer'} has left to return (${left.get(over[0]) ?? 0})` : null;
 }
 
 /** Recompute an order's invoiced quantities from its invoices/bills that are not cancelled (`move` is one of them). */
@@ -412,7 +426,9 @@ function invoiceFrom(db, order, moveType, originField, options = {}) {
     .map((l) => ({ ...l, qty: qtyToInvoice(db, l, order) }))
     .filter((l) => l.qty > 0)
     // A line without its own description is labelled with the product, as when the product is picked on the invoice.
-    .map(({ qty_invoiced, qty_delivered, purchase_method, ...l }) => (l.name?.trim() || !l.product_id ? l : { ...l, name: read(db, 'product', l.product_id)?.name || '' }));
+    .map(({ qty_invoiced, qty_delivered, purchase_method, ...l }) => (l.name?.trim() || !l.product_id ? l : { ...l, name: read(db, 'product', l.product_id)?.name || '' }))
+    // A bill line keeps the link to its order line; receipt and billing bookkeeping stays on the order.
+    .map((l) => (moveType === 'in_invoice' ? billLineOf(l) : l));
   if (method !== 'regular') lines = downPaymentLines(db, order, method, options.amount);
   else if (lines.length && moveType === 'out_invoice') {
     if (order.order_line.every((l) => invoiceable(l) >= (Number(l.qty) || 0)) && search(db, 'account.move').some((m) => m.sale_id === order.id && m.move_type === 'out_invoice' && m.state === 'draft' && (m.invoice_line_ids ?? []).some((l) => l.down_payment_key && Number(l.qty) > 0))) throw new Error('Post or cancel the draft down payment before creating the final invoice');
@@ -453,11 +469,14 @@ export function invoiceSelectedSalesOrders(db, ids) {
 
 const orderLines = (label, priceField = 'list_price') => {
   const base = productLines(label, priceField);
+  const sale = priceField === 'list_price';
   return { ...base, onchange: (line, key, db, record) => {
     const updated = base.onchange(line, key, db, record);
-    return priceField === 'list_price' && read(db, 'product', updated.product_id)?.type === 'combo'
-      ? { ...updated, price_unit: 0, tax_id: null, tax_ids: [], ...replaceTaxSnapshot(taxSnapshot(null)) } : updated;
-  }, fields: { ...base.fields, invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true }, sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true }, qty_delivered: { type: 'float', label: 'Delivered', readonly: true }, qty_invoiced: { type: 'float', label: 'Invoiced', readonly: true }, route_id: { type: 'many2one', relation: 'stock.route', label: 'Route' }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, readonly: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true } } };
+    // Odoo sale.order.line _compute_customer_lead: a new product brings its Delivery Time.
+    const led = sale && key === 'product_id' ? { ...updated, customer_lead: productSaleDelay(db, updated.product_id) } : updated;
+    return sale && read(db, 'product', led.product_id)?.type === 'combo'
+      ? { ...led, price_unit: 0, tax_id: null, tax_ids: [], ...replaceTaxSnapshot(taxSnapshot(null)) } : led;
+  }, fields: { ...base.fields, ...(sale ? { customer_lead: { type: 'integer', label: 'Lead Time', optional: 'hide', help: 'Number of days between the order confirmation and the shipping of the products to the customer', placeholder: 'From product' } } : {}), invoice_legal_notes: { type: 'text', label: 'Legal Notes', hidden: true }, sale_line_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_parent_key: { type: 'char', label: 'Order Line', readonly: true, hidden: true }, combo_choice_id: { type: 'many2one', relation: 'product.combo', label: 'Combo Choices', readonly: true, hidden: true }, qty_delivered: { type: 'float', label: 'Delivered', readonly: true }, qty_invoiced: { type: 'float', label: 'Invoiced', readonly: true }, route_id: { type: 'many2one', relation: 'stock.route', label: 'Route', domain: (route) => route.sale_selectable === true }, package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Package' }, procurement_route: { type: 'selection', label: 'Route', hidden: true, readonly: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['mto_resupply', 'Resupply on Order'], ['dropship', 'Dropship']] }, so_line: { type: 'integer', label: 'Order Line', hidden: true } } };
 };
 const invoiceStatus = (r, confirmed) => {
   if (r.state !== confirmed) return 'no';
@@ -677,7 +696,12 @@ export const salesModels = {
       owner_id: { type: 'many2one', relation: 'res.partner', label: 'Assign Owner', help: 'When validating the transfer, the products will be assigned to this owner.',
         hideWhen: (r, db) => !r?.owner_id && (!consignmentOn(db) || r?.picking_type !== 'incoming') },
       delivery_email: { type: 'selection', label: 'Confirmation Email', options: DELIVERY_MAIL_STATES, readonly: true, hideWhen: (r) => !r.delivery_email },
+      delivery_sms: { type: 'selection', label: 'Confirmation SMS', options: DELIVERY_MAIL_STATES, readonly: true, hideWhen: (r) => !r.delivery_sms },
       state: { type: 'selection', label: 'Status', tracking: true, options: [['draft', 'Draft'], ['waiting', 'Waiting'], ['ready', 'Ready'], ['done', 'Done'], ['cancel', 'Cancelled']] },
+      // Odoo's two waiting states: the stored `waiting` reads as "Waiting Another Operation" while an earlier step or the
+      // order's procurement must bring the goods first (picking.js waitsAnotherOperation). Lazy: it checks the lines (and
+      // the order's purchases or manufacturing), so lookups that only validate, return or reserve never compute it.
+      display_state: { type: 'selection', label: 'Status', readonly: true, lazy: true, options: PICKING_DISPLAY_STATES, compute: (r, db) => pickingDisplayState(db, r) },
       priority: { type: 'priority', label: 'Priority' },
       move_type: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, help: 'It specifies goods to be delivered partially or all at once', hideWhen: (r) => r.picking_type === 'incoming' },
       backorder_id: { type: 'many2one', relation: 'stock.picking', label: 'Back Order of', readonly: true },
@@ -697,7 +721,8 @@ export const salesModels = {
           const fields = models['stock.picking']?.fields?.move_ids?.fields ?? {};
           return Object.entries(fields).filter(([k]) => {
             if (k === 'lot_name' || k === 'lot_id') return showLots || hasAny('lot_name', 'lot_id');
-            if (k === 'expiration_date') return showLots || hasAny('expiration_date');
+            // Expiration Dates off: Odoo's move lines have no expiration date (product_expiry adds it).
+            if (k === 'expiration_date') return inventoryFeature(db, 'module_product_expiry') && (showLots || hasAny('expiration_date'));
             if (k === 'package_id' || k === 'result_package_id') return showPkgs || hasAny(k);
             if (k === 'location_id' || k === 'location_dest_id') return showLocs || hasAny(k);
             if (k === 'owner_id') return (consignmentOn(db) && record?.picking_type !== 'incoming') || hasAny(k);
@@ -712,12 +737,12 @@ export const salesModels = {
           location_id: { type: 'many2one', relation: 'stock.location', label: 'Source Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_id, domain: (loc, line, db) => loc.active !== false && loc.usage === 'internal' && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_id)) },
           location_dest_id: { type: 'many2one', relation: 'stock.location', label: 'Destination Location', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_multi_locations') && !r?.location_dest_id, domain: (loc, line, db) => loc.active !== false && (loc.company_id ?? 1) === (line?.company_id ?? 1) && (!line?.parent_location_dest_id || isLocationDescendantOrSelf(db, loc.id, line.parent_location_dest_id)) },
           lot_name: { type: 'char', label: 'Lot/Serial Number', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !r?.lot_name && !r?.lot_id },
-          expiration_date: { type: 'date', label: 'Expiration Date', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !r?.expiration_date },
+          expiration_date: { type: 'date', label: 'Expiration Date', hideWhen: (r, db) => !inventoryFeature(db, 'module_product_expiry') || (!inventoryFeature(db, 'group_stock_production_lot') && !r?.expiration_date) },
           package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Source Package', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.package_id },
           result_package_id: { type: 'many2one', relation: 'stock.quant.package', label: 'Destination Package', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_tracking_lot') && !r?.result_package_id },
           // Odoo stock.move.line owner_id: whose stock the line takes; the reservation fills it from the stock it found.
           owner_id: { type: 'many2one', relation: 'res.partner', label: 'From Owner', help: 'When validating the transfer, the products will be taken from this owner.', hideWhen: (r, db) => !consignmentOn(db) && !r?.owner_id },
-          procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
+          procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['mto_resupply', 'Resupply on Order'], ['dropship', 'Dropship']] },
           so_line: { type: 'integer', label: 'Order Line', hidden: true },
           po_line: { type: 'integer', label: 'Order Line', hidden: true },
         },
@@ -736,19 +761,21 @@ export const salesModels = {
       ? 'Completed transfers cannot be changed; create a return instead'
       // Validation and returns follow these links, so they stay as the transfer was made with them.
       : before && ['purchase_id', 'return_of', ...(before.purchase_id ? ['picking_type'] : [])].some((key) => (before[key] ?? null) !== (r[key] ?? null))
-        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : consignmentGuard(db, before, r) ?? deliveryMailGuard(db, before, r),
+        ? 'A transfer keeps the purchase order, its operation type and the transfer it was created from' : consignmentGuard(db, before, r) ?? deliveryMailGuard(db, before, r) ?? deliverySmsGuard(db, before, r),
     filters: [
       [{ id: 'receipts', label: 'Receipts', fn: (r) => r.picking_type === 'incoming' }, { id: 'deliveries', label: 'Deliveries', fn: (r) => r.picking_type === 'outgoing' }],
       [{ id: 'ready', label: 'Ready', fn: (r) => r.state === 'ready' }, { id: 'waiting', label: 'Waiting', fn: (r) => r.state === 'waiting' }, { id: 'late', label: 'Late', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.scheduled_date) && r.scheduled_date < today() }, { id: 'backorders', label: 'Backorders', fn: (r) => ['ready', 'waiting'].includes(r.state) && Boolean(r.backorder_id) }],
     ],
-    groupBys: ['picking_type', 'state', 'partner_id', 'scheduled_date'],
-    kanban: { groupBy: 'state', title: 'name', lines: ['partner_id', 'origin', 'scheduled_date'], badge: 'picking_type', priority: 'priority' },
-    list: ['name', 'partner_id', 'origin', 'scheduled_date', 'picking_type', 'state'],
+    groupBys: ['picking_type', 'display_state', 'partner_id', 'scheduled_date'],
+    kanban: { groupBy: 'display_state', title: 'name', lines: ['partner_id', 'origin', 'scheduled_date'], badge: 'picking_type', priority: 'priority' },
+    list: ['name', 'partner_id', 'origin', 'scheduled_date', 'picking_type', 'display_state'],
     views: ['list', 'kanban', 'calendar'],
     calendar: { date: 'scheduled_date' },
     form: {
       statusbar: 'state',
-      statusbarHide: ['cancel'],
+      // Odoo shows Draft, Waiting, Ready and Done, and "Waiting Another Operation" or Cancelled only on such a transfer.
+      statusbarFor: 'display_state',
+      statusbarHide: ['cancel', 'waiting_another'],
       lockedWhen: (r) => ['done', 'cancel'].includes(r.state),
       buttons: [
         // Planning a transfer also creates the quality checks its control points require.
@@ -772,7 +799,7 @@ export const salesModels = {
             try {
               const quality = canValidatePicking(db, r);
               if (!quality.ok) throw new Error(`${quality.pending} quality check(s) still to do before validating`);
-              const over = overDeliveryError(db, r);
+              const over = overReturnError(db, r);
               if (over) throw new Error(over);
               const out = validatePicking(db, r, { ...(backorder !== undefined ? { backorder } : {}), date, apply: (d, p, sign) => {
                 const original = p.return_of ? read(d, 'stock.picking', p.return_of) : null;
@@ -791,6 +818,9 @@ export const salesModels = {
                         nextD = createdLot.db;
                         lot = read(nextD, 'stock.lot', createdLot.id);
                       }
+                      // Odoo stock_dropshipping stock.move.line._action_done: the dropship's customer (the purchase's
+                      // drop-ship address, else the sale's delivery address, else the transfer's partner) joins the lot's customers.
+                      if (!p.return_of && m.lot_name && (m.quantity == null || m.quantity === '' ? Number(m.qty) || 0 : Number(m.quantity) || 0) > 0) nextD = addLotCustomer(nextD, lot.id, dropshipCustomer(nextD, p));
                       moveIds.push({ ...m, lot_id: lot.id });
                     } else moveIds.push(m);
                   }
@@ -817,7 +847,7 @@ export const salesModels = {
                     if (allocation.qty > skip) billed.push({ product_id: allocation.product_id, remaining: allocation.qty - skip, unit_cost: allocation.value / allocation.qty });
                   }
                 }
-                const lines = p.move_ids.map((m) => {
+                const lines = p.move_ids.map((m, pickingLine) => {
                   const prod = read(d, 'product', m.product_id);
                   const company = p.company_id ?? 1;
                   const retLot = prod?.lot_valuated ? (m.lot_id ? read(d, 'stock.lot', m.lot_id) : findLotByName(d, prod.id, m.lot_name, company)) : null;
@@ -842,7 +872,9 @@ export const salesModels = {
                   const unit_cost = qty ? source.reduce((s, l) => s + Math.abs(l.value), 0) / qty
                     : po ? (value + left * (Number(read(d, 'product', m.product_id)?.cost) || 0)) / Number(m.qty) : undefined;
                   const hasOutput = Boolean(prod && productProperty(d, prod, 'property_stock_account_output_categ_id', p.company_id ?? 1));
-                  return { ...m, location_id: sign > 0 ? lineDestination(p, m) : m.location_id ?? p.location_id ?? null, package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: original ? { counterpart_role: sign > 0 ? (hasOutput ? 'output' : 'cogs') : 'input' } : {} };
+                  // A return books against its chain's own side: the customer's (output or COGS), a return of a customer
+                  // return included, or the vendor's (input), a return of a vendor return included.
+                  return { ...m, location_id: sign > 0 ? lineDestination(p, m) : m.location_id ?? p.location_id ?? null, package_id: sign > 0 ? (m.result_package_id || null) : (m.package_id || null), unit_cost, valuation_options: { pickingLine, ...(original ? { counterpart_role: rootPickingType(d, p) === 'outgoing' ? (hasOutput ? 'output' : 'cogs') : 'input' } : {}) } };
                 });
                 // Goods owned by another partner move on their owner's quants and are not valued (stock_account _get_in/out_move_lines).
                 const owned = (l) => consigned(d, lineOwner(p, l), p.company_id ?? 1);
@@ -852,7 +884,8 @@ export const salesModels = {
                   stockLine: { company_id: p.company_id } });
               } });
               let next = out.db;
-              const adjust = r.return_of ? removeLineQty : addLineQty;
+              // A return takes its quantities back off the order; a return of a return delivers or receives them again.
+              const adjust = reversesFlow(next, r) ? removeLineQty : addLineQty;
               if (r.sale_id) next = adjust(next, 'sale.order', read(next, 'sale.order', r.sale_id), 'qty_delivered', out.done);
               if (r.purchase_id && (!r.sale_id || r.picking_type === 'dropship')) {
                 const po = read(next, 'purchase.order', r.purchase_id);
@@ -875,9 +908,9 @@ export const salesModels = {
       ],
       title: 'name',
       warnings: (r, db) => pickingInstructions(db, r),
-      groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'owner_id', 'priority', 'move_type', 'carrier_id', 'carrier_tracking_ref', 'delivery_email', 'backorder_id', 'return_of']],
+      groups: [['partner_id', 'picking_type', 'origin', 'location_id', 'location_dest_id'], ['scheduled_date', 'date_done', 'owner_id', 'priority', 'move_type', 'carrier_id', 'carrier_tracking_ref', 'delivery_email', 'delivery_sms', 'backorder_id', 'return_of']],
       tabs: [{ label: 'Operations', fields: ['move_ids'] }, { label: 'Note', fields: ['note'] }],
-      ribbon: (r) => (r.state === 'waiting' ? 'Waiting' : null),
+      ribbon: (r) => (r.state === 'waiting' ? (r.display_state === 'waiting_another' ? 'Waiting Another Operation' : 'Waiting') : null),
       chatter: true,
     },
   },
@@ -898,6 +931,8 @@ export const salesModels = {
       available_in_pos: { type: 'boolean', label: 'Available in POS' },
       can_be_expensed: { type: 'boolean', label: 'Can be Expensed' },
       invoice_policy: { type: 'selection', label: 'Invoicing Policy', options: [['order', 'Ordered quantities'], ['delivery', 'Delivered quantities']] },
+      // Odoo 20 sale product.template sale_delay: the days promised to the customer between confirmation and delivery.
+      sale_delay: { type: 'integer', label: 'Delivery Time', help: "Delivery lead time, in days. It's the number of days, promised to the customer, between the confirmation of the sales order and the delivery.", hideWhen: (r) => r?.sale_ok === false || r?.type !== 'goods' || !!r?.variant_of },
       sale_line_warn_msg: { type: 'text', label: 'Warning on Sales Orders and Customer Invoices', placeholder: 'Type a warning message…', showLabel: true, hideWhen: (r, db) => db?.settings?.group_warning_sale !== true || !!r?.variant_of },
       sale_tax: { type: 'float', label: 'Sales Tax %', hidden: true },
       purchase_tax: { type: 'float', label: 'Purchase Tax %', hidden: true },
@@ -929,7 +964,9 @@ export const salesModels = {
       is_storable: { type: 'boolean', label: 'Track Inventory' },
       categ: { type: 'char', label: 'Category', optional: 'hide' },
       pos_categ_ids: { type: 'many2many', relation: 'pos.category', label: 'Point of Sale Categories' },
-      route_id: { type: 'many2one', relation: 'stock.route', label: 'Route', hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_adv_location') && !r?.route_id },
+      // Odoo product.template route_ids: routes applicable on products (or already on the product, e.g. Buy or
+      // Manufacture with Replenish on Order, as products that bought or manufactured on order were migrated).
+      route_ids: { type: 'many2many', relation: 'stock.route', label: 'Routes', widget: 'many2many_tags', domain: (route, r) => route.product_selectable === true || (r?.route_ids ?? []).includes(route.id) },
       weight: { type: 'float', label: 'Weight (kg)' },
       volume: { type: 'float', label: 'Volume' },
       landed_cost_ok: { type: 'boolean', label: 'Landed Cost' },
@@ -942,7 +979,6 @@ export const salesModels = {
         domain: (p, r) => p.type === 'goods' && (!p.company_id || !r?.company_id || p.company_id === r.company_id),
         hideWhen: (r) => !r?.landed_cost_ok,
       },
-      route: { type: 'selection', label: 'Route', options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
       vendor_id: { type: 'many2one', relation: 'res.partner', label: 'Vendor' },
       tracking: { type: 'selection', label: 'Tracking', options: [['none', 'No Tracking'], ['lot', 'By Lots'], ['serial', 'By Unique Serial Number']], hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !(r?.tracking && r.tracking !== 'none') },
       lot_valuated: { type: 'boolean', label: 'Valuation by Lot/Serial Number', hideWhen: (r, db) => (!inventoryFeature(db, 'group_stock_production_lot') && !r?.lot_valuated) || r?.type !== 'goods' || !['lot', 'serial'].includes(r?.tracking) },
@@ -961,11 +997,12 @@ export const salesModels = {
       website_published: { type: 'boolean', label: 'Sold Online' },
     },
     prepareCreate: (db, vals) => {
-      const normalized = normalizeProductTaxVals(vals);
+      const routed = productRouteVals(db, normalizeProductTaxVals(vals));
+      const normalized = routed.vals;
       const trackedGoods = (normalized?.type ?? 'goods') === 'goods' && ['lot', 'serial'].includes(normalized?.tracking);
-      return { db, vals: !trackedGoods && normalized?.lot_valuated ? { ...normalized, lot_valuated: false } : normalized };
+      return { db: routed.db, vals: !trackedGoods && normalized?.lot_valuated ? { ...normalized, lot_valuated: false } : normalized };
     },
-    prepareWrite: (db, vals) => ({ db, vals: normalizeProductTaxVals(vals) }),
+    prepareWrite: (db, vals, before) => productRouteVals(db, normalizeProductTaxVals(vals), before),
     createDefaults: (db, vals) => defaultProductTaxes(db, vals),
     onchange: (r, key) => {
       if (key === 'type' && r.type === 'combo') {
@@ -984,6 +1021,7 @@ export const salesModels = {
       return {};
     },
     guard: (db, before, r) => {
+      if (before?.sale_delay !== r.sale_delay && leadDaysError(r.sale_delay)) return leadDaysError(r.sale_delay);
       if (r.type === 'combo') {
         if (r.purchase_ok) return 'Combo products cannot be purchased';
         if (r.taxes_id?.length || r.tax_id != null || r.supplier_taxes_id?.length || r.supplier_tax_id != null || Number(r.sale_tax) || Number(r.purchase_tax)) {
@@ -1044,7 +1082,7 @@ export const salesModels = {
           when: (r) => r.type === 'goods',
         },
         {
-          label: 'Revalue', when: (r) => r.type === 'goods' && Number(r.qty_available) > 0,
+          label: 'Revalue', when: (r, db, user) => r.type === 'goods' && Number(r.qty_available) > 0 && canSeeCost(db, user),
           ask: [{ label: 'New unit cost', type: 'number', default: (r) => String(r.cost ?? 0) }],
           // FIFO stock valued before the product cost followed it can differ from quantity times that cost: revalue it directly.
           run: (db, r, [cost]) => ({ db: costMethod(db, r.id) === 'fifo' ? revalue(db, r.id, cost) : write(db, 'product', r.id, { cost }) }),
@@ -1055,7 +1093,7 @@ export const salesModels = {
         { label: 'On Hand', model: 'stock.quant', field: 'product_id', target: 'inventory/physical-inventory', sum: 'quantity', format: 'number', when: (r) => r.type === 'goods' },
         { label: 'Putaway Rules', model: 'stock.putaway.rule', field: 'product_id', target: 'inventory/putaway-rules' },
         { label: 'Reordering Rules', model: 'stock.warehouse.orderpoint', field: 'product_id', target: 'inventory/replenishment' }],
-      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'lot_valuated', 'landed_cost_ok', 'split_method_landed_cost', 'landed_cost_on_product_ids', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route', 'route_id', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
+      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'sale_delay', 'tracking', 'lot_valuated', 'landed_cost_ok', 'split_method_landed_cost', 'landed_cost_on_product_ids', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route_ids', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
       tabs: [{ label: 'Accounting', groups: [{ title: 'Cost and Revenue', fields: ['property_account_income_id', 'property_account_expense_id'] }, { title: 'Egypt E-Invoicing', fields: ['eta_item_type', 'eta_item_code'] }] }, { label: 'Internal Notes', fields: ['description'] }],
       chatter: true,
     },
@@ -1100,6 +1138,10 @@ export const salesModels = {
       picking_policy: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, help: 'It specifies goods to be delivered partially or all at once' },
       date_order: { type: 'date', label: 'Order Date' },
       commitment_date: { type: 'date', label: 'Promised Delivery' },
+      // The day the order was confirmed (Odoo writes it into date_order; Mizan keeps the quotation's date there).
+      date_confirmed: { type: 'date', label: 'Confirmation Date', readonly: true, hidden: true },
+      // Odoo sale.order expected_date: the earliest (or, shipping all at once, the latest) line date by lead time.
+      expected_date: { type: 'date', label: 'Expected Date', readonly: true, compute: (r, db) => orderExpectedDate(db, r), help: 'Delivery date you can promise to the customer, computed from the minimum lead time of the order lines.' },
       note: { type: 'text', label: 'Terms and Conditions' },
       invoice_status: { type: 'selection', label: 'Invoice Status', options: INVOICE_STATUS, compute: saleInvoiceStatus },
       validity_date: { type: 'date', label: 'Expiration' },
@@ -1125,7 +1167,13 @@ export const salesModels = {
       return { ...(key === 'partner_id' && p ? { pricelist_id: p.pricelist_id ?? null, payment_term_id: p.property_payment_term_id ?? null, partner_invoice_id: p.id, partner_shipping_id: p.id } : {}), ...(p || key === 'company_id' ? { fiscal_position_id } : {}), ...(r.order_line ? { order_line } : {}) };
     },
     prepareCreate: (db, vals) => ({ db, vals: vals?.picking_policy ? vals : { ...vals, picking_policy: companyPolicy(db, vals?.company_id) } }),
-    guard: (db, before, r) => r.state === 'sale' && (before?.state !== 'sale' || JSON.stringify(comboLines(db, before)) !== JSON.stringify(comboLines(db, r))) ? comboOrderError(db, r, before) : null,
+    guard: (db, before, r) => {
+      // A line's Lead Time is a whole number of days, zero or more (checked when it changes; nested lines included).
+      const leadBefore = new Map((before?.order_line ?? []).map((l, i) => [l.id ?? l.sale_line_key ?? i, l.customer_lead]));
+      const badLead = (r.order_line ?? []).find((l, i) => leadBefore.get(l.id ?? l.sale_line_key ?? i) !== l.customer_lead && leadDaysError(l.customer_lead));
+      if (badLead) return leadDaysError(badLead.customer_lead);
+      return r.state === 'sale' && (before?.state !== 'sale' || JSON.stringify(comboLines(db, before)) !== JSON.stringify(comboLines(db, r))) ? comboOrderError(db, r, before) : null;
+    },
     defaults: (id) => ({ name: 'S' + pad(id), date_order: today(), validity_date: addDays(today(), 30), user: 'Admin', state: 'draft', order_line: [] }),
     filters: [
       [{ id: 'quotations', label: 'Quotations', fn: (r) => ['draft', 'sent'].includes(r.state) }, { id: 'orders', label: 'Sales Orders', fn: (r) => r.state === 'sale' }],
@@ -1212,13 +1260,21 @@ export const salesModels = {
           run: (db, r) => {
             const comboErr = comboOrderError(db, r);
             if (comboErr) throw new Error(comboErr);
-            const lines = (r.order_line ?? []).map((l) => {
-              const product = read(db, 'product', l.product_id);
-              return product?.type === 'goods' ? { ...l, procurement_route: routeAction(db, product, l) } : l;
+            const { lines, missing } = supplyLines(db, r);
+            const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines, date_confirmed: today() });
+            const order = read(confirmed, 'sale.order', r.id);
+            // Odoo sale_stock _prepare_procurement_values: each line is due on the promised date or by its lead time,
+            // planned the Security Lead Time earlier; what is bought on order or dropshipped is planned for that day too.
+            const { lineDates } = saleProcurementDates(confirmed, order, today());
+            const { db: procured, stockLines } = procure(confirmed, order, { missing, lineDates });
+            // The delivery is dated by the lines it ships (Odoo: the picking's scheduled date from its moves); a line due
+            // on another day than the transfer keeps its own date.
+            const scheduled = transferDate(order, stockLines.map((l) => lineDates[l.order_line_index]));
+            const dated = stockLines.map((l) => {
+              const day = lineDates[l.order_line_index];
+              return day && day !== scheduled ? { ...l, move_date: day } : l;
             });
-            const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines });
-            const { db: procured, stockLines } = procure(confirmed, read(confirmed, 'sale.order', r.id));
-            return { db: createPicking(procured, { type: 'outgoing', partner_id: r.partner_shipping_id ?? r.partner_id, origin: r.name, lines: stockLines, link: { sale_id: r.id }, carrier_id: r.carrier_id ?? null, scheduled_date: r.commitment_date }) };
+            return { db: createPicking(procured, { type: 'outgoing', partner_id: r.partner_shipping_id ?? r.partner_id, origin: r.name, lines: dated, link: { sale_id: r.id }, carrier_id: r.carrier_id ?? null, scheduled_date: scheduled ?? r.commitment_date }) };
           },
         },
         { label: 'Create Invoice', primary: true, unavailable: 'Nothing left to invoice: Create Invoice is not available for this record in its current state', when: (r, db) => r.state === 'sale' && (r.invoice_status ?? saleInvoiceStatus(r, db)) === 'to_invoice',
@@ -1245,8 +1301,8 @@ export const salesModels = {
       title: 'name',
       // Evaluated for the record on screen only: it scans the partner's receivables.
       warning: (r, db) => creditWarning(db, r.partner_invoice_id ?? r.partner_id, uninvoicedAmount(db, r), r),
-      warnings: (r, db) => saleCustomerWarnings(db, r),
-      groups: [['partner_id', 'partner_invoice_id', 'partner_shipping_id', 'pricelist_id', 'carrier_id', 'incoterm_id', 'incoterm_location', 'picking_policy'], ['date_order', 'validity_date', 'payment_term_id', 'commitment_date', 'user']],
+      warnings: (r, db) => [...saleCustomerWarnings(db, r), ...[commitmentWarning(db, r)].filter(Boolean)],
+      groups: [['partner_id', 'partner_invoice_id', 'partner_shipping_id', 'pricelist_id', 'carrier_id', 'incoterm_id', 'incoterm_location', 'picking_policy'], ['date_order', 'validity_date', 'payment_term_id', 'commitment_date', 'expected_date', 'user']],
       tabs: [{ label: 'Order Lines', fields: ['order_line'] }, { label: 'Notes', fields: ['note'] }],
       footer: ['amount_untaxed', 'amount_tax', 'amount_total'],
       chatter: true,

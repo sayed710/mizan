@@ -105,7 +105,18 @@ test('a line holds only the stock of its own source location', () => {
   const d = transfer(e, db, 3, {}, { location_id: e.a });
   assert.deepEqual(places(d.db, d.id), [['A1', 3]]);
   const over = write(d.db, 'stock.picking', d.id, { move_ids: [{ ...pick(d.db, d.id).move_ids[0], qty: 5 }] });
-  assert.throws(() => validate(over, d.id), (err) => /Not enough free stock for Shelved in A1/.test(err.message) && translate(err.message, 'ar') !== err.message);
+  // Left at its demand, the line ships only what is reserved: nothing is reserved elsewhere, so it is told to set its quantity.
+  assert.throws(() => validate(over, d.id), (err) => /Not enough stock for Shelved in A1: set the quantity to ship beyond the stock on hand/.test(err.message) && translate(err.message, 'ar') !== err.message);
+  // Set to more than A1 holds, none of it reserved by another transfer: A1 goes negative, as in Odoo 20.
+  const forcedOver = write(over, 'stock.picking', d.id, { move_ids: [{ ...pick(over, d.id).move_ids[0], quantity: 5 }] });
+  assert.deepEqual(at(validate(forcedOver, d.id), e.p), { B: 4, A1: -2 });
+  // Set at A1, where another transfer holds all the stock: it ships, and that transfer gives the stock up and reserves
+  // again what is free (Odoo's _free_reservation, then _action_assign): B's units, as Unreserve would.
+  const rival = transfer(e, d.db, 2, {}, { location_id: e.a1 });
+  const forced = write(rival.db, 'stock.picking', rival.id, { move_ids: [{ product_id: e.p, qty: 2, quantity: 2, location_id: e.a1 }] });
+  const taken = validate(forced, rival.id, { backorder: false });
+  assert.deepEqual(at(taken, e.p), { B: 4, A1: 1 });
+  assert.deepEqual([pick(taken, d.id).state, places(taken, d.id)], ['ready', [['B', 3]]]);
   // The stock of another open line is not free for one without a place.
   const rest = transfer(e, d.db, 5);
   assert.deepEqual(held(rest.db, rest.id), [['B', 4], [null, 0]]);
@@ -157,10 +168,13 @@ test('pick then ship: shelves are picked, and the shipment leaves from Output', 
   let { db } = receive(e, e.db, [{ qty: 4, location_dest_id: e.b }, { qty: 3, location_dest_id: e.a1 }]);
   db = write(db, 'stock.warehouse', e.wh.id, { delivery_steps: 'pick_ship' });
   db = createOrderTransfers(db, { type: 'outgoing', partner_id: 1, origin: 'T', lines: [{ product_id: e.p, qty: 7 }], warehouse_id: e.wh.id });
-  const [first, second] = search(db, 'stock.picking').filter((x) => x.origin === 'T').sort((x, y) => x.id - y.id);
+  const [first, ...later] = search(db, 'stock.picking').filter((x) => x.origin === 'T').sort((x, y) => x.id - y.id);
+  assert.deepEqual(later, [], 'the shipment is pushed once the pick is done');
   assert.deepEqual(places(db, first.id), [['B', 4], ['A1', 3]]);
   db = write(db, 'stock.picking', first.id, { move_ids: first.move_ids.map((l) => ({ ...l, quantity: 2 })) });
   db = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, pick(db, first.id), undefined, { backorder: true }).db;
+  const second = search(db, 'stock.picking').find((x) => x.move_orig_picking_id === first.id);
+  assert.equal(second.location_id, e.wh.wh_output_stock_loc_id);
   assert.deepEqual(pick(db, second.id).move_ids.map(({ qty, location_id }) => [qty, location_id]), [[4, undefined]]);
   db = validate(db, second.id);
   assert.deepEqual(at(db, e.p), { B: 2, A1: 1 });
@@ -172,7 +186,8 @@ test('callers that only know Stock take its own goods first, then its shelves', 
   db = receive(e, db, [{ qty: 2 }]).db;
   db = moveQuantStock(db, [{ product_id: e.p, qty: 3 }], -1);
   assert.deepEqual(at(db, e.p), { B: 3 });
-  assert.throws(() => moveQuantStock(db, [{ product_id: e.p, qty: 4 }], -1), /Not enough stock at the source location/);
+  // Beyond what Stock and its shelves hold, Stock itself goes negative (Odoo 20).
+  assert.deepEqual(at(moveQuantStock(db, [{ product_id: e.p, qty: 4 }], -1), e.p), { Stock: -1 });
 });
 
 test('a line source outside the transfer source or of another company is refused, also on sync', () => {

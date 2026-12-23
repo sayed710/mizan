@@ -127,7 +127,7 @@ test('a resupply on its way counts out of one warehouse and into the other', () 
   const route = search(db, 'stock.route').find((r) => r.supplied_wh_id === w1.id && r.supplier_wh_id === w2.id);
   const p = goods(db);
   db = receive(p.db, w2, p.id, 9);
-  const rule = create(db, 'stock.warehouse.orderpoint', { product_id: p.id, warehouse_id: w1.id, location_id: w1.lot_stock_id, product_min_qty: 5, product_max_qty: 5, route_id: 'resupply', resupply_route_id: route.id });
+  const rule = create(db, 'stock.warehouse.orderpoint', { product_id: p.id, warehouse_id: w1.id, location_id: w1.lot_stock_id, product_min_qty: 5, product_max_qty: 5, route_id: route.id});
   db = orderOrderpoints(rule.db, [rule.id]);
   db = transfer(db, w1, 'outgoing', [{ product_id: p.id, qty: 4 }], { scheduled_date: at(6) }).db;
   assert.deepEqual(numbers(db, p.id, w1.id), [0, 5, 4, 1]);

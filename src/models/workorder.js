@@ -5,6 +5,7 @@ import { postEntry } from './ledger.js';
 import { capitalizeStock, costMethod, stockAccount } from './valuation.js';
 import { findLotByName } from './lot-valuation.js';
 import { round } from '../money.js';
+import { moProductionLocation, productionCounterpart } from './production-location.js';
 
 const get = (db, model, id) => {
   const record = read(db, model, id);
@@ -128,7 +129,9 @@ export function postOperationCost(db, productionId) {
   const company = mo.company_id ?? 1;
   const product = read(db, 'product', mo.product_id);
   const valuation = stockAccount(db, product, 'valuation', company);
-  const production = stockAccount(db, product, 'production', company);
+  // Odoo mrp_account `_post_labour`: credited to the production location's account, else the production cost account.
+  const via = productionCounterpart(db, moProductionLocation(db, mo), company);
+  const production = via.counterpart ?? stockAccount(db, product, 'production', company);
   const entry = postEntry(db, { journal: 'MISC', company, ref: `Operation costs ${mo.name}`, lines: [{ account_id: valuation, debit: cost }, { account_id: production, credit: cost }] });
   const next = mo.state === 'done' ? capitalizeStock(entry.db, mo.product_id, cost, { reference: `Operation costs ${mo.name}`, moveId: entry.id, company_id: company, ...(mo.lot_name ? { lot_name: mo.lot_name } : {}) }) : entry.db;
   return write(next, 'mrp.production', productionId, { operation_cost_move_id: entry.id });

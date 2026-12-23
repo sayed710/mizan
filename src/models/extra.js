@@ -5,6 +5,7 @@ import { MAX_BINARY_BYTES, binaryByteLength } from '../validate.js';
 import { visibleTo } from './company.js';
 import { addDays, pad, subtotal, today } from './common.js';
 import { moveStock } from './sales.js';
+import { freeTakenReservations } from './free-reservation.js';
 import { bestPrice, rentalHours } from './rentalpricing.js';
 import { round } from '../money.js';
 
@@ -42,11 +43,16 @@ function signDocument(db, r) {
   return { db: name == null ? db : applySignature(db, r, name) };
 }
 
-/** Rented units leave the shelf but stay company stock (qty_rented), so valuation is unchanged. */
+/**
+ * Rented units leave the shelf but stay company stock (qty_rented), so valuation is unchanged. A pickup is a done move
+ * like a delivery: units not on the shelf leave it negative (the shelf and the units out still add up to the valued
+ * stock), and stock other operations reserved is taken from them (Odoo's `_free_reservation`).
+ */
 const rentOut = (db, r, sign) => {
   const p = read(db, 'product', r.product_id);
   const moved = moveStock(db, [{ product_id: r.product_id, qty: r.qty }], -sign);
-  return p?.type === 'goods' ? write(moved, 'product', p.id, { qty_rented: Math.max(0, (Number(p.qty_rented) || 0) + sign * (Number(r.qty) || 0)) }) : moved;
+  const freed = sign > 0 ? freeTakenReservations(db, moved, { company: r.company_id ?? undefined }) : moved;
+  return p?.type === 'goods' ? write(freed, 'product', p.id, { qty_rented: Math.max(0, (Number(p.qty_rented) || 0) + sign * (Number(r.qty) || 0)) }) : freed;
 };
 
 /** Late days past the planned return (actual return date, or today while still out). */
