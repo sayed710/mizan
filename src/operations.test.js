@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, search, write } from './orm.js';
-import { menuModelsForApps, modelsForApps, writableModelsForApps } from './models/index.js';
+import { menuModelsForApps, models, modelsForApps, readOnlyForApps, writableModelsForApps } from './models/index.js';
 import { payQuote } from './models/quoteplus.js';
 import { openSession, payOrder, startSession } from './models/pos.js';
 import { runOperation } from './operations.js';
@@ -89,3 +89,55 @@ test('a POS user refunds through server operation pos.refund: rejects mismatched
   );
 });
 
+
+// The write options server/index.js gives a user with only the Sales app, for a client change and for an operation.
+const salesOnly = { author: 'clerk', isAdmin: false, apps: ['sales'], allowed: writableModelsForApps(['sales']), readOnly: readOnlyForApps(['sales']), readable: modelsForApps(['sales']) };
+const operate = (db, name, body) => {
+  const out = runOperation(db, name, body, access(['sales']));
+  return { db: applyDiff(db, diffDb(db, out.db), { ...salesOnly, allowed: out.allowed }), reply: out.reply };
+};
+const goodsOrder = (db = seed(), vals = {}) => create(db, 'sale.order', { partner_id: 3, order_line: [{ product_id: 7, qty: 2, price_unit: 100, tax: 0 }], ...vals });
+
+test('a Sales-only user confirms, invoices and cancels an order with goods through server operations', () => {
+  const made = goodsOrder();
+  const press = (db, label) => models['sale.order'].form.buttons.find((b) => b.label === label).run(db, read(db, 'sale.order', made.id), { method: 'regular' }).db;
+  assert.throws(() => applyDiff(made.db, diffDb(made.db, press(made.db, 'Confirm')), salesOnly), /No access to stock\./);
+  const sold = operate(made.db, 'sale.confirm', { id: made.id }).db;
+  assert.equal(read(sold, 'sale.order', made.id).state, 'sale');
+  assert.equal(search(sold, 'stock.picking').filter((p) => p.sale_id === made.id).length, 1);
+  assert.throws(() => applyDiff(sold, diffDb(sold, press(sold, 'Create Invoice')), salesOnly), /No access to account\./);
+
+  const billed = operate(sold, 'sale.invoice', { id: made.id, method: 'regular', amount: 0 });
+  assert.equal(billed.reply.go, undefined, 'no link into Accounting');
+  assert.equal(search(billed.db, 'account.move').filter((m) => m.sale_id === made.id).length, 1);
+  assert.throws(() => operate(billed.db, 'sale.invoice', { id: made.id, method: 'regular' }), /Nothing left to invoice/);
+  assert.throws(() => operate(billed.db, 'sale.confirm', { id: made.id }), /not available/);
+
+  const cancelled = operate(billed.db, 'sale.cancel', { id: made.id }).db;
+  assert.equal(read(cancelled, 'sale.order', made.id).state, 'cancel');
+  assert.deepEqual(search(cancelled, 'stock.picking').filter((p) => p.sale_id === made.id).map((p) => p.state), ['cancel']);
+  assert.deepEqual(search(cancelled, 'account.move').filter((m) => m.sale_id === made.id).map((m) => m.state), ['cancel']);
+});
+
+test('a Sales-only user takes a down payment and signs a quotation through server operations', () => {
+  // Invoiced on delivery: nothing to invoice on signing, so only a down payment is offered.
+  const quoted = goodsOrder(write(seed(), 'product', 7, { invoice_policy: 'delivery' }));
+  const signed = operate(quoted.db, 'sale.sign', { id: quoted.id, name: 'Mona', signature: 'Mona' }).db;
+  assert.equal(read(signed, 'sale.order', quoted.id).state, 'sale');
+  assert.equal(read(signed, 'sale.order', quoted.id).signed_by, 'Mona');
+  assert.throws(() => operate(signed, 'sale.downpayment', { id: quoted.id, method: 'regular' }), /valid invoicing method/);
+  const paid = operate(signed, 'sale.downpayment', { id: quoted.id, method: 'percentage', amount: 30 }).db;
+  const invoice = search(paid, 'account.move').find((m) => m.sale_id === quoted.id);
+  assert.equal(invoice.invoice_line_ids[0].price_unit * invoice.invoice_line_ids[0].qty, 60);
+});
+
+test('order operations refuse a user without the order on their menus and another company\'s order', () => {
+  const made = goodsOrder();
+  for (const name of ['sale.confirm', 'sale.sign', 'sale.cancel', 'sale.invoice', 'sale.downpayment']) {
+    assert.throws(() => runOperation(made.db, name, { id: made.id }, access(['todo'])), (e) => e.status === 403, name);
+  }
+  const company = create(made.db, 'res.company', { name: 'Other company' });
+  const theirs = goodsOrder(company.db, { company_id: company.id });
+  const out = runOperation(theirs.db, 'sale.confirm', { id: theirs.id }, access(['sales']));
+  assert.throws(() => applyDiff(theirs.db, diffDb(theirs.db, out.db), { ...salesOnly, allowed: null, companies: new Set([1]) }), /compan/i);
+});

@@ -1,6 +1,7 @@
 // Workflow steps that book accounting records for users whose apps may not write accounting directly.
 // The server recomputes them from its own data, so the client never sends the journal entries or payments.
-import { read } from './orm.js';
+import { read, withPropertyCompany } from './orm.js';
+import { models } from './models/index.js';
 import { promptedAmount } from './models/common.js';
 import { payQuote } from './models/quoteplus.js';
 import { closeSession, payCart, payOrder } from './models/pos.js';
@@ -12,8 +13,28 @@ const record = (db, model, id) => {
   return r;
 };
 
+/**
+ * A sales order's own form button run on the server's records, as the order's company: what it books (deliveries, loyalty
+ * cards, invoices) a salesperson's client may not write itself. `run` checks the button's `when`.
+ */
+const orderButton = (label, values = () => undefined) => ({
+  model: 'sale.order',
+  run: (db, body) => {
+    const order = record(db, 'sale.order', body.id);
+    const button = models['sale.order'].form.buttons.find((b) => b.label === label);
+    return withPropertyCompany(order.company_id ?? 1, () => button.run(db, order, values(body)));
+  },
+});
+/** What the invoicing dialog asks for; the invoicing itself validates it. */
+const invoicing = ({ method, amount }) => ({ method, amount });
+
 /** name -> { model the user must be able to write, run(db, body) -> db | { db, ...reply } } */
 export const OPERATIONS = {
+  'sale.confirm': orderButton('Confirm'),
+  'sale.sign': orderButton('Sign', ({ name, signature }) => ({ name, signature })),
+  'sale.cancel': orderButton('Cancel'),
+  'sale.invoice': orderButton('Create Invoice', invoicing),
+  'sale.downpayment': orderButton('Down Payment', invoicing),
   'sale.prepay': { model: 'sale.order', run: (db, { id, text, amount = text }) => payQuote(db, record(db, 'sale.order', id).id, promptedAmount(amount) ?? Number.NaN) },
   'pos.pay': {
     model: 'pos.order',
@@ -63,5 +84,7 @@ export function runOperation(db, name, body, { allowed = null, direct = null } =
   if ((direct && !direct.has(op.model)) || (allowed && !allowed.has(op.model))) throw Object.assign(new Error(`No access to ${op.model}`), { status: 403 });
   const out = op.run(db, body ?? {});
   const { db: next, ...reply } = out?.records ? { db: out } : out;
-  return { db: next, allowed: null, reply };
+  // A link to the invoice only helps a user who has the Accounting menus.
+  const closed = direct && !direct.has('account.move') && reply.go?.startsWith('#/accounting/');
+  return { db: next, allowed: null, reply: closed ? { ...reply, go: undefined } : reply };
 }

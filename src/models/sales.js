@@ -1284,6 +1284,7 @@ export const salesModels = {
         {
           label: 'Confirm',
           primary: true,
+          server: '/api/op/sale.confirm',
           when: (r) => ['draft', 'sent'].includes(r.state),
           // Routes first (MTO buy/make, dropship), then a delivery for what ships from our stock.
           run: (db, r) => {
@@ -1314,13 +1315,13 @@ export const salesModels = {
             return { db: createPicking(procured, { type: 'outgoing', partner_id: r.partner_shipping_id ?? r.partner_id, origin: r.name, lines: dated, link: { sale_id: r.id }, carrier_id: r.carrier_id ?? null, scheduled_date: scheduled ?? r.commitment_date }) };
           },
         },
-        { label: 'Create Invoice', primary: true, unavailable: 'Nothing left to invoice: Create Invoice is not available for this record in its current state', when: (r, db) => r.state === 'sale' && (r.invoice_status ?? saleInvoiceStatus(r, db)) === 'to_invoice',
+        { label: 'Create Invoice', primary: true, server: '/api/op/sale.invoice', unavailable: 'Nothing left to invoice: Create Invoice is not available for this record in its current state', when: (r, db) => r.state === 'sale' && (r.invoice_status ?? saleInvoiceStatus(r, db)) === 'to_invoice',
           wizard: () => ({ title: 'Create Invoice', fields: [
             { name: 'method', type: 'selection', label: 'Invoicing Method', required: true, default: 'regular', options: [['regular', 'Regular Invoice'], ['percentage', 'Down Payment (Percentage)'], ['fixed', 'Down Payment (Fixed Amount)']] },
             { name: 'amount', type: 'float', label: 'Amount', default: 0 },
           ] }),
           run: (db, r, options = {}) => invoiceFrom(db, r, 'out_invoice', 'sale_id', options) },
-        { label: 'Down Payment', when: (r, db) => r.state === 'sale' && (r.invoice_status ?? saleInvoiceStatus(r, db)) === 'no' && r.order_line?.some((l) => (Number(l.qty_invoiced) || 0) < (Number(l.qty) || 0)),
+        { label: 'Down Payment', server: '/api/op/sale.downpayment', when: (r, db) => r.state === 'sale' && (r.invoice_status ?? saleInvoiceStatus(r, db)) === 'no' && r.order_line?.some((l) => (Number(l.qty_invoiced) || 0) < (Number(l.qty) || 0)),
           wizard: () => ({ title: 'Down Payment', fields: [
             { name: 'method', type: 'selection', label: 'Invoicing Method', required: true, default: 'percentage', options: [['percentage', 'Down Payment (Percentage)'], ['fixed', 'Down Payment (Fixed Amount)']] },
             { name: 'amount', type: 'float', label: 'Amount', default: 0 },
@@ -1329,7 +1330,7 @@ export const salesModels = {
             if (!['percentage', 'fixed'].includes(options?.method)) throw new Error('Choose a valid invoicing method');
             return invoiceFrom(db, r, 'out_invoice', 'sale_id', options);
           } },
-        { label: 'Cancel', when: (r) => r.state !== 'cancel', run: (db, r) => ({ db: cancelOrder(db, 'sale.order', r) }) },
+        { label: 'Cancel', server: '/api/op/sale.cancel', when: (r) => r.state !== 'cancel', run: (db, r) => ({ db: cancelOrder(db, 'sale.order', r) }) },
       ],
       smart: [
         { label: 'Delivery', model: 'stock.picking', field: 'sale_id', target: 'inventory/transfers' },

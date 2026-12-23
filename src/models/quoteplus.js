@@ -214,7 +214,7 @@ export const quotePlusModels = {
             if (v.index == null || v.index === '') throw new Error('Choose an optional product');
             return { db: addOption(db, r.id, Number(v.index)) };
           } },
-        { label: 'Sign', when: editable,
+        { label: 'Sign', server: '/api/op/sale.sign', when: editable,
           wizard: (db, r) => ({ title: 'Sign', fields: [
             { name: 'name', type: 'char', label: 'Signer Name', required: true },
             ...(r.signature ? [] : [{ name: 'signature', type: 'char', label: 'Signature', required: true }]),
