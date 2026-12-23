@@ -35,7 +35,7 @@ export const storedQty = (db, line, value) => convertQty(db, line, value, false)
  */
 export function keepShownQuantities(line, key, db, _record, { previous } = {}) {
   if (!previous || (key !== 'unit_id' && key !== 'product_id')) return line;
-  const next = key === 'product_id' && (line.unit_id || line.allocated_from) ? { ...line, unit_id: null, allocated_from: null } : line;
+  const next = key === 'product_id' && (line.unit_id || line.allocated_from) ? { ...line, unit_id: null, ...(line.allocated_from ? { allocated_from: null } : {}) } : line;
   const changed = ['qty', 'quantity'].filter((f) => previous[f] != null && previous[f] !== '');
   return { ...next, ...Object.fromEntries(changed.map((f) => [f, storedQty(db, next, shownQty(db, previous, previous[f]))])) };
 }
