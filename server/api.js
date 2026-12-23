@@ -9,6 +9,8 @@ import { categoryPath } from '../src/models/ecommerce.js';
 import { payQuote } from '../src/models/quoteplus.js';
 import { cartTotals, isPurchasable, isSellable, websiteCarriers } from '../src/models/shop.js';
 import { applyDiff, diffDb } from '../src/sync.js';
+import { canSeeCost } from '../src/access.js';
+import { hideLineCosts } from '../src/models/saleMargin.js';
 import { availableSlots, bookAppointment } from '../src/models/appointments.js';
 import { partnerTagIds } from '../src/models/crm.js';
 import { menuTree, resolveUrl } from '../src/models/websiteplus.js';
@@ -361,8 +363,11 @@ function handleModelApi({ method, path, query, body, db, user, allowed = null, c
     && (model !== 'account.report.filter' || Boolean(r.is_shared) || !user?.login || r.user_login === user.login);
   // Search terms are matched against what this user can see, so a hidden company's names cannot be probed.
   const vals = body && typeof body === 'object' && !Array.isArray(body) ? body : null;
-  // Reads compute fields (balances, totals) over the companies this user can see only.
-  const scopedDb = (d = db) => (companies ? { ...d, records: lazyRestrictedRecords(d, companies) } : d);
+  // Reads compute fields (balances, totals) over the companies this user can see only, without the costs they may not.
+  const scopedDb = (d = db) => {
+    const own = canSeeCost(d, user) ? d : hideLineCosts(d);
+    return companies ? { ...own, records: lazyRestrictedRecords(own, companies) } : own;
+  };
   const apiRecord = (record) => {
     if (!record) return record;
     const lazyFields = Object.entries(models[model].fields).filter(([, field]) => field.compute && field.lazy);

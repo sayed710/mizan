@@ -3,7 +3,7 @@
 // order totals them. Cost is confidential: only users who may see product costs are shown any of it.
 import { read } from '../orm.js';
 import { canSeeCost } from '../access.js';
-import { documentCurrency, roundCurrency } from '../money.js';
+import { companyCurrencyRecord, documentCurrency, roundCurrency } from '../money.js';
 import { currentActor } from './actor.js';
 import { amounts, companyRoundingMethod, today } from './common.js';
 import { rateAt } from './currency.js';
@@ -15,8 +15,22 @@ import { costMethod } from './valuation.js';
 const COST_COLUMNS = ['purchase_price', 'margin', 'margin_percent'];
 const REFRESH_KEYS = ['company_id', 'currency_id'];
 
-/** Whether the signed-in user may be shown costs and margins; there is none in local mode and on the server. */
-export const mayUseCost = (db) => canSeeCost(db ?? {}, currentActor());
+/**
+ * Whether the signed-in user may be shown costs and margins; there is none in local mode and on the server, where a
+ * database redacted for a user (hideLineCosts) says so itself.
+ */
+export const mayUseCost = (db) => !db?.costs_hidden && canSeeCost(db ?? {}, currentActor());
+
+const withoutCost = ({ purchase_price: _cost, ...line }) => line;
+
+/** A sale order without the unit costs of its lines. */
+export const withoutLineCosts = (order) => (Array.isArray(order?.order_line) ? { ...order, order_line: order.order_line.map(withoutCost) } : order);
+
+/** `db` as read by a user who may not see costs: no line costs, and no margins worked out from them. */
+export function hideLineCosts(db) {
+  const orders = db.records['sale.order'];
+  return { ...db, costs_hidden: true, records: orders ? { ...db.records, 'sale.order': orders.map(withoutLineCosts) } : db.records };
+}
 
 const isProductLine = (line) => Boolean(line?.product_id) && !isSectionOrNote(line) && !line.is_downpayment;
 
@@ -54,6 +68,9 @@ function orUnknown(figures) {
   }
 }
 
+/** A line added from a delivery has nothing ordered: what was delivered counts (Odoo _get_product_qty). */
+const counted = (line) => (!Number(line.qty) && Number(line.qty_delivered) ? { ...line, qty: Number(line.qty_delivered) } : line);
+
 /** The stored cost, hand edits included; lines saved before costs were kept take the product's. */
 const lineCost = (db, order, line) => line.purchase_price ?? unitCost(db, order, line);
 
@@ -63,11 +80,9 @@ export function lineFigures(db, order, line) {
   const cost = lineCost(db, order, line);
   if (cost == null) return null;
   const currency = documentCurrency(db, order);
-  // A line added from a delivery has nothing ordered: what was delivered counts (Odoo _get_product_qty).
-  const delivered = !Number(line.qty) && Number(line.qty_delivered);
-  const qty = delivered || Number(line.qty) || 0;
-  const untaxed = delivered ? Number(line.price_unit) * delivered
-    : computeLineTaxes(line, { currency, roundingMethod: companyRoundingMethod(db, order?.company_id) }).untaxed;
+  const effective = counted(line);
+  const qty = Number(effective.qty) || 0;
+  const { untaxed } = computeLineTaxes(effective, { currency, roundingMethod: companyRoundingMethod(db, order?.company_id) });
   const subtotal = roundCurrency(untaxed, currency);
   const margin = roundCurrency(subtotal - cost * qty, currency);
   return { cost, qty, subtotal, margin, percent: subtotal ? Number((margin / subtotal).toFixed(4)) : null };
@@ -80,7 +95,7 @@ export function orderFigures(db, order) {
   if (figures.includes(null)) return null;
   const currency = documentCurrency(db, order);
   const margin = roundCurrency(figures.reduce((sum, f) => sum + f.margin, 0), currency);
-  const { untaxed } = amounts(lines, currency, { roundingMethod: companyRoundingMethod(db, order?.company_id) });
+  const { untaxed } = amounts(lines.map(counted), currency, { roundingMethod: companyRoundingMethod(db, order?.company_id) });
   return { margin, percent: untaxed ? Number((margin / untaxed).toFixed(4)) : 0 };
 }
 
@@ -100,7 +115,8 @@ function marginOnchange(changed, key, db, order) {
   const typed = key === 'margin' ? margin : key === 'margin_percent' ? percent : null;
   if (!Number.isFinite(typed)) return line;
   const figures = lineFigures(db, order ?? line, line);
-  if (!figures || (key === 'margin' ? !figures.qty : !figures.subtotal)) return line;
+  // A margin % of a zero subtotal (no price yet) still gives a price when there is a quantity and a cost.
+  if (!figures || (key === 'margin' ? !figures.qty : !figures.subtotal && !(figures.qty && figures.cost))) return line;
   if (key === 'margin_percent' && typed === 1) {
     if (figures.cost) throw new Error('If the cost is not 0, it is not possible to set the margin to 100%');
     return line;
@@ -109,7 +125,8 @@ function marginOnchange(changed, key, db, order) {
   if (!factor) throw new Error('You cannot change the margin of a line with a 100% discount.');
   const excluded = key === 'margin' ? typed / figures.qty + figures.cost : figures.cost / (1 - typed);
   // ponytail: kept to 6 decimals, not Odoo's product price precision, so the typed margin reads back unchanged.
-  return { ...line, price_unit: Number((priceWithIncludedTaxes(line, excluded) / factor).toFixed(6)) };
+  const price = priceWithIncludedTaxes(line, excluded) / factor;
+  return Number.isFinite(price) ? { ...line, price_unit: Number(price.toFixed(6)) } : line;
 }
 
 /**
@@ -121,9 +138,12 @@ function deliveredCost(db, order, line, index, was) {
   const product = read(db, 'product', line.product_id);
   if (product?.type !== 'goods' || costMethod(db, product.id) === 'standard') return null;
   const pickings = new Map((db.records['stock.picking'] ?? []).filter((p) => p.sale_id === order.id).map((p) => [p.id, p]));
+  // Moves name their line by its place on the order (so_line), which only has to tell apart lines of one product: a
+  // product on a single line keeps its deliveries when lines are moved or removed.
+  const shared = order.order_line.filter((l) => isProductLine(l) && l.product_id === product.id).length > 1;
   const layers = (db.records['stock.valuation.layer'] ?? []).filter((l) => {
     const picking = l.product_id === product.id && !l.opening && pickings.get(l.picking_id);
-    if (!picking || (l.so_line != null && l.so_line !== index) || !['in', 'out'].includes(l.kind)) return false;
+    if (!picking || (shared && l.so_line != null && l.so_line !== index) || !['in', 'out'].includes(l.kind)) return false;
     // A dropship is valued in and out at once: only what went to the customer counts.
     return !(picking.picking_type === 'dropship' && l.kind === 'in' && !reversesFlow(db, picking));
   });
@@ -155,6 +175,57 @@ function keepCosts(db, id, before) {
   return { ...db, records: { ...db.records, 'sale.order': db.records['sale.order'].map((r) => (r.id === id ? { ...r, order_line } : r)) } };
 }
 
+/** Whether a change between two versions of an order makes its line costs be worked out again. */
+function repriced(db, before, after) {
+  if (REFRESH_KEYS.some((key) => (before[key] ?? null) !== (after[key] ?? null))) return true;
+  return (before.date_order ?? null) !== (after.date_order ?? null) && inForeignCurrency(db, after);
+}
+
+/** Only then does the order's date pick the exchange rate of its costs. */
+const inForeignCurrency = (db, order) => Boolean(orUnknown(() => documentCurrency(db, order).id !== companyCurrencyRecord(db, order.company_id ?? 1).id));
+
+/**
+ * The stored line each saved line is: of the same product and unit, matched by its key, else unchanged, else at the same
+ * place, else any left.
+ */
+function storedLines(lines, stored) {
+  const found = [];
+  const free = new Set(stored);
+  const bare = (line) => JSON.stringify(withoutCost(line));
+  const passes = [
+    (line, was) => line.sale_line_key && line.sale_line_key === was.sale_line_key,
+    (line, was) => bare(line) === bare(was),
+    (line, was, index) => was === stored[index],
+    () => true,
+  ];
+  for (const matches of passes) {
+    lines.forEach((line, index) => {
+      if (found[index]) return;
+      const was = [...free].find((w) => w.product_id === line.product_id && (w.uom_id ?? null) === (line.uom_id ?? null) && matches(line, w, index));
+      if (!was) return;
+      found[index] = was;
+      free.delete(was);
+    });
+  }
+  return found;
+}
+
+/**
+ * A sale order saved by a user who may not see costs: the costs sent are ignored, stored ones stay with their lines and
+ * the others are worked out here (new lines, another currency, delivered goods). Returns `db` with that order.
+ */
+export function keepStoredCosts(db, id, before) {
+  const orders = db.records['sale.order'] ?? [];
+  const order = orders.find((r) => r.id === id);
+  if (!order?.order_line) return db;
+  const was = before && !repriced(db, before, order) ? storedLines(order.order_line, before.order_line ?? []) : [];
+  const order_line = order.order_line.map((line, index) => {
+    const cost = was[index]?.purchase_price;
+    return cost == null ? withoutCost(line) : { ...line, purchase_price: cost };
+  });
+  return keepCosts({ ...db, records: { ...db.records, 'sale.order': orders.map((r) => (r.id === id ? { ...r, order_line } : r)) } }, id, before);
+}
+
 const hidden = (_record, db) => !mayUseCost(db);
 const invoiced = (line) => Number(line?.qty_invoiced) > 0;
 const lineValue = (part) => (line, db, order) => (db && mayUseCost(db) ? orUnknown(() => lineFigures(db, order ?? line, line))?.[part] ?? null : null);
@@ -168,7 +239,7 @@ const lineFields = {
 
 const orderValue = (part) => (order, db) => (db && mayUseCost(db) ? orUnknown(() => orderFigures(db, order))?.[part] ?? null : null);
 // Not report measures: reports are not permission-aware.
-const orderField = (type, label, part) => ({ type, label, readonly: true, measure: false, groupOperator: false, compute: orderValue(part), hideWhen: (order, db) => !orderValue('margin')(order, db) });
+const orderField = (type, label, part) => ({ type, label, readonly: true, measure: false, groupOperator: false, compute: orderValue(part), hideWhen: (order, db) => orderValue('margin')(order, db) == null });
 
 export function extendSaleOrderForMargins(base) {
   const lines = base.fields.order_line;
@@ -193,8 +264,9 @@ export function extendSaleOrderForMargins(base) {
     },
     onchange: (order, key, db) => {
       const changes = base.onchange?.(order, key, db) ?? {};
-      if (!REFRESH_KEYS.includes(key) || !order.order_line) return changes;
       const next = { ...order, ...changes };
+      const refresh = REFRESH_KEYS.includes(key) || (key === 'date_order' && inForeignCurrency(db, next));
+      if (!refresh || !order.order_line) return changes;
       return { ...changes, order_line: next.order_line.map((l) => (isProductLine(l) ? { ...l, purchase_price: unitCost(db, next, l) } : l)) };
     },
     onWrite: (db, after, before, vals) => keepCosts(base.onWrite?.(db, after, before, vals) ?? db, after.id, before),
