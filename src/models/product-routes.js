@@ -150,7 +150,8 @@ const usage = (db, id) => read(db, 'stock.location', id)?.usage;
  * covers it, and else asks for what is missing only (Odoo stock.move _prepare_procurement_qty). Returns { action:
  * stock | mto_buy | mto_make | mto_resupply | dropship, rule (the buy, manufacture or transit rule, if any), route
  * (the resupply route of mto_resupply), and for that supply method source_id, from_stock and missing: the rule's
- * source and how much of values.qty (in the product's unit) it covers and lacks }.
+ * source and how much of values.qty (in the product's unit) it covers and lacks }. `delay`: the make-to-order pull rule's
+ * lead days, which the supply is due before the need (Odoo _get_stock_move_values dates the move that asks for it so).
  */
 export function ruleSupply(db, productId, rule, values = {}, available = () => 0) {
   if (!rule) return { action: 'stock', rule: null };
@@ -163,13 +164,14 @@ export function ruleSupply(db, productId, rule, values = {}, available = () => 0
     const split = { source_id: rule.location_src_id, from_stock, missing: qty - from_stock };
     return split.missing > 1e-8 ? { ...ruleSupply(db, productId, { ...rule, procure_method: 'make_to_order' }, values), ...split } : { action: 'stock', rule: null, ...split };
   }
+  const delay = Number(rule.delay) || 0;
   const source = getRule(db, productId, rule.location_src_id, { ...values, warehouse_id: rule.warehouse_id ?? values.warehouse_id ?? null });
-  if (source && ['buy', 'manufacture'].includes(source.action)) return { action: source.action === 'buy' ? 'mto_buy' : 'mto_make', rule: source };
+  if (source && ['buy', 'manufacture'].includes(source.action)) return { action: source.action === 'buy' ? 'mto_buy' : 'mto_make', rule: source, delay };
   // A make-to-order pull through transit on a resupply route into the warehouse (Odoo create_resupply_routes): the
   // line is served through the resupply chain from the supplier warehouse.
   if (source && ['pull', 'pull_push'].includes(source.action) && source.procure_method === 'make_to_order' && usage(db, source.location_src_id) === 'transit') {
     const route = read(db, 'stock.route', source.route_id);
-    if (route?.active !== false && route?.supplier_wh_id && route.supplied_wh_id) return { action: 'mto_resupply', rule: source, route };
+    if (route?.active !== false && route?.supplier_wh_id && route.supplied_wh_id) return { action: 'mto_resupply', rule: source, route, delay };
   }
   if (source) return { action: 'stock', rule: null };
   throw new Error('The selected route has no applicable rule');

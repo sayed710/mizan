@@ -734,10 +734,10 @@ test('splitting a lot line keeps the quantity and dates of the waiting step that
   const pick = create(base, 'stock.picking', { picking_type_id: w.out_type_id, state: 'ready', partner_id: 1,
     move_ids: [{ product_id: pA, qty: 2, lot_name: 'L1' }, { product_id: pA, qty: 3, lot_name: 'L2' }] });
   const next = create(pick.db, 'stock.picking', { picking_type_id: w.out_type_id, state: 'waiting', partner_id: 1, move_orig_picking_id: pick.id,
-    move_ids: [{ product_id: pA, qty: 5, scheduled_date: '2027-01-05' }] });
+    move_ids: [{ product_id: pA, qty: 5, date: '2027-01-05' }] });
   const { db } = addToWave(next.db, [{ picking_id: pick.id, index: 1 }]);
   const split = search(db, 'stock.picking').find((p) => p.state === 'waiting' && p.id !== next.id);
-  const moves = (p) => p.move_ids.map((m) => [m.qty, m.scheduled_date]);
+  const moves = (p) => p.move_ids.map((m) => [m.qty, m.date]);
   assert.deepEqual(moves(split), [[3, '2027-01-05']]);
   assert.deepEqual(moves(read(db, 'stock.picking', next.id)), [[2, '2027-01-05']]);
 });

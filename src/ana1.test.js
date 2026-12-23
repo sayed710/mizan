@@ -107,8 +107,9 @@ test('commitments honor company, line dates, explicit general accounts and forei
   const currency = create(expense.db, 'res.currency', { name: 'AUDIT', symbol: 'A', rate_ids: [{ date: '2026-01-01', rate: 2 }] });
   const company = createCompany(currency.db, { name: 'Other purchase company', currency_id: read(currency.db, 'res.company', 1).currency_id });
   const b = budget(company.db, a.id, { lines: [{ analytic_account_id: a.id, account_id: expense.id, date_from: '2026-01-10', date_to: '2026-01-20', planned: -100 }] });
-  const orderVals = { state: 'purchase', partner_id: 2, company_id: 1, currency_id: currency.id, date_order: '2026-01-10', order_line: [{ product_id: 5, account_id: expense.id, qty: 2, price_unit: 100, tax: 0, analytic_account_id: a.id }] };
-  let db = create(b.db, 'purchase.order', orderVals).db;
+  const orderVals = { state: 'purchase', partner_id: 2, company_id: 1, currency_id: currency.id, date_order: '2026-01-10', order_line: [{ product_id: 5, qty: 2, price_unit: 100, tax: 0, analytic_account_id: a.id }] };
+  let db = write(b.db, 'product', 5, { property_account_expense_id: expense.id });
+  db = create(db, 'purchase.order', orderVals).db;
   db = create(db, 'purchase.order', { ...orderVals, date_order: '2026-01-09' }).db;
   db = create(db, 'purchase.order', { ...orderVals, company_id: company.id }).db;
   assert.equal(actual(db, b.id).committed, -100);

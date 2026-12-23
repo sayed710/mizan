@@ -84,7 +84,6 @@ test('POS checkout applies its product distribution model, validates mandatory p
   assert.equal(search(db, 'account.move').length, seed().records['account.move'].length);
 
   const distributionModel = create(db, 'account.analytic.distribution.model', {
-    name: 'POS product allocation',
     company_id: session.company_id,
     product_id: 1,
     analytic_distribution: { [analytic.id]: 100 },

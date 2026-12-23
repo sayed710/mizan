@@ -8,6 +8,8 @@ import { installments, termModels } from './models/terms.js';
 import { changeFormValue } from './views/formDefaults.js';
 import { postMove } from './models/accounting.js';
 
+const countryId = (db, code) => db.records['res.country'].find((c) => c.code === code).id;
+
 const model = 'account.payment.term';
 const sync = (db, next) => applyDiff(db, diffDb(db, next), { isAdmin: true });
 const patch = (db, id, vals) => ({ ...db, records: { ...db.records, [model]: db.records[model].map((r) => r.id === id ? { ...r, ...vals } : r) } });
@@ -36,7 +38,7 @@ test('PTM-2 protects referenced terms while allowing archive through sync', () =
 test('PTM-3 defaults discount tax mode from company country', () => {
   const base = seed();
   for (const [code, expected] of [['BE', 'mixed'], ['NL', 'excluded'], ['EG', 'included']]) {
-    const db = { ...base, records: { ...base.records, 'res.company': base.records['res.company'].map((c) => c.id === 1 ? { ...c, country_code: code } : c) } };
+    const db = { ...base, records: { ...base.records, 'res.company': base.records['res.company'].map((c) => c.id === 1 ? { ...c, country_id: countryId(base, code) } : c) } };
     const term = create(db, model, { name: code });
     assert.equal(read(term.db, model, term.id).discount_tax_computation, expected);
   }
@@ -135,7 +137,7 @@ test('legacy mixed-term invoices can post when fixed plus percentage exactly cov
 
 test('changing company preserves explicitly selected discount tax mode', () => {
   const base = seed();
-  const comp2 = create(base, 'res.company', { name: 'NL Co', country_code: 'NL' });
+  const comp2 = create(base, 'res.company', { name: 'NL Co', country_id: countryId(base, 'NL') });
   const db = comp2.db;
 
   const initial = { name: 'Discount Term', early_discount: true, discount_percent: 2, discount_days: 10, company_id: 1, discount_tax_computation: 'included' };
@@ -157,17 +159,17 @@ test('changing company preserves explicitly selected discount tax mode', () => {
 
 test('terms for company without country code default to included and do not inherit current company mode', () => {
   const base = seed();
-  // Set current company (id: 1) to Belgium (country_code: 'BE', default 'mixed')
+  // Set current company (id: 1) to Belgium (country BE, default 'mixed')
   const dbWithBE = {
     ...base,
     settings: { ...base.settings, current_company_id: 1 },
     records: {
       ...base.records,
-      'res.company': base.records['res.company'].map((c) => (c.id === 1 ? { ...c, country_code: 'BE' } : c)),
+      'res.company': base.records['res.company'].map((c) => (c.id === 1 ? { ...c, country_id: countryId(base, 'BE') } : c)),
     },
   };
   // Create Company 2 without a country code
-  const compNoCountry = create(dbWithBE, 'res.company', { name: 'No Country Co', country_code: null });
+  const compNoCountry = create(dbWithBE, 'res.company', { name: 'No Country Co', country_id: null });
   const db = compNoCountry.db;
 
   // 1) Creating a term explicitly selecting Company 2 derives 'included', NOT current company's 'mixed'
@@ -186,8 +188,8 @@ test('terms for company without country code default to included and do not inhe
 test('programmatic write moving a term between companies updates defaulted discount tax mode and preserves explicit modes', () => {
   const base = seed();
   const currencyId = read(base, 'res.company', 1).currency_id;
-  const be = create(base, 'res.company', { name: 'BE Co', country_code: 'BE', currency_id: currencyId });
-  const nl = create(be.db, 'res.company', { name: 'NL Co', country_code: 'NL', currency_id: currencyId });
+  const be = create(base, 'res.company', { name: 'BE Co', country_id: countryId(base, 'BE'), currency_id: currencyId });
+  const nl = create(be.db, 'res.company', { name: 'NL Co', country_id: countryId(base, 'NL'), currency_id: currencyId });
   const db = nl.db;
 
   // 1) Term created for BE inherits 'mixed'; moving to NL via write() recomputes to 'excluded'

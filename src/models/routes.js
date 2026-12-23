@@ -97,11 +97,13 @@ export function procurementVendor(db, product, { qty = 0, uomId = null, companyI
 /**
  * The supply of each line of a sale being confirmed, in turn: a line served from stock if available leaves less for the
  * next ones (Odoo _action_confirm consumed_from_stock_dict). Returns { lines (with their procurement_route), missing
- * (line index → { qty in the product's unit, route }: what such a line lacks, which alone is ordered) }.
+ * (line index → { qty in the product's unit, route }: what such a line lacks, which alone is ordered), delays (line index
+ * → the days its delivery's rule takes, which its supply is due earlier) }.
  */
 export function supplyLines(db, order) {
   const taken = new Map();
   const missing = new Map();
+  const delays = new Map();
   const lines = (order.order_line ?? []).map((line, i) => {
     const product = read(db, 'product', line.product_id);
     if (product?.type !== 'goods') return line;
@@ -109,9 +111,10 @@ export function supplyLines(db, order) {
     const supply = routeSupply(db, product, line, { company_id: order.company_id, warehouse_id: order.warehouse_id, taken: (src) => taken.get(key(src)) ?? 0 });
     if (supply.source_id) taken.set(key(supply.source_id), (taken.get(key(supply.source_id)) ?? 0) + supply.from_stock);
     if (supply.missing > 0 && supply.action !== 'stock') missing.set(i, { qty: supply.missing, route: supply.route });
+    if (supply.delay) delays.set(i, supply.delay);
     return { ...line, procurement_route: supply.action };
   });
-  return { lines, missing };
+  return { lines, missing, delays };
 }
 
 /**
@@ -124,12 +127,14 @@ export function supplyLines(db, order) {
  * `lineDates[i]`: the day sale line i is needed (sale-lead-time.js saleProcurementDates); a line bought on order or
  * dropshipped is expected from the vendor that day, and the RFQ is due that many vendor lead days earlier (Odoo
  * purchase_stock _run_buy: the purchase line's date_planned is the procurement's, the order's date_order the earliest
- * date_planned less the vendor's delay).
+ * date_planned less the vendor's delay); a manufacturing order is due that day and starts its bill of materials' lead
+ * time earlier, and a resupply arrives that day. `delays` (supplyLines) brings each of these forward by the days the
+ * delivery's own rule takes.
  * A line in `missing` (supplyLines) orders only what the stock lacks, and its delivery takes any stock, as Odoo's
  * Take From Stock, if unavailable, Trigger Another Rule move does: it is not held for that order.
  * Returns { db, stockLines } where stockLines still go through our warehouse, each with its `order_line_index`.
  */
-export function procure(db, order, { missing = new Map(), lineDates = [] } = {}) {
+export function procure(db, order, { missing = new Map(), lineDates = [], delays = new Map() } = {}) {
   let next = db;
   const stockLines = [];
   const rfqs = new Map(); // vendor → lines, for MTO buy and dropship (kept separate)
@@ -143,7 +148,7 @@ export function procure(db, order, { missing = new Map(), lineDates = [] } = {})
     const stockDemand = lacks ? lacks.qty : lineToStockQty(next, line, p);
     const purchasePrice = line.uom_id && stockUnit ? convertPrice(next, Number(p.cost) || 0, stockUnit, line.uom_id) : Number(p.cost) || 0;
     const vendor = ['dropship', 'mto_buy'].includes(route) ? procurementVendor(next, p, { qty: demand, uomId: line.uom_id ?? stockUnit, companyId: order.company_id ?? null }) : null;
-    const needed = lineDates[lineIndex] ?? null;
+    const needed = lineDates[lineIndex] ? addDays(lineDates[lineIndex], -(delays.get(lineIndex) ?? 0)) : null;
     // The vendor's lead days for this product (Odoo values['supplier'].delay; none without a vendor pricelist line).
     const vendorDelay = () => Number(vendorLine(next, p.id, { partnerId: vendor, qty: demand, uomId: line.uom_id ?? stockUnit, companyId: order.company_id ?? null })?.delay) || 0;
     const planned = () => (needed ? { date_planned: needed, order_by: addDays(needed, -vendorDelay()) } : {});
@@ -165,12 +170,13 @@ export function procure(db, order, { missing = new Map(), lineDates = [] } = {})
       if (!resupplyRoute) throw new Error('The selected route has no applicable rule');
       // The chain belongs to the sale (Odoo: its moves carry the sale's reference), so cancelling the sale cancels it
       // and the delivery waits for what it brings; its own moves take the supplier warehouse's stock.
-      next = resupplyChain(next, { route: resupplyRoute, product_id: p.id, qty: stockDemand, origin: order.name,
+      next = resupplyChain(next, { route: resupplyRoute, product_id: p.id, qty: stockDemand, origin: order.name, ...(needed ? { date: needed } : {}),
         link: { sale_id: order.id }, move: { so_line: lineIndex, procurement_route: 'stock' } });
     } else if (route === 'mto_make') {
       const bom = search(next, 'mrp.bom').find((b) => b.product_id === p.id);
       if (!bom) throw new Error(`${p.name}: create a bill of materials to manufacture on order`);
-      next = create(next, 'mrp.production', { product_id: p.id, bom_id: bom.id, product_qty: stockDemand, state: 'draft', origin: order.name, sale_id: order.id, so_line: lineIndex, company_id: order.company_id }).db;
+      next = create(next, 'mrp.production', { product_id: p.id, bom_id: bom.id, product_qty: stockDemand, state: 'draft', origin: order.name, sale_id: order.id, so_line: lineIndex, company_id: order.company_id,
+        ...(needed ? { date_start: addDays(needed, -(Number(bom.produce_delay) || 0)), date_deadline: needed } : {}) }).db;
     }
   }
   for (const [key, planned] of rfqs) {

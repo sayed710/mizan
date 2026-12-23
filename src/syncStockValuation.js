@@ -304,6 +304,8 @@ const completedTransfers = (original, staged, changed) => changed
     // A step created after the step before it was validated (a push rule's step, a backorder's later step) is validated
     // in turn: the steps after it wait for it.
     if (rec.move_orig_picking_id != null) return true;
+    // So is an internal transfer made by hand whose pushed step comes with the diff: that step waits for it.
+    if (rec.picking_type === 'internal' && (staged.records['stock.picking'] ?? []).some((step) => step.move_orig_picking_id === rec.id)) return true;
     // A transfer created done carries no valuation of its own (scraps are repeated from their own order) unless it is a count.
     return rec.picking_type !== 'internal' && !isCountAdjustment(staged, rec);
   });

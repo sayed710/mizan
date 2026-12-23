@@ -1,6 +1,5 @@
 // What a product says about its transfers and counts (Odoo 20 Inventory tab): notes, responsible, adjustment location.
 import { read } from '../orm.js';
-import { currentActor, employeeFor } from './actor.js';
 import { inventoryFeature } from './inventory-features.js';
 
 const NOTES = { incoming: 'description_pickingin', outgoing: 'description_pickingout', internal: 'description_picking' };
@@ -12,7 +11,9 @@ const usable = (location, product) => location?.usage === 'inventory' && locatio
   && (!product.company_id || (location.company_id ?? 1) === product.company_id);
 
 const productFields = {
-  responsible_id: { type: 'many2one', relation: 'hr.employee', label: 'Responsible', optional: 'hide' },
+  // Odoo stock product.template responsible_id: who gets the product's logistic activities (the expiry alert). Its default,
+  // the user creating the product, is set in lot-expiry.js.
+  responsible_id: { type: 'many2one', relation: 'hr.employee', label: 'Responsible', optional: 'hide', hideWhen: (r) => r?.type === 'combo', help: 'This user will be responsible of the next activities related to logistic operations for this product.' },
   property_stock_inventory: {
     type: 'many2one', relation: 'stock.location', label: 'Inventory Adjustment',
     help: 'Counts of this product move stock from and to this location instead of the company\'s.',
@@ -27,7 +28,6 @@ export function extendProductForInventoryInfo(base) {
   return {
     ...base,
     fields: { ...base.fields, ...productFields },
-    createDefaults: (db, vals) => ({ responsible_id: employeeFor(db, currentActor()?.login)?.id ?? null, ...base.createDefaults?.(db, vals) }),
     guard: (db, before, r) => base.guard?.(db, before, r)
       || (r.property_stock_inventory && r.property_stock_inventory !== before?.property_stock_inventory && !usable(read(db, 'stock.location', r.property_stock_inventory), r)
         ? 'Select an active inventory loss location of the product\'s company' : null),
