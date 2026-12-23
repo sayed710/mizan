@@ -48,9 +48,10 @@ const open = (order) => ['draft', 'sent'].includes(order.state ?? 'draft');
 function warehouseError(db, before, r) {
   const id = r.warehouse_id ?? null;
   const same = Boolean(before) && (before.warehouse_id ?? null) === id;
-  if (before && !open(before)) return same ? null : 'The warehouse of a confirmed order cannot be changed';
-  // An unchanged choice is checked again only when the company changes or the order is confirmed.
-  if (id == null || (same && (before.company_id ?? 1) === (r.company_id ?? 1) && open(r))) return null;
+  const confirmed = Boolean(before) && !open(before);
+  if (confirmed && !same) return 'The warehouse of a confirmed order cannot be changed';
+  // An unchanged choice is checked again only when the company changes or the order is being confirmed.
+  if (id == null || (same && (before.company_id ?? 1) === (r.company_id ?? 1) && (confirmed || open(r)))) return null;
   const warehouse = read(db, 'stock.warehouse', id);
   return warehouse && warehouse.active !== false && (warehouse.company_id ?? 1) === (r.company_id ?? 1) ? null : 'Select a warehouse in the order company';
 }

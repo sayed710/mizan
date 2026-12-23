@@ -59,6 +59,24 @@ test('a short delivery closed without backorder stays Partially Delivered, as me
   assert.equal(value(db, made.id, 'delivery_status'), 'partial');
 });
 
+test('a done pick step delivers nothing: Started until goods leave for the customer', () => {
+  const base = seed();
+  const two = write(base, 'stock.warehouse', base.records['stock.warehouse'][0].id, { delivery_steps: 'pick_ship' });
+  const made = order(two);
+  let db = run(made.db, 'sale.order', made.id, 'Confirm');
+  const ready = () => pickingsOf(db, made.id).find((p) => p.state === 'ready');
+
+  db = run(db, 'stock.picking', ready().id, 'Validate');
+  assert.deepEqual(pickingsOf(db, made.id).map((p) => [p.picking_type, p.state]), [['internal', 'done'], ['outgoing', 'ready']]);
+  assert.ok(!read(db, 'sale.order', made.id).order_line[0].qty_delivered);
+  assert.equal(value(db, made.id, 'delivery_status'), 'started');
+
+  const ship = ready();
+  db = write(db, 'stock.picking', ship.id, { move_ids: ship.move_ids.map((m) => ({ ...m, quantity: 1 })) });
+  db = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(db, read(db, 'stock.picking', ship.id), {}, { backorder: true }).db;
+  assert.equal(value(db, made.id, 'delivery_status'), 'partial');
+});
+
 test('a cancelled order with nothing delivered reads Cancelled', () => {
   const made = order(seed());
   let db = run(made.db, 'sale.order', made.id, 'Confirm');
@@ -95,6 +113,14 @@ test('a warehouse of another company or an archived one is refused', () => {
   const chosen = write(two.db, 'sale.order', made.id, { warehouse_id: two.id });
   const archived = write(chosen, 'stock.warehouse', two.id, { active: false });
   assert.throws(() => run(archived, 'sale.order', made.id, 'Confirm'), /order company/);
+});
+
+test('a forged company change on a confirmed order checks its unchanged warehouse', () => {
+  const branch = create(seed(), 'res.company', { name: 'Branch' });
+  const made = order(branch.db);
+  const db = run(made.db, 'sale.order', made.id, 'Confirm');
+  const forged = { ...db, records: { ...db.records, 'sale.order': db.records['sale.order'].map((o) => (o.id === made.id ? { ...o, company_id: branch.id } : o)) } };
+  assert.throws(() => applyDiff(db, diffDb(db, forged), { isAdmin: true }), /order company/);
 });
 
 test('the server refuses a forged warehouse change on a confirmed order', () => {
