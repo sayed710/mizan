@@ -30,23 +30,32 @@ function ensureGlobalRoute(db, company, key) {
 }
 
 /**
+ * The route the old single field stood for among `custom` routes: the one the edit started from (`previous`), or the
+ * only one there is. With several and none named, no route is known to be it, so none is replaced.
+ */
+const oldSingle = (custom, previous) => new Set(custom.length === 1 ? custom : custom.filter((id) => id === previous));
+
+/**
  * Product routes for the old `route` selection and `route_id` (the migration and clients older than route_ids):
  * the global routes that supply as the selection did (Replenish on Order with Buy or Manufacture, or Dropship) for
  * the product's company (every company for a shared product), and the old single route. The other routes the product
- * holds are kept, except the old global ones a new selection replaces. Archived Replenish on Order routes this needs
+ * holds are kept, except the old global ones a new selection replaces. `previous`: the single route the edit started
+ * from, when known; `allowed`: the companies the caller works in (null: all), the only ones whose global routes a
+ * shared product's selection changes, creates or restores. Archived Replenish on Order routes this needs
  * are restored, as Odoo's MTO route must be active to be used. Returns { db, ids }.
  */
-export function legacyRouteIds(db, { route, route_id: routeId, company = null, current = [] } = {}) {
+export function legacyRouteIds(db, { route, route_id: routeId, company = null, current = [], previous = null, allowed = null } = {}) {
   let next = db;
-  const replaced = route !== undefined ? new Set(GLOBAL_KEYS.flatMap((key) => globalRouteIds(next, key, null))) : new Set();
-  const singles = routeId !== undefined ? new Set(current.filter((id) => !routeById(next, id)?.global_route)) : new Set();
+  const mine = (id) => !allowed || allowed.has(routeById(next, id)?.company_id ?? 1);
+  const replaced = route !== undefined ? new Set(GLOBAL_KEYS.flatMap((key) => globalRouteIds(next, key, null)).filter(mine)) : new Set();
+  const singles = routeId !== undefined ? oldSingle(current.filter((id) => !routeById(next, id)?.global_route), previous) : new Set();
   const ids = current.filter((id) => !replaced.has(id) && !singles.has(id));
   const add = (id) => { if (id && !ids.includes(id)) ids.push(id); };
   if (routeId) add(routeId);
-  const companies = company != null ? [company] : (next.records?.['res.company'] ?? [{ id: 1 }]).map((c) => c.id);
+  const companies = company != null ? [company] : (next.records?.['res.company'] ?? [{ id: 1 }]).map((c) => c.id).filter((id) => !allowed || allowed.has(id));
   for (const key of LEGACY_SUPPLY_ROUTES[route] ?? []) {
     for (const c of companies) next = ensureGlobalRoute(next, c, key);
-    for (const id of globalRouteIds(next, key, company)) {
+    for (const id of globalRouteIds(next, key, company).filter(mine)) {
       add(id);
       if (routeById(next, id)?.active === false) next = write(next, 'stock.route', id, { active: true });
     }
@@ -63,12 +72,13 @@ const sameIds = (a, b) => a.length === b.length && a.every((id) => b.includes(id
 
 /**
  * The routes `vals`' old keys give over `current`: a product's as its ORM write does (sales.js productRouteVals), a
- * category's old single route replacing its routes (productconfig.js categoryRouteVals). Routes equal to `current`
+ * category's old single route replacing the one it stood for (oldSingle). Routes equal to `current`
  * (the stored value, which may be unset) are `current` itself, in its order. Returns { db, ids }.
  */
-function legacyIds(db, model, vals, current, company) {
-  const res = model === 'product.category' ? { db, ids: vals.route_id ? [vals.route_id] : [] }
-    : legacyRouteIds(db, { route: vals.route ?? undefined, route_id: 'route_id' in vals ? vals.route_id ?? null : undefined, company, current: current ?? [] });
+function legacyIds(db, model, vals, current, { company = null, previous = null, allowed = null } = {}) {
+  const old = oldSingle(current ?? [], previous);
+  const res = model === 'product.category' ? { db, ids: [...new Set([...(current ?? []).filter((id) => !old.has(id)), ...(vals.route_id ? [vals.route_id] : [])])] }
+    : legacyRouteIds(db, { route: vals.route ?? undefined, route_id: 'route_id' in vals ? vals.route_id ?? null : undefined, company, current: current ?? [], previous, allowed });
   return { db: res.db, ids: sameIds(res.ids, current ?? []) ? current : res.ids };
 }
 
@@ -78,9 +88,9 @@ function legacyIds(db, model, vals, current, company) {
  * as a write would make them, and an edit base holding the old keys is compared through the same reading, so an edit
  * of the routes lands and a change someone else made meanwhile still conflicts. An edit whose base leaves the old keys
  * out did not touch the routes and keeps the stored ones. Returns { db (Replenish on Order routes the selection needs,
- * created or restored), d }.
+ * created or restored, in the companies the caller works in: `allowed`, null for all), d }.
  */
-export function legacyProductRouteChanges(db, d) {
+export function legacyProductRouteChanges(db, d, allowed = null) {
   let next = db;
   let upserts = d?.upserts;
   let bases = d?.bases;
@@ -96,16 +106,16 @@ export function legacyProductRouteChanges(db, d) {
       const legacyBase = sentLegacy(model, base) && !('route_ids' in base);
       if (!sentLegacy(model, raw) && !legacyBase) return raw;
       if (base && sentLegacy(model, base)) nextBases[raw.id] = withoutLegacy(model, base);
-      // A new client's own route_ids win, as in the ORM hooks; an edit that left the routes alone keeps them.
-      if ('route_ids' in raw || (base && !legacyBase)) return withoutLegacy(model, raw);
       const prior = stored.get(raw.id);
       const current = prior?.route_ids;
-      const company = raw.company_id !== undefined ? raw.company_id : prior?.company_id ?? null;
-      if (legacyBase) nextBases[raw.id] = { ...nextBases[raw.id], route_ids: legacyIds(db, model, base, current, company).ids };
+      const scope = { company: raw.company_id !== undefined ? raw.company_id : prior?.company_id ?? null, previous: base?.route_id ?? null, allowed };
+      if (legacyBase) nextBases[raw.id] = { ...nextBases[raw.id], route_ids: legacyIds(db, model, base, current, scope).ids };
+      // A new client's own route_ids win, as in the ORM hooks; an edit that left the routes alone keeps them.
+      if ('route_ids' in raw || (base && !legacyBase)) return withoutLegacy(model, raw);
       // An edit changes only the old keys its base holds (one it dropped reads as cleared); a create or an edit
       // without a base sends them all.
       const vals = legacyBase ? Object.fromEntries(LEGACY_ROUTE_KEYS[model].filter((k) => k in base).map((k) => [k, raw[k] ?? null])) : raw;
-      const res = legacyIds(next, model, vals, current, company);
+      const res = legacyIds(next, model, vals, current, scope);
       next = res.db;
       return { ...withoutLegacy(model, raw), route_ids: res.ids };
     });
