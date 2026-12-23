@@ -8,7 +8,7 @@ import { purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
 import { canSeeCost } from '../access.js';
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
-import { addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
+import { addLotCustomer, addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
 import { findLotByName } from './lot-valuation.js';
 import { procure, routeAction } from './routes.js';
 import { createOrderTransfers } from './warehouse.js';
@@ -36,6 +36,13 @@ const notEgyptProduct = (r, db) => {
 };
 
 const stableValue = (value) => JSON.stringify(value ?? null, (key, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
+
+/** Odoo stock_dropshipping stock.move.line._get_lot_partner: purchase drop-ship address, sale delivery address, transfer partner. */
+function dropshipCustomer(db, picking) {
+  const po = picking.purchase_id ? read(db, 'purchase.order', picking.purchase_id) : null;
+  const so = picking.sale_id ? read(db, 'sale.order', picking.sale_id) : null;
+  return po?.dropship_partner_id ?? so?.partner_shipping_id ?? picking.partner_id ?? null;
+}
 
 /** Adjust on-hand quantity of stockable products by `sign` × line quantity. */
 export function moveStock(db, lines = [], sign) {
@@ -774,6 +781,9 @@ export const salesModels = {
                         nextD = createdLot.db;
                         lot = read(nextD, 'stock.lot', createdLot.id);
                       }
+                      // Odoo stock_dropshipping stock.move.line._action_done: the dropship's customer (the purchase's
+                      // drop-ship address, else the sale's delivery address, else the transfer's partner) joins the lot's customers.
+                      if (!p.return_of && m.lot_name && (m.quantity == null || m.quantity === '' ? Number(m.qty) || 0 : Number(m.quantity) || 0) > 0) nextD = addLotCustomer(nextD, lot.id, dropshipCustomer(nextD, p));
                       moveIds.push({ ...m, lot_id: lot.id });
                     } else moveIds.push(m);
                   }
