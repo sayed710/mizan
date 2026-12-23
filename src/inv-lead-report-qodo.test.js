@@ -9,7 +9,8 @@ import { seed } from './seed.js';
 import { models } from './models/index.js';
 import { applyDiff, diffDb } from './sync.js';
 import { addDays, today } from './models/common.js';
-import { ensureMainWarehouse } from './models/warehouse.js';
+import { ensureMainWarehouse, ensureWarehouseLocations } from './models/warehouse.js';
+import { companyRouteId } from './models/orderpoint-route.js';
 import { generateVariants } from './models/sales.js';
 import { stockRulesReport } from './models/stock-rules-report.js';
 
@@ -144,4 +145,97 @@ test('a shared route draws only the report company\'s rules', () => {
   const shared = create(db, 'stock.rule', { name: 'Shared', route_id: route.id, action: 'push', picking_type_id: internal, location_src_id: output.id, location_dest_id: wh.lot_stock_id }); db = shared.db;
   const rows = stockRulesReport(db, p.id, { warehouseIds: [wh.id] }).rows.filter((r) => r.route_id === route.id).map((r) => r.rule_id);
   assert.deepEqual(rows, [mine.id, shared.id]);
+});
+
+const press = (db, id, label) => models['stock.picking'].form.buttons.find((b) => b.label === label).run(db, read(db, 'stock.picking', id));
+const offersExchange = (db, id) => models['stock.picking'].form.buttons.find((b) => b.label === 'Exchange').when(read(db, 'stock.picking', id), db);
+/** Return everything of a done transfer, up to a done return. */
+function returned(db, id) {
+  const out = press(db, id, 'Return');
+  const ret = Number(out.go.split('/').at(-1));
+  const filled = write(out.db, 'stock.picking', ret, { move_ids: read(out.db, 'stock.picking', ret).move_ids.map((l) => ({ ...l, qty: 1 })) });
+  return { id: ret, db: press(press(filled, ret, 'Mark as Todo').db, ret, 'Validate').db };
+}
+
+test('Exchange is offered on a return, not on a return of a return, for customers and vendors', () => {
+  const p = goods(seed(), 'Swap');
+  let db = p.db;
+  const po = create(db, 'purchase.order', { partner_id: 2, order_line: [{ product_id: p.id, qty: 5, price_unit: 7, tax: 0 }] });
+  db = models['purchase.order'].form.buttons.find((b) => b.label === 'Confirm Order').run(po.db, read(po.db, 'purchase.order', po.id)).db;
+  const receipt = search(db, 'stock.picking').find((x) => x.purchase_id === po.id).id;
+  db = press(db, receipt, 'Validate').db;
+  const so = sale(db, [{ product_id: p.id, qty: 2 }]);
+  db = confirm(so.db, so.id);
+  const shipped = delivery(db, so.id).id;
+  db = press(db, shipped, 'Validate').db;
+  for (const [first, exchange] of [[receipt, 'incoming'], [shipped, 'outgoing']]) {
+    const back = returned(db, first);
+    assert.equal(offersExchange(back.db, back.id), true);
+    const again = returned(back.db, back.id);
+    assert.equal(offersExchange(again.db, again.id), false, 'the goods already went the first way again');
+    assert.throws(() => press(again.db, again.id, 'Exchange'), /not available/);
+    // A return of that one goes back again, so it can be exchanged.
+    const third = returned(again.db, again.id);
+    assert.equal(offersExchange(third.db, third.id), true);
+    const out = press(third.db, third.id, 'Exchange');
+    assert.equal(read(out.db, 'stock.picking', Number(out.go.split('/').at(-1))).picking_type, exchange);
+    // A client cannot send an exchange of the return of a return either.
+    const made = read(out.db, 'stock.picking', Number(out.go.split('/').at(-1)));
+    const forged = { ...out.db, records: { ...out.db.records, 'stock.picking': out.db.records['stock.picking'].map((x) => (x.id === made.id ? { ...x, exchange_of: again.id } : x)) } };
+    assert.throws(() => applyDiff(third.db, diffDb(third.db, forged)), /only available on a return of a delivery or a receipt/);
+  }
+});
+
+test('goods made or resupplied on order are planned for the day the delivery needs them', () => {
+  // Product 2 is made on order; its bill of materials takes 2 days. The seven-day manufacturing default is later.
+  let db = seed();
+  const bom = search(db, 'mrp.bom').find((b) => b.product_id === 2);
+  db = write(db, 'mrp.bom', bom.id, { produce_delay: 2 });
+  const made = sale(db, [{ product_id: 2, customer_lead: 5 }]);
+  db = confirm(made.db, made.id);
+  const mo = search(db, 'mrp.production').find((m) => m.sale_id === made.id);
+  assert.deepEqual([mo.date_start, mo.date_deadline], [addDays(today(), 3), addDays(today(), 5)]);
+  assert.equal(delivery(db, made.id).scheduled_date, addDays(today(), 5));
+
+  // A depot resupplied from the main warehouse: a day in transit, and a delivery rule that takes 2 days.
+  db = ensureMainWarehouse(seed());
+  const main = search(db, 'stock.warehouse').find((w) => w.code === 'WH');
+  const depot = create(db, 'stock.warehouse', { name: 'Depot', code: 'DEP', company_id: 1 });
+  db = write(ensureWarehouseLocations(depot.db, depot.id), 'stock.warehouse', depot.id, { resupply_wh_ids: [main.id] });
+  const route = search(db, 'stock.route').find((r) => r.supplied_wh_id === depot.id);
+  db = write(db, 'product', 7, { route_ids: [companyRouteId(db, 'mto'), route.id] });
+  for (const r of search(db, 'stock.rule')) {
+    if (r.route_id === companyRouteId(db, 'mto')) db = write(db, 'stock.rule', r.id, { delay: 2 });
+    if (r.route_id === route.id && read(db, 'stock.location', r.location_src_id)?.usage === 'transit') db = write(db, 'stock.rule', r.id, { delay: 1 });
+  }
+  const so = sale(db, [{ product_id: 7, qty: 3, customer_lead: 10 }], { warehouse_id: depot.id });
+  db = confirm(so.db, so.id);
+  const chain = search(db, 'stock.picking').filter((p) => p.sale_id === so.id && p.picking_type === 'internal');
+  assert.equal(chain.length, 2);
+  const out = delivery(db, so.id);
+  assert.equal(out.scheduled_date, addDays(today(), 8), 'the delivery leaves its rule\'s two days early');
+  assert.deepEqual(chain.map((p) => p.scheduled_date), Array(2).fill(addDays(today(), 7)), 'and the resupply is a day in transit before it');
+});
+
+test('the report of another company takes shared rules from its own vendors and production, and its own putaway rules', () => {
+  let db = ensureMainWarehouse(seed());
+  const p = goods(db, 'Two companies'); db = p.db;
+  const other = create(db, 'res.company', { name: 'Other Co' }); db = other.db;
+  const wh = create(db, 'stock.warehouse', { name: 'Other', code: 'OTH', company_id: other.id });
+  db = ensureWarehouseLocations(wh.db, wh.id);
+  const stock = read(db, 'stock.warehouse', wh.id).lot_stock_id;
+  const vendors = search(db, 'stock.location').find((l) => l.usage === 'supplier' && l.company_id === other.id).id;
+  const route = create(db, 'stock.route', { name: 'Shared supply', product_selectable: true, company_id: null }); db = route.db;
+  db = write(db, 'product', p.id, { route_ids: [route.id] });
+  const add = (model, vals) => { const id = Math.max(9000, ...db.records[model].map((r) => r.id)) + 1; db = { ...db, records: { ...db.records, [model]: [...db.records[model], { id, active: true, ...vals }] } }; return id; };
+  const production = add('stock.location', { name: 'Other production', usage: 'production', company_id: other.id });
+  const buy = add('stock.rule', { name: 'Buy', route_id: route.id, action: 'buy', location_dest_id: stock });
+  const make = add('stock.rule', { name: 'Make', route_id: route.id, action: 'manufacture', location_dest_id: stock });
+  const shelf = add('stock.location', { name: 'Shelf', usage: 'internal', location_id: stock, company_id: other.id });
+  db = { ...db, records: { ...db.records, 'stock.putaway.rule': db.records['stock.putaway.rule'] ?? [] } };
+  add('stock.putaway.rule', { product_id: p.id, location_in_id: stock, location_out_id: stock, company_id: 1 });
+  const own = add('stock.putaway.rule', { product_id: p.id, location_in_id: stock, location_out_id: shelf, company_id: other.id });
+  const report = stockRulesReport(db, p.id, { warehouseIds: [wh.id], companyId: other.id });
+  assert.deepEqual(report.rows.filter((r) => r.route_id === route.id).map((r) => [r.rule_id, r.source_id]), [[buy, vendors], [make, production]]);
+  assert.deepEqual(report.locations.flatMap((l) => l.putaways.map((x) => x.id)), [own]);
 });

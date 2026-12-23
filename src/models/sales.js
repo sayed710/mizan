@@ -1249,13 +1249,13 @@ export const salesModels = {
           run: (db, r) => {
             const comboErr = comboOrderError(db, r);
             if (comboErr) throw new Error(comboErr);
-            const { lines, missing } = supplyLines(db, r);
+            const { lines, missing, delays } = supplyLines(db, r);
             const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines, date_confirmed: today() });
             const order = read(confirmed, 'sale.order', r.id);
             // Odoo sale_stock _prepare_procurement_values: each line is due on the promised date or by its lead time,
-            // planned the Security Lead Time earlier; what is bought on order or dropshipped is planned for that day too.
+            // planned the Security Lead Time earlier; what is bought, made or resupplied for it is planned for that day too.
             const { lineDates } = saleProcurementDates(confirmed, order, today());
-            const { db: procured, stockLines } = procure(confirmed, order, { missing, lineDates });
+            const { db: procured, stockLines } = procure(confirmed, order, { missing, lineDates, delays });
             // The delivery is dated by the lines it ships (Odoo: the picking's scheduled date from its moves); a line due
             // on another day than the transfer keeps its own date.
             const scheduled = transferDate(order, stockLines.map((l) => lineDates[l.order_line_index]));
