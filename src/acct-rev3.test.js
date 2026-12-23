@@ -569,8 +569,8 @@ test('Finding 6: scoped journal items report prints only the scoped company, not
     company_id: c2.id,
     date: today(),
     line_ids: [
-      { account_id: accountC2.id, debit: 100, credit: 0, company_id: c2.id },
-      { account_id: accountId(db, '400000'), debit: 0, credit: 100, company_id: c2.id },
+      { account_id: accountC2.id, debit: 100, credit: 0 },
+      { account_id: accountId(db, '400000'), debit: 0, credit: 100 },
     ],
   });
   db = moveC2.db;
