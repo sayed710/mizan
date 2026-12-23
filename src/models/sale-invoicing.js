@@ -3,7 +3,7 @@ import { create, read, search, write } from '../orm.js';
 import { accountInCompany } from './account-company.js';
 import { billLineOf, purchaseLineId } from './purchase-links.js';
 import { dueDate } from './terms.js';
-import { addDays, amounts, parseAmount, today } from './common.js';
+import { amounts, parseAmount, today } from './common.js';
 import { mapLineAccount, resolveDocumentJournal } from './ledger.js';
 // Function-only cycle with sales.js (the picking-to-order quantity sync it shares); nothing runs at import time.
 import { addLineQty, fromStock, linesWithAddedQty, toStock } from './sales.js';
@@ -170,7 +170,8 @@ export function invoiceFrom(db, order, moveType, originField, options = {}) {
     partner_id: order.partner_invoice_id ?? order.partner_id,
     invoice_date: today(),
     invoice_payment_term_id: term?.id ?? null,
-    invoice_date_due: term ? dueDate(term, today()) : addDays(today(), 30),
+    // No payment term: due on the invoice date (Odoo account.move).
+    invoice_date_due: term ? dueDate(term, today()) : today(),
     invoice_origin: order.name,
     fiscal_position_id: order.fiscal_position_id ?? null,
     ...(order.incoterm_id ? { incoterm_id: order.incoterm_id } : {}),
