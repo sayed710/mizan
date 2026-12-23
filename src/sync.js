@@ -1332,6 +1332,20 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     }
     records = { ...records, [model]: list.sort((a, b) => a.id - b.id) };
   }
+  // A change that re-decides other records (a stage switched to won) also reaches those this client had not received yet.
+  for (const [model, rec] of [...changed]) {
+    const { model: target, changes } = models[model]?.syncEffect ?? {};
+    const updates = target ? changes({ ...db, records }, rec, (db.records[model] ?? []).find((r) => r.id === rec.id) ?? null) : null;
+    if (!updates?.size) continue;
+    records = { ...records, [target]: records[target].map((old) => {
+      if (!updates.has(old.id)) return old;
+      const next = { ...old, ...updates.get(old.id) };
+      growth += json(next) - json(old);
+      const at = changed.findIndex(([name, r]) => name === target && r.id === next.id);
+      if (at < 0) changed.push([target, next]); else changed[at] = [target, next];
+      return next;
+    }) };
+  }
   // Once every upsert is in (a delivery's valuation layers included), orders get the costs their author may not set.
   if (hideCosts) {
     for (let i = 0; i < changed.length; i += 1) {

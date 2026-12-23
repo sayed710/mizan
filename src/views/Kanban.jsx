@@ -121,7 +121,8 @@ export function Kanban({ db, model, records, open, groupBy, defaults }) {
               e.preventDefault();
               setOver(null);
               const id = Number(e.dataTransfer.getData('text/plain'));
-              if (id && canDrop) commit(write(getDb(), model, id, { [groupBy]: value }));
+              // A card dropped back into its own column has not moved: nothing to write.
+              if (id && canDrop && !recs.some((r) => r.id === id)) commit(write(getDb(), model, id, { [groupBy]: value }));
             }}
           >
             <header className="column-head" onClick={isFolded ? toggleFold : undefined}>
@@ -131,7 +132,8 @@ export function Kanban({ db, model, records, open, groupBy, defaults }) {
               {isStageRel && (
                 <button type="button" className="round" aria-label={isFolded ? t('Unfold') : t('Fold')} onClick={(e) => { e.stopPropagation(); toggleFold(); }}>{isFolded ? '▸' : '▾'}</button>
               )}
-              {!isFolded && k.quickCreate && (
+              {/* A date column is a whole month, not a value a new card could take. */}
+              {!isFolded && k.quickCreate && !['date', 'datetime'].includes(field.type) && (
                 <button type="button" className="round" aria-label={`${t('New')} — ${t(label)}`} onClick={() => setQuick(key)}>+</button>
               )}
             </header>

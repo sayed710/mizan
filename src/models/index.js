@@ -327,8 +327,8 @@ const allApps = [
         customers,
       ] },
       { label: 'Reporting', children: [
-        { key: 'analysis', label: 'Pipeline Analysis', model: 'crm.lead', view: 'graph' },
-        { key: 'forecast', label: 'Forecast', model: 'crm.lead', view: 'pivot' },
+        { key: 'analysis', label: 'Pipeline Analysis', model: 'crm.lead', view: 'graph', domain: (r) => r.type !== 'lead' },
+        { key: 'forecast', label: 'Forecast', model: 'crm.lead', view: 'pivot', domain: (r) => r.type !== 'lead', groupBy: ['date_deadline', 'stage_id'], defaultFilters: ['upcoming'] },
       ] },
       { label: 'Configuration', children: [
         { key: 'stages', label: 'Stages', model: 'crm.stage' },
