@@ -147,6 +147,7 @@ import { extendPickingForValueAdjustment, valuationAdjustmentsMenu } from './val
 import { extendPickingForCorrectDone } from './picking-correct-done.js';
 import { viewDiagramButton } from './stock-rules-report.js';
 import { extendPickingForAvailability } from './picking-availability.js';
+import { extendPickingForAllocation } from './allocation.js';
 
 // Generic entry menus search like Journal Entries, not like invoices.
 const entriesSearch = Object.fromEntries(['searchFields', 'filters', 'groupBys', 'groupByLabels'].filter((k) => k in journalEntriesView).map((k) => [k, journalEntriesView[k]]));
@@ -206,7 +207,7 @@ MODEL_MODULES.quantRelocateModels = { get 'stock.quant'() { return extendQuantFo
 MODEL_MODULES.productStockFigureModels = productStockFigureModels(MODEL_MODULES.productionLocationModels);
 // Last of the stock.picking chain: product availability of deliveries and internal transfers.
 MODEL_MODULES.pickingAvailabilityModels = {
-  get 'stock.picking'() { return extendPickingForAvailability(MODEL_MODULES.inventoryInfoModels['stock.picking']); },
+  get 'stock.picking'() { return extendPickingForAllocation(extendPickingForAvailability(MODEL_MODULES.inventoryInfoModels['stock.picking'])); },
 };
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
@@ -655,6 +656,7 @@ const allApps = [
         { key: 'unit-cost-history', label: 'Unit Cost History', type: 'report', report: 'unitCostHistory', hidden: true },
         { key: 'forecast', label: 'Forecasted', type: 'report', report: 'forecastReport', hidden: true },
         { key: 'stock-rules', label: 'Stock Rules Report', type: 'report', report: 'stockRulesReport', hidden: true },
+        { key: 'allocation', label: 'Allocation', type: 'report', report: 'allocation', hidden: true },
       ] },
     ],
   },

@@ -7,6 +7,7 @@ import { BarcodeSvg } from './BarcodeSvg.jsx';
 import { code128 } from '../code128.js';
 import { PICKING_DISPLAY_STATES, pickingDisplayState } from '../models/picking.js';
 import { addressLines, documentCompany } from '../models/company.js';
+import { allocationLabels } from '../models/labels.js';
 import { autoPrintLabelsChain, autoPrintLabelsLink, batchOperations, deliverySlip, packageContents, pickingOperations, pickingPackageContents, pickingPackagesForPrint, returnSlip, stockDocuments } from '../models/stock-print.js';
 
 const RETURN_COMMAND = 'OBTRETU'; // scanning it opens the return of the transfer scanned before it
@@ -223,6 +224,29 @@ function BatchTransfer({ db, batch, company }) {
   );
 }
 
+function AllocationLabels({ db, picking, company, out = null }) {
+  const entries = allocationLabels(db, [picking.id], { outPickingId: out });
+  const cards = [];
+  for (const entry of entries) {
+    for (let i = 0; i < entry.copies && cards.length < 5000; i += 1) {
+      cards.push({ entry, copy: i });
+    }
+  }
+  if (!cards.length) return <Paper company={company}><p className="empty">{t('No labels to print.')}</p></Paper>;
+  return cards.map(({ entry, copy }) => (
+    <Paper key={`${entry.productId}-${entry.pickingId}-${copy}`} company={company} contact={entry.partner ? { partner: entry.partner } : null}>
+      <div className="paper-title">
+        <h1>{t('Allocation Labels')}</h1>
+        {entry.barcode && <Barcode value={entry.barcode} />}
+      </div>
+      <dl className="paper-info">
+        <div><dt>{t('Product')}</dt><dd>{entry.productDisplay}</dd></div>
+        <div><dt>{t('Source Document')}</dt><dd><bdi>{entry.sourceDocument}</bdi></dd></div>
+      </dl>
+    </Paper>
+  ));
+}
+
 const DOCUMENTS = {
   slip: (db, rec, company) => <DeliverySlip db={db} picking={rec} company={company} />,
   operations: (db, rec, company) => <Operations db={db} picking={rec} company={company} />,
@@ -231,12 +255,13 @@ const DOCUMENTS = {
   batch: (db, rec, company) => <BatchTransfer db={db} batch={rec} company={company} />,
   // Odoo report_picking_packages: the package report of each package the transfer moved.
   packages: (db, rec, company) => pickingPackagesForPrint(db, rec).map((pack) => <PackageContents key={pack.id} db={db} pack={pack} picking={rec} company={company} />),
+  allocation_labels: (db, rec, company, { out = null } = {}) => <AllocationLabels db={db} picking={rec} company={company} out={out} />,
 };
 // Labels a validated transfer prints by itself open on the label page, from the print page's toolbar.
 const LABELS = { product_labels: ['products', 'Print Product Labels'], lot_labels: ['lots', 'Print Lot/SN Labels'] };
 
 /** Printed inventory documents of one or more records (`id` may be a comma-separated list), then the print dialog. */
-export function StockPrint({ model, id, report = null, preview = false }) {
+export function StockPrint({ model, id, report = null, preview = false, out = null }) {
   const db = useDb();
   const asked = String(report ?? '').split(',').map((r) => r.trim());
   const labels = model === 'stock.picking' ? [...new Set(asked.filter((r) => r in LABELS))] : [];
@@ -269,7 +294,7 @@ export function StockPrint({ model, id, report = null, preview = false }) {
         )))}
         <button type="button" className="btn" onClick={() => history.back()}>{t('Back')}</button>
       </div>
-      {documents.flatMap((doc) => records.map((rec) => <Fragment key={`${doc}-${rec.id}`}>{DOCUMENTS[doc](db, rec, documentCompany(db, rec))}</Fragment>))}
+      {documents.flatMap((doc) => records.map((rec) => <Fragment key={`${doc}-${rec.id}`}>{DOCUMENTS[doc](db, rec, documentCompany(db, rec), { out })}</Fragment>))}
     </main>
   );
 }

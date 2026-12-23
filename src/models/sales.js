@@ -19,6 +19,7 @@ import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
 import { reversesFlow, rootPickingType } from './return-chain.js';
 import { arrivedWith, isShort, PICKING_DISPLAY_STATES, pickingDisplayState, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking, withHoldsInDemand, withPolicyState } from './picking.js';
+import { reserveAllocated } from './allocation.js';
 import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { isLocationDescendantOrSelf, lineDestination } from './putaway.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
@@ -359,7 +360,7 @@ export function configureComboLines(db, order, line, selections) {
   const stockQty = orderUom && stockUom ? convert(db, quantity, orderUom, stockUom, { round: false }) : quantity;
   const listPrice = Number(product.list_price) || 0;
   // Pricelist rules (fixed or percent) are in the company currency, like list_price; convert the result once.
-  const unitPrice = roundCurrency((order.pricelist_id ? priceFor(db, order.pricelist_id, product.id, stockQty, listPrice) : listPrice) * rate, currency);
+  const unitPrice = roundCurrency((order.pricelist_id ? priceFor(db, order.pricelist_id, product.id, stockQty, listPrice, order.date_order) : listPrice) * rate, currency);
   const price = orderUom && stockUom ? convertPrice(db, unitPrice, stockUom, orderUom) : unitPrice;
   const shares = basePrices.map((base) => roundCurrency(totalBase ? price * base / totalBase : price / choices.length, currency));
   shares[shares.length - 1] += price - shares.reduce((a, b) => a + b, 0);
@@ -755,6 +756,7 @@ export const salesModels = {
           procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['mto_resupply', 'Resupply on Order'], ['dropship', 'Dropship']] },
           so_line: { type: 'integer', label: 'Order Line', hidden: true },
           po_line: { type: 'integer', label: 'Order Line', hidden: true },
+          allocated_from: { type: 'integer', label: 'Allocated From', hidden: true, copy: false },
         },
         onchange: keepShownQuantities,
         newLine: () => ({ product_id: null, qty: 1, quantity: null, unit_id: null, lot_name: '', location_dest_id: null }),
@@ -909,7 +911,10 @@ export const salesModels = {
                 }
               }
               // A routed step does this itself, after its next step took the goods.
-              if (!r.warehouse_route && r.picking_type === 'incoming') next = reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, out.done));
+              if (!r.warehouse_route) {
+                next = reserveAllocated(next, read(next, 'stock.picking', r.id), out.done).db;
+                if (r.picking_type === 'incoming') next = reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, out.done));
+              }
               return { db: reconcileSaleInterim(next, r.sale_id) };
             } finally { setActiveCompany(previousCompany); }
           },

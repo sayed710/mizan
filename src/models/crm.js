@@ -10,6 +10,7 @@ import { isMethodLineJournal, preferredPaymentMethodLineError } from './paymentm
 import { isAuditedPartner } from './auditRules.js';
 import { models } from '../registry.js';
 import { applyStageWon, daysBetween, DEFAULT_PROBABILITY, finalizeLead, guardLead, inWonStage, prepareLead, proratedRevenue, stageOnchange, stageWonChanges } from './crm-lifecycle.js';
+import { leadTeamError } from './crmteams.js';
 
 const INVOICE_SENDING_METHODS = [['email', 'Email'], ['manual', 'Download']];
 const VALID_INVOICE_SENDING_METHODS = new Set(INVOICE_SENDING_METHODS.map(([k]) => k));
@@ -1332,7 +1333,7 @@ export const crmModels = {
     createDefaults: (db, vals) => ({ stage_id: defaultStage(db, 'crm.stage', 'team_ids', vals.team_id) }),
     prepareCreate: prepareLead,
     finalizeWrite: finalizeLead,
-    guard: guardLead,
+    guard: (db, before, r, ...more) => guardLead(db, before, r) ?? leadTeamError(db, before, r, ...more),
     filters: [
       [{ id: 'mine', label: 'My Pipeline', fn: (r) => r.user === currentAuthor() }, { id: 'unassigned', label: 'Unassigned', fn: (r) => !r.user }],
       [
