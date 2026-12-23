@@ -1,6 +1,6 @@
 // Quotation templates, optional products, validity, online signature and prepayment.
 import { create, postNote, read, search, write } from '../orm.js';
-import { addDays, amounts, productLines, promptedAmount, today } from './common.js';
+import { addDays, amounts, companyRoundingMethod, productLines, promptedAmount, today } from './common.js';
 import { interCompanyRules } from './company.js';
 import { ecommerceModels } from './ecommerce.js';
 import { isLiquidityJournal, partnerAccount, paymentJournal, paymentName, postEntry } from './ledger.js';
@@ -57,7 +57,8 @@ export function applyTemplate(db, orderId, templateId) {
   if (!Number.isInteger(days) || days < 0) throw new Error('Validity must be a non-negative number of days');
   percent(t);
   const partner = read(db, 'res.partner', r.partner_id);
-  const pricedOrder = { ...r, pricelist_id: partner?.pricelist_id ?? r.pricelist_id };
+  // The quotation's own pricelist prices the lines; the customer's only fills a quotation that never had one.
+  const pricedOrder = { ...r, pricelist_id: r.pricelist_id === undefined ? partner?.pricelist_id ?? null : r.pricelist_id };
   const price = (l) => {
     const p = read(db, 'product', l.product_id);
     if (!p) throw new Error('Select an existing product on every template line');
@@ -65,7 +66,7 @@ export function applyTemplate(db, orderId, templateId) {
   };
   const order_line = (t.line_ids ?? []).map(price);
   return write(db, 'sale.order', orderId, {
-    sale_order_template_id: templateId, pricelist_id: pricedOrder.pricelist_id ?? null,
+    sale_order_template_id: templateId, pricelist_id: pricedOrder.pricelist_id,
     order_line, option_ids: optionsFor({ order_line, option_ids: (t.option_ids ?? []).map(price) }),
     note: t.note ?? '', require_signature: !!t.require_signature, require_payment: !!t.require_payment,
     prepayment_percent: percent(t), validity_date: addDays(today(), days),
@@ -98,7 +99,8 @@ export function signQuote(db, orderId, { name, signature, date = today() } = {})
 export function prepaymentAmount(order, db = null) {
   const p = percent(order);
   const currency = documentCurrency(db, order);
-  const total = order.order_line ? amounts(order.order_line, currency).total : Number(order.amount_total ?? 0);
+  // Rounded as the order's own total (company tax rounding method), so 100% never exceeds it.
+  const total = order.order_line ? amounts(order.order_line, currency, { roundingMethod: companyRoundingMethod(db, order.company_id) }).total : Number(order.amount_total ?? 0);
   return roundCurrency(total * (order.require_payment && p === 0 ? 100 : p) / 100, currency);
 }
 
@@ -116,7 +118,9 @@ export function payQuote(db, orderId, amount, { date = today(), journal } = {}) 
   if (!(companyValue > 0)) throw new Error('The payment amount is too small in company currency');
   const foreign = currency?.id && currency.id !== companyCurrencyRecord(db, companyId)?.id;
   if (!read(db, 'res.partner', r.partner_id)) throw new Error('Set the customer before registering payment');
-  const journalId = typeof journal === 'string' ? search(db, 'account.journal').find((j) => j.code === journal)?.id : journal;
+  // A journal code is looked up in the order's company first: every company may have its own 'BNK1'.
+  const coded = typeof journal === 'string' ? search(db, 'account.journal').filter((j) => j.code === journal) : [];
+  const journalId = typeof journal === 'string' ? (coded.find((j) => j.company_id === companyId) ?? coded.find((j) => !j.company_id))?.id : journal;
   if (journal != null && (!journalId || !isLiquidityJournal(read(db, 'account.journal', journalId)))) throw new Error('Select a bank or cash journal');
   const via = paymentJournal(db, journalId, companyId);
   const journalRecord = read(db, 'account.journal', via.id);
