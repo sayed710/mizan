@@ -4,6 +4,7 @@
 // that waited for it. Extends billcontrol.js's purchase.order, countrygroup.js's res.partner, warehouse.js's stock.picking
 // and purchaseplus.js's product.supplierinfo (the last ones before it).
 import { getActiveCompany, read, search, write } from '../orm.js';
+import { productSupplyKind } from './product-routes.js';
 import { addDays, today } from './common.js';
 import { billControlModels } from './billcontrol.js';
 import { countryGroupModels } from './countrygroup.js';
@@ -193,7 +194,7 @@ export function propagateCancel(db, order) {
   const lineOf = (m) => linked.find((l) => l.so_line === m.so_line && l.product_id === m.product_id);
   let next = db;
   for (const p of search(next, 'stock.picking').filter((x) => x.sale_id === order.sale_id && !x.return_of && OPEN.includes(x.state))) {
-    const waits = (m) => lineOf(m) && (m.procurement_route ?? read(next, 'product', m.product_id)?.route) === 'mto_buy';
+    const waits = (m) => lineOf(m) && (m.procurement_route ?? productSupplyKind(next, read(next, 'product', m.product_id) ?? {})) === 'mto_buy';
     if (!(p.move_ids ?? []).some(waits)) continue;
     const kept = p.move_ids.filter((m) => !(waits(m) && lineOf(m).propagate_cancel === true))
       .map((m) => (waits(m) ? { ...m, procurement_route: 'stock' } : m));

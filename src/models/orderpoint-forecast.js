@@ -1,5 +1,6 @@
 // Reordering rule lead times, horizon-bounded forecast, in-progress quantities, deadline, and company settings.
 import { read, search } from '../orm.js';
+import { productSupplyKind } from './product-routes.js';
 import { addDays, dayOf, today } from './common.js';
 import { childLocationIds, pastRemoval } from './location-strategy.js';
 import {
@@ -219,10 +220,12 @@ export function getForecastAtHorizon(db, op, horizonDate) {
 
 /** Whether a reordering rule manufactures or buys: its own route, else the product's. */
 /** Route of a new rule: the product's own buy or manufacture choice first, then its bill of materials. */
-export const defaultRuleRoute = (product, hasBom) =>
-  (product?.route === 'mto_make' || (hasBom && product?.route !== 'mto_buy') ? 'manufacture' : 'buy');
+export const defaultRuleRoute = (db, product, hasBom) => {
+  const kind = product ? productSupplyKind(db, product) : 'stock';
+  return kind === 'mto_make' || (hasBom && kind !== 'mto_buy') ? 'manufacture' : 'buy';
+};
 
-export const orderpointRoute = (op, product) => op.route_id || (product?.route === 'mto_make' ? 'manufacture' : 'buy');
+export const orderpointRoute = (db, op, product) => op.route_id || (product && productSupplyKind(db, product) === 'mto_make' ? 'manufacture' : 'buy');
 
 export const ownLineOf = (op) => (l) => (l.orderpoint_id ?? null) === (op.id ?? null) && l.product_id === op.product_id;
 
@@ -283,7 +286,7 @@ function chosenPartnerSupplier(db, op, prod, qty, at) {
  * Never raises qty to vendor min; when no line's minimum is met, picks the vendor as if the smallest min were ordered.
  */
 export function effectiveSupplierForRule(db, op, prod, qty, at = today()) {
-  if (!prod || op.route_id === 'resupply' || effectiveResupplyRoute(db, op, prod) || orderpointRoute(op, prod) === 'manufacture') {
+  if (!prod || op.route_id === 'resupply' || effectiveResupplyRoute(db, op, prod) || orderpointRoute(db, op, prod) === 'manufacture') {
     return { seller: null, partnerId: null, qualified: false };
   }
   if (op.procurement_partner_id) return chosenPartnerSupplier(db, op, prod, qty, at);
@@ -380,7 +383,7 @@ export function getQtyInProgress(db, op) {
 const computeRulePlan = (db, op, at, { ignoreMin = false, prod = read(db, 'product', op.product_id), resupplyRoute = effectiveResupplyRoute(db, op, prod) } = {}) => {
   const companyId = op.company_id ?? 1;
   const isResupply = op.route_id === 'resupply' || Boolean(resupplyRoute);
-  const route = isResupply ? 'resupply' : (prod ? orderpointRoute(op, prod) : op.route_id);
+  const route = isResupply ? 'resupply' : (prod ? orderpointRoute(db, op, prod) : op.route_id);
   const noVendor = route === 'manufacture' || route === 'resupply';
   const horizonDays = companyHorizonDays(db, companyId);
   const daysToPurchase = noVendor ? 0 : companyDaysToPurchase(db, companyId);

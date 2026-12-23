@@ -104,7 +104,7 @@ function findMissingAutoRules(db, companyId, at) {
       if (existingKeys.has(ruleKey(p.id, locId, companyId))) continue;
       const route = effectiveResupplyRoute(db, { warehouse_id: wh.id, route_id: null }, p)
         ? null
-        : defaultRuleRoute(p, bomProducts.has(p.id));
+        : defaultRuleRoute(db, p, bomProducts.has(p.id));
       const cand = autoRuleCandidate(p, locId, wh, companyId, route);
       if (!(getForecast(db, cand) < 0)) continue;
       const plan = resolvedRulePlan(db, cand, at);
@@ -124,7 +124,7 @@ export function orderpointWarnings(r, db, at = today()) {
   if (!prod) return [];
   const warnings = [];
   const companyId = r.company_id ?? 1;
-  const route = orderpointRoute(r, prod);
+  const route = orderpointRoute(db, r, prod);
   const toOrder = effectiveToOrder(db, r, at);
   const resupplyRoute = effectiveResupplyRoute(db, r, prod);
   const hasWay = resupplyRoute

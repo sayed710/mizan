@@ -7,7 +7,7 @@ import { BarcodeSvg } from './BarcodeSvg.jsx';
 import { code128 } from '../code128.js';
 import { PICKING_DISPLAY_STATES, pickingDisplayState } from '../models/picking.js';
 import { addressLines, documentCompany } from '../models/company.js';
-import { batchOperations, deliverySlip, packageContents, pickingOperations, returnSlip, stockDocument } from '../models/stock-print.js';
+import { autoPrintLabelsChain, autoPrintLabelsLink, batchOperations, deliverySlip, packageContents, pickingOperations, pickingPackageContents, pickingPackagesForPrint, returnSlip, stockDocuments } from '../models/stock-print.js';
 
 const RETURN_COMMAND = 'OBTRETU'; // scanning it opens the return of the transfer scanned before it
 const STATES = Object.fromEntries(PICKING_DISPLAY_STATES);
@@ -165,8 +165,8 @@ function ReturnSlip({ db, picking, company }) {
   );
 }
 
-function PackageContents({ db, pack, company }) {
-  const rows = packageContents(db, pack);
+function PackageContents({ db, pack, company, picking = null }) {
+  const rows = picking ? pickingPackageContents(db, picking, pack) : packageContents(db, pack);
   const type = pack.package_type_id ? read(db, 'stock.package.type', pack.package_type_id)?.name : '';
   const lots = rows.some((r) => r.lot);
   return (
@@ -229,29 +229,47 @@ const DOCUMENTS = {
   return: (db, rec, company) => <ReturnSlip db={db} picking={rec} company={company} />,
   package: (db, rec, company) => <PackageContents db={db} pack={rec} company={company} />,
   batch: (db, rec, company) => <BatchTransfer db={db} batch={rec} company={company} />,
+  // Odoo report_picking_packages: the package report of each package the transfer moved.
+  packages: (db, rec, company) => pickingPackagesForPrint(db, rec).map((pack) => <PackageContents key={pack.id} db={db} pack={pack} picking={rec} company={company} />),
 };
+// Labels a validated transfer prints by itself open on the label page, from the print page's toolbar.
+const LABELS = { product_labels: ['products', 'Print Product Labels'], lot_labels: ['lots', 'Print Lot/SN Labels'] };
 
 /** Printed inventory documents of one or more records (`id` may be a comma-separated list), then the print dialog. */
 export function StockPrint({ model, id, report = null, preview = false }) {
   const db = useDb();
-  const document = stockDocument(model, report);
+  const asked = String(report ?? '').split(',').map((r) => r.trim());
+  const labels = model === 'stock.picking' ? [...new Set(asked.filter((r) => r in LABELS))] : [];
+  // Several documents print one after the other, as Odoo's multi-print does after a validation.
+  const documents = labels.length && !asked.some((r) => stockDocuments(model, r)[0] === r) ? [] : stockDocuments(model, report);
   const ids = String(id ?? '').split(',').map(Number).filter((n) => Number.isInteger(n) && n > 0);
   const records = ids.map((n) => read(db, model, n)).filter(Boolean);
-  const complete = Boolean(document) && ids.length > 0 && records.length === ids.length && records.every((r) => documentCompany(db, r));
+  const document = documents.length > 0 || labels.length > 0;
+  const complete = documents.length > 0 && ids.length > 0 && records.length === ids.length && records.every((r) => documentCompany(db, r));
+  // The labels asked with the documents print next, on their own pages, once the documents are printed.
+  const labelChain = labels.length && records.length === ids.length ? autoPrintLabelsChain(db, records, labels) : null;
   useEffect(() => {
     if (!complete || preview) return undefined;
-    const timer = setTimeout(() => window.print(), 300);
+    const timer = setTimeout(() => {
+      window.print();
+      if (labelChain) window.location.hash = labelChain;
+    }, 300);
     return () => clearTimeout(timer);
-  }, [complete, preview, id, report]);
+  }, [complete, preview, id, report, labelChain]);
   if (!document || !ids.length || records.length !== ids.length) return <main className="action"><p className="empty" role="alert">{t('Record not found.')}</p></main>;
-  if (!complete) return <main className="action"><p className="empty" role="alert">{t('Configure the document company before printing.')}</p></main>;
+  if (documents.length && !complete) return <main className="action"><p className="empty" role="alert">{t('Configure the document company before printing.')}</p></main>;
   return (
     <main className="print-page">
       <div className="no-print print-toolbar">
-        <button type="button" className="btn primary" onClick={() => window.print()}>{t('Print')}</button>
+        {documents.length > 0 && <button type="button" className="btn primary" onClick={() => window.print()}>{t('Print')}</button>}
+        {labels.flatMap((label) => records.map((rec) => (
+          <a key={`${label}-${rec.id}`} className="btn" href={autoPrintLabelsLink(db, rec, LABELS[label][0])}>
+            {records.length > 1 ? `${t(LABELS[label][1])}: ${rec.name}` : t(LABELS[label][1])}
+          </a>
+        )))}
         <button type="button" className="btn" onClick={() => history.back()}>{t('Back')}</button>
       </div>
-      {records.map((rec) => <Fragment key={rec.id}>{DOCUMENTS[document](db, rec, documentCompany(db, rec))}</Fragment>)}
+      {documents.flatMap((doc) => records.map((rec) => <Fragment key={`${doc}-${rec.id}`}>{DOCUMENTS[doc](db, rec, documentCompany(db, rec))}</Fragment>))}
     </main>
   );
 }

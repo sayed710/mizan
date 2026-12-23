@@ -8,9 +8,12 @@
 import { create, read, write } from '../orm.js';
 import { routeModels } from './routes.js';
 import { pickingTypeModels } from './picking-type.js';
-import { externalLocationId, locationWarehouseId, transitLocationId } from './stock-location.js';
+import { externalLocationId, transitLocationId } from './stock-location.js';
 import { ensureTransitLocation, RESUPPLY_ROUTE_FLAGS } from './resupply.js';
 import { t } from '../i18n.js';
+import { GLOBAL_ROUTES, routeRules } from './stock-rule-search.js';
+
+export { GLOBAL_ROUTES, getPushRule, getRule, locationChildOf, routeRules, searchRule } from './stock-rule-search.js';
 
 const m2o = (relation, label, extra = {}) => ({ type: 'many2one', relation, label, ...extra });
 
@@ -29,13 +32,6 @@ export const ROUTE_NAMES = {
   pick_pack_ship: 'Deliver in 3 steps (pick + pack + ship)',
 };
 
-/** The company-wide routes Odoo ships as data records, one set per company here (routes carry a company in Mizan). */
-export const GLOBAL_ROUTES = {
-  mto: { name: 'Replenish on Order (MTO)', sequence: 5, active: false, product_selectable: true, product_categ_selectable: true, warehouse_selectable: false, sale_selectable: false },
-  buy: { name: 'Buy', sequence: 10, active: true, product_selectable: false, product_categ_selectable: false, warehouse_selectable: true, sale_selectable: false },
-  manufacture: { name: 'Manufacture', sequence: 5, active: true, product_selectable: false, product_categ_selectable: false, warehouse_selectable: true, sale_selectable: false },
-  dropship: { name: 'Dropship', sequence: 20, active: true, product_selectable: true, product_categ_selectable: true, warehouse_selectable: false, sale_selectable: true },
-};
 
 const allRules = (db) => db.records['stock.rule'] ?? [];
 const allRoutes = (db) => db.records['stock.route'] ?? [];
@@ -58,10 +54,6 @@ export function formatRuleName(db, wh, fromId, destId, suffix = '') {
 /** Odoo _format_routename. */
 export const formatRouteName = (wh, routeType) => `${wh.name}: ${ROUTE_NAMES[routeType]}`;
 
-/** The rules of a route, in Odoo's order (sequence, id). */
-export const routeRules = (db, routeId, { includeArchived = false } = {}) => allRules(db)
-  .filter((r) => r.route_id === routeId && (includeArchived || r.active !== false))
-  .sort((a, b) => Number(a.sequence ?? 20) - Number(b.sequence ?? 20) || a.id - b.id);
 
 /** The company's global route of `key` (mto, buy, manufacture, dropship), archived ones included. */
 export const globalRoute = (db, company, key) => allRoutes(db).find((r) => r.global_route === key && (r.company_id ?? 1) === company) ?? null;
@@ -273,8 +265,11 @@ export function ensureWarehouseRoutes(db, warehouseId, before = null) {
     const rule = wh[field] && allRules(next).find((r) => r.id === wh[field]);
     const update = on ? data.update : { ...data.update, active: false };
     if (rule) {
+      // The locations are written with any change: a new operation type alone would take its own default locations
+      // (the rule's picking type onchange), moving the MTO rule of a multi-step delivery off the customer location.
       const diff = changes(rule, update);
-      if (Object.keys(diff).length && complete({ ...rule, ...diff })) next = write(next, 'stock.rule', rule.id, diff);
+      const locations = Object.fromEntries(['location_src_id', 'location_dest_id'].filter((k) => k in update).map((k) => [k, update[k]]));
+      if (Object.keys(diff).length && complete({ ...rule, ...diff })) next = write(next, 'stock.rule', rule.id, { ...diff, ...locations });
     } else if (complete({ ...data.create, ...update })) {
       const res = create(next, 'stock.rule', { ...data.create, ...update, warehouse_id: wh.id });
       next = res.db;
@@ -367,89 +362,6 @@ export function migrateStockRules(db) {
     next = ensureResupplyRules(ensureTransitLocation(next, supplied.company_id ?? 1).db, route.id);
   }
   return next;
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Rule search (Odoo stock.rule _get_rule / _search_rule_for_warehouses / _get_rule_domain)
-
-/** A location and its parents, nearest first. */
-function locationChain(db, locationId) {
-  const chain = [];
-  for (let loc = locationId && read(db, 'stock.location', locationId); loc && !chain.includes(loc.id); loc = loc.parent_id && read(db, 'stock.location', loc.parent_id)) chain.push(loc.id);
-  return chain;
-}
-
-/** A category's routes and its parents' routes (Odoo total_route_ids). Mizan keeps one route per category. */
-function categoryRoutes(db, categId) {
-  const ids = [];
-  const seen = new Set();
-  for (let c = categId && read(db, 'product.category', categId); c && !seen.has(c.id); c = c.parent_id && read(db, 'product.category', c.parent_id)) {
-    seen.add(c.id);
-    if (c.route_id && !ids.includes(c.route_id)) ids.push(c.route_id);
-  }
-  return ids;
-}
-
-/** Odoo purchase_stock / mrp _filter_warehouse_routes: Buy serves a product with a vendor, Manufacture one with a BoM. */
-function warehouseRouteServes(db, product, route, company) {
-  const rules = routeRules(db, route.id);
-  if (rules.some((r) => r.action === 'buy')) {
-    return Boolean(product.vendor_id) || (db.records['product.supplierinfo'] ?? []).some((s) => s.product_id === product.id && (!s.company_id || s.company_id === company));
-  }
-  if (rules.some((r) => r.action === 'manufacture')) {
-    return (db.records['mrp.bom'] ?? []).some((b) => b.product_id === product.id && b.active !== false && (!b.company_id || b.company_id === company));
-  }
-  return true;
-}
-
-/**
- * The rule that meets a need of `productId` in `locationId` (Odoo stock.rule _get_rule): the location, then its parents,
- * are searched for an active pull, pull & push, buy or manufacture rule into them, in route groups tried in turn: the
- * explicit routes (`values.route_ids`, e.g. the sale line's route) with the company's warehouse-less Buy routes, the
- * package's route, the product's and its categories' routes, then the warehouse's routes. Inside a group, explicit
- * routes come first, then the product's own, then route sequence; a rule of the warehouse beats one without a
- * warehouse. `values`: { route_ids, package_route_ids, warehouse_id, company_id }. Returns the rule or null.
- */
-export function getRule(db, productId, locationId, values = {}) {
-  const product = read(db, 'product', productId);
-  if (!product || !locationId) return null;
-  const chain = locationChain(db, locationId);
-  const company = values.company_id ?? read(db, 'stock.location', locationId)?.company_id ?? 1;
-  // Odoo: values' warehouse, else the warehouse the location belongs to.
-  const warehouseId = values.warehouse_id ?? locationWarehouseId(db, read(db, 'stock.location', locationId)) ?? null;
-  const activeRoute = (id) => {
-    const route = allRoutes(db).find((r) => r.id === id);
-    return route && route.active !== false && (route.company_id == null || route.company_id === company) ? route : null;
-  };
-  const explicit = (values.route_ids ?? []).filter(activeRoute);
-  // Odoo _get_routes_with_no_warehouse: warehouse routes with a buy rule that no warehouse of the company uses.
-  const companyWarehouses = new Set((db.records['stock.warehouse'] ?? []).filter((w) => (w.company_id ?? 1) === company).map((w) => w.id));
-  const noWarehouse = allRoutes(db).filter((r) => activeRoute(r.id) && r.warehouse_selectable && routeRules(db, r.id).some((x) => x.action === 'buy')
-    && !(r.warehouse_ids ?? []).some((id) => companyWarehouses.has(id))).map((r) => r.id);
-  const own = product.route_id ? [product.route_id] : [];
-  const productRoutes = [...own, ...categoryRoutes(db, product.categ_id)].filter(activeRoute);
-  const wh = warehouseId && read(db, 'stock.warehouse', warehouseId);
-  const whRoutes = wh ? allRoutes(db).filter((r) => activeRoute(r.id) && r.warehouse_selectable && (r.warehouse_ids ?? []).includes(wh.id) && warehouseRouteServes(db, product, r, company)).map((r) => r.id) : [];
-  const groups = [[...new Set([...explicit, ...noWarehouse])], (values.package_route_ids ?? []).filter(activeRoute), [...new Set(productRoutes)], whRoutes];
-  const rank = (id) => [explicit.includes(id) ? 0 : 1, own.includes(id) ? 0 : 1, Number(activeRoute(id)?.sequence ?? 0)];
-  const before = (a, b) => {
-    const [x, y] = [rank(a), rank(b)];
-    return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
-  };
-  const candidates = allRules(db).filter((r) => r.active !== false && r.action !== 'push' && (r.company_id == null || r.company_id === company)
-    && (!r.warehouse_id || !warehouseId || r.warehouse_id === warehouseId));
-  const pick = (dest, routeId) => candidates.filter((r) => r.location_dest_id === dest && r.route_id === routeId)
-    .sort((a, b) => Number(Boolean(warehouseId) && b.warehouse_id === warehouseId) - Number(Boolean(warehouseId) && a.warehouse_id === warehouseId)
-      || Number(a.sequence ?? 20) - Number(b.sequence ?? 20) || a.id - b.id)[0] ?? null;
-  for (const dest of chain) {
-    for (const group of groups) {
-      for (const routeId of [...group].sort(before)) {
-        const rule = pick(dest, routeId);
-        if (rule) return rule;
-      }
-    }
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

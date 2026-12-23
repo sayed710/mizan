@@ -5,13 +5,14 @@ import { reconcileSaleInterim } from './saleInterimHooks.js';
 import { incrementPartnerRank, pickingInstructions, vendorWarnings } from './crm.js';
 import { inventoryFeature } from './inventory-features.js';
 import { models } from '../registry.js';
-import { purchaseLineId } from './purchase-links.js';
+import { billLineOf, purchaseLineId } from './purchase-links.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
 import { canSeeCost } from '../access.js';
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
 import { addLotCustomer, addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
 import { findLotByName } from './lot-valuation.js';
 import { procure, routeAction } from './routes.js';
+import { legacyRouteIds } from './product-routes.js';
 import { createOrderTransfers } from './warehouse.js';
 import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
@@ -49,6 +50,19 @@ function dropshipCustomer(db, picking) {
 /** Adjust on-hand quantity of stockable products by `sign` × line quantity. */
 export function moveStock(db, lines = [], sign) {
   return moveQuantStock(db, lines, sign);
+}
+
+/**
+ * A product's old supply selection (`route`) and single route (`route_id`), sent by code and clients older than
+ * route_ids, become its routes (product-routes.js legacyRouteIds); the old keys are not stored.
+ */
+function productRouteVals(db, vals, before = null) {
+  if (!vals || !('route' in vals || 'route_id' in vals)) return { db, vals };
+  const { route, route_id: routeId, ...rest } = vals;
+  if ('route_ids' in rest) return { db, vals: rest };
+  const company = rest.company_id !== undefined ? rest.company_id : before?.company_id ?? null;
+  const res = legacyRouteIds(db, { route: route ?? undefined, route_id: 'route_id' in vals ? routeId ?? null : undefined, company, current: before?.route_ids ?? [] });
+  return { db: res.db, vals: { ...rest, route_ids: res.ids } };
 }
 
 /** Create a ready transfer (delivery or receipt) for the stockable lines of an order; no-op when nothing to move. */
@@ -410,7 +424,9 @@ function invoiceFrom(db, order, moveType, originField, options = {}) {
     .map((l) => ({ ...l, qty: qtyToInvoice(db, l, order) }))
     .filter((l) => l.qty > 0)
     // A line without its own description is labelled with the product, as when the product is picked on the invoice.
-    .map(({ qty_invoiced, qty_delivered, purchase_method, ...l }) => (l.name?.trim() || !l.product_id ? l : { ...l, name: read(db, 'product', l.product_id)?.name || '' }));
+    .map(({ qty_invoiced, qty_delivered, purchase_method, ...l }) => (l.name?.trim() || !l.product_id ? l : { ...l, name: read(db, 'product', l.product_id)?.name || '' }))
+    // A bill line keeps the link to its order line; receipt and billing bookkeeping stays on the order.
+    .map((l) => (moveType === 'in_invoice' ? billLineOf(l) : l));
   if (method !== 'regular') lines = downPaymentLines(db, order, method, options.amount);
   else if (lines.length && moveType === 'out_invoice') {
     if (order.order_line.every((l) => invoiceable(l) >= (Number(l.qty) || 0)) && search(db, 'account.move').some((m) => m.sale_id === order.id && m.move_type === 'out_invoice' && m.state === 'draft' && (m.invoice_line_ids ?? []).some((l) => l.down_payment_key && Number(l.qty) > 0))) throw new Error('Post or cancel the draft down payment before creating the final invoice');
@@ -931,7 +947,9 @@ export const salesModels = {
       is_storable: { type: 'boolean', label: 'Track Inventory' },
       categ: { type: 'char', label: 'Category', optional: 'hide' },
       pos_categ_ids: { type: 'many2many', relation: 'pos.category', label: 'Point of Sale Categories' },
-      route_id: { type: 'many2one', relation: 'stock.route', label: 'Route', domain: (route) => route.product_selectable !== false, hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_adv_location') && !r?.route_id },
+      // Odoo product.template route_ids: routes applicable on products (or already on the product, e.g. Buy or
+      // Manufacture with Replenish on Order, as products that bought or manufactured on order were migrated).
+      route_ids: { type: 'many2many', relation: 'stock.route', label: 'Routes', widget: 'many2many_tags', domain: (route, r) => route.product_selectable === true || (r?.route_ids ?? []).includes(route.id) },
       weight: { type: 'float', label: 'Weight (kg)' },
       volume: { type: 'float', label: 'Volume' },
       landed_cost_ok: { type: 'boolean', label: 'Landed Cost' },
@@ -944,7 +962,6 @@ export const salesModels = {
         domain: (p, r) => p.type === 'goods' && (!p.company_id || !r?.company_id || p.company_id === r.company_id),
         hideWhen: (r) => !r?.landed_cost_ok,
       },
-      route: { type: 'selection', label: 'Route', options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['dropship', 'Dropship']] },
       vendor_id: { type: 'many2one', relation: 'res.partner', label: 'Vendor' },
       tracking: { type: 'selection', label: 'Tracking', options: [['none', 'No Tracking'], ['lot', 'By Lots'], ['serial', 'By Unique Serial Number']], hideWhen: (r, db) => !inventoryFeature(db, 'group_stock_production_lot') && !(r?.tracking && r.tracking !== 'none') },
       lot_valuated: { type: 'boolean', label: 'Valuation by Lot/Serial Number', hideWhen: (r, db) => (!inventoryFeature(db, 'group_stock_production_lot') && !r?.lot_valuated) || r?.type !== 'goods' || !['lot', 'serial'].includes(r?.tracking) },
@@ -963,11 +980,12 @@ export const salesModels = {
       website_published: { type: 'boolean', label: 'Sold Online' },
     },
     prepareCreate: (db, vals) => {
-      const normalized = normalizeProductTaxVals(vals);
+      const routed = productRouteVals(db, normalizeProductTaxVals(vals));
+      const normalized = routed.vals;
       const trackedGoods = (normalized?.type ?? 'goods') === 'goods' && ['lot', 'serial'].includes(normalized?.tracking);
-      return { db, vals: !trackedGoods && normalized?.lot_valuated ? { ...normalized, lot_valuated: false } : normalized };
+      return { db: routed.db, vals: !trackedGoods && normalized?.lot_valuated ? { ...normalized, lot_valuated: false } : normalized };
     },
-    prepareWrite: (db, vals) => ({ db, vals: normalizeProductTaxVals(vals) }),
+    prepareWrite: (db, vals, before) => productRouteVals(db, normalizeProductTaxVals(vals), before),
     createDefaults: (db, vals) => defaultProductTaxes(db, vals),
     onchange: (r, key) => {
       if (key === 'type' && r.type === 'combo') {
@@ -1057,7 +1075,7 @@ export const salesModels = {
         { label: 'On Hand', model: 'stock.quant', field: 'product_id', target: 'inventory/physical-inventory', sum: 'quantity', format: 'number', when: (r) => r.type === 'goods' },
         { label: 'Putaway Rules', model: 'stock.putaway.rule', field: 'product_id', target: 'inventory/putaway-rules' },
         { label: 'Reordering Rules', model: 'stock.warehouse.orderpoint', field: 'product_id', target: 'inventory/replenishment' }],
-      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'lot_valuated', 'landed_cost_ok', 'split_method_landed_cost', 'landed_cost_on_product_ids', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route', 'route_id', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
+      groups: [['sale_ok', 'purchase_ok', 'available_in_pos', 'pos_categ_ids', 'can_be_expensed'], ['default_code', 'barcode', 'type', 'combo_ids', 'categ', 'uom', 'uom_id', 'uom_po_id', 'weight', 'volume', 'tracking', 'lot_valuated', 'landed_cost_ok', 'split_method_landed_cost', 'landed_cost_on_product_ids', 'company_id'], ['list_price', 'taxes_id', 'cost', 'supplier_taxes_id', 'invoice_policy', 'sale_line_warn_msg', 'qty_available', 'route_ids', 'vendor_id'], ['attributes', 'variant_of', 'variant_values']],
       tabs: [{ label: 'Accounting', groups: [{ title: 'Cost and Revenue', fields: ['property_account_income_id', 'property_account_expense_id'] }, { title: 'Egypt E-Invoicing', fields: ['eta_item_type', 'eta_item_code'] }] }, { label: 'Internal Notes', fields: ['description'] }],
       chatter: true,
     },
@@ -1216,7 +1234,7 @@ export const salesModels = {
             if (comboErr) throw new Error(comboErr);
             const lines = (r.order_line ?? []).map((l) => {
               const product = read(db, 'product', l.product_id);
-              return product?.type === 'goods' ? { ...l, procurement_route: routeAction(db, product, l) } : l;
+              return product?.type === 'goods' ? { ...l, procurement_route: routeAction(db, product, l, { company_id: r.company_id, warehouse_id: r.warehouse_id }) } : l;
             });
             const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines });
             const { db: procured, stockLines } = procure(confirmed, read(confirmed, 'sale.order', r.id));
