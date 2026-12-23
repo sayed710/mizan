@@ -383,6 +383,7 @@ html[dir='rtl'] .toggle-switch:checked::before { transform: translateX(-14px); }
 .lines { width: 100%; border-collapse: collapse; }
 .lines th, .lines td { padding: 6px; border-bottom: 1px solid var(--border); text-align: start; }
 .lines .num { text-align: end; white-space: nowrap; }
+.lines select { min-width: 100px; }
 .total { display: flex; justify-content: flex-end; gap: 12px; font-size: 16px; margin-top: 14px; }
 .alert { background: #fdecea; color: var(--danger); border: 1px solid #f5c2bd; padding: 8px 12px; border-radius: 6px; margin-bottom: 10px; white-space: pre-line; }
 .alert-danger { background: #fdecea; color: var(--danger); border-color: #f5c2bd; }
@@ -405,7 +406,7 @@ html[dir='rtl'] .toggle-switch:checked::before { transform: translateX(-14px); }
 .form-page .empty { padding: 48px; }
 
 @media (max-width: 960px) {
-  .form-layout { grid-template-columns: 1fr; }
+  .form-layout { grid-template-columns: minmax(0, 1fr); }
   .field { grid-template-columns: 1fr; gap: 2px; }
 }
 @media (max-width: 640px) {
