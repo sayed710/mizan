@@ -1,6 +1,6 @@
 // Transfer operations: availability/reservation, validation of done quantities with backorders, and returns.
 import { queuedDeliveryMail } from './delivery-mail.js';
-import { create, getActiveCompany, read, search, write } from '../orm.js';
+import { create, getActiveCompany, read, readStoredField, search, write } from '../orm.js';
 import { addDays, dayOf, today } from './common.js';
 import { lineToStockQty } from './uom.js';
 import { defaultStockLocationId, effectivePickingType } from './stock-location.js';
@@ -157,6 +157,15 @@ function allocateReservations(db, productId, company, { exceptPickingId = null, 
   return { reserved, unmet };
 }
 
+const SALE_INDEX = new WeakMap();
+/** The purchase or manufacturing orders of a sale; indexed once per table state, as transfer lists ask for every row. */
+function ordersOfSale(db, model, saleId) {
+  const rows = db.records[model];
+  if (!rows) return [];
+  if (!SALE_INDEX.has(rows)) SALE_INDEX.set(rows, Map.groupBy(rows, (r) => r.sale_id));
+  return SALE_INDEX.get(rows).get(saleId) ?? [];
+}
+
 /** Quantities on MTO moves must be supplied by this sale's own procurement. */
 function procurementAvailable(db, picking, line) {
   if (!picking.sale_id || picking.return_of || !['outgoing', 'internal'].includes(picking.picking_type) || !Number.isInteger(line.so_line)) return Infinity;
@@ -166,10 +175,10 @@ function procurementAvailable(db, picking, line) {
   const route = line.procurement_route ?? product?.route;
   if (!saleLine || !['mto_buy', 'mto_make'].includes(route)) return Infinity;
   const supplied = route === 'mto_buy'
-    ? (db.records['purchase.order'] ?? []).filter((po) => po.sale_id === order.id && po.state === 'purchase').flatMap((po) => po.order_line ?? [])
+    ? ordersOfSale(db, 'purchase.order', order.id).filter((po) => po.state === 'purchase').flatMap((po) => po.order_line ?? [])
       .filter((l) => l.so_line === line.so_line && l.product_id === product.id)
       .reduce((sum, l) => sum + lineToStockQty(db, { ...l, qty: Number(l.qty_delivered) || 0 }, product), 0)
-    : (db.records['mrp.production'] ?? []).filter((mo) => mo.sale_id === order.id && mo.so_line === line.so_line && mo.state === 'done').reduce((sum, mo) => sum + Number(mo.product_qty || 0), 0);
+    : ordersOfSale(db, 'mrp.production', order.id).filter((mo) => mo.so_line === line.so_line && mo.state === 'done').reduce((sum, mo) => sum + Number(mo.product_qty || 0), 0);
   const delivered = lineToStockQty(db, { ...saleLine, qty: Number(saleLine.qty_delivered) || 0 }, product);
   return Math.max(0, supplied - delivered);
 }
@@ -376,7 +385,45 @@ function partlyReserved(line, chunks, isSerial) {
 }
 
 /** Whether the transfer that brings this one its goods is still to be validated. */
-const awaitsStep = (db, picking) => picking.move_orig_picking_id != null && read(db, 'stock.picking', picking.move_orig_picking_id)?.state !== 'done';
+const awaitsStep = (db, picking) => picking.move_orig_picking_id != null && readStoredField(db, 'stock.picking', picking.move_orig_picking_id, 'state') !== 'done';
+
+/**
+ * Odoo's state of one open line (stock.move): `waiting` ("Waiting Another Move") while the step before it or the order's
+ * own purchase or manufacturing has not brought its goods, `assigned` or `partially_available` for what it holds, and
+ * `confirmed` ("Waiting") when it waits for stock. A line that needs no stock is available at once.
+ */
+function lineState(db, picking, line) {
+  const demand = Number(line.qty) || 0;
+  if (!demand || !isGoods(db, line)) return 'assigned';
+  const held = heldQty(picking, line);
+  if (held >= demand - EPS) return 'assigned';
+  if (held > EPS) return 'partially_available';
+  return procurementAvailable(db, picking, line) < demand - EPS ? 'waiting' : 'confirmed';
+}
+
+/**
+ * Whether a waiting transfer waits for another operation rather than for stock (Odoo's `waiting` against `confirmed`,
+ * stock_picking.py `_compute_state` through stock_move.py `_get_relevant_state_among_moves`): a later step of a route
+ * whose previous step is not done, or a transfer whose lines wait on the order's procurement. "When all products are
+ * ready" waits for stock as soon as one line does; "As soon as possible" waits for another operation as soon as one
+ * line does.
+ */
+export function waitsAnotherOperation(db, picking) {
+  if (picking?.state !== 'waiting' || !RESERVING.includes(picking.picking_type)) return false;
+  if (awaitsStep(db, picking)) return true;
+  const states = (picking.move_ids ?? []).filter((l) => Number(l.qty) > 0).map((l) => lineState(db, picking, l)).filter((s) => s !== 'assigned');
+  if (!states.includes('waiting')) return false;
+  return shippingPolicy(db, picking) === 'one' ? !states.some((s) => s === 'confirmed' || s === 'partially_available') : true;
+}
+
+/** Odoo's transfer states in its order, with Mizan's keys: `waiting_another` is Odoo's `waiting`, `waiting` its `confirmed`. */
+export const PICKING_DISPLAY_STATES = [['draft', 'Draft'], ['waiting_another', 'Waiting Another Operation'], ['waiting', 'Waiting'], ['ready', 'Ready'], ['done', 'Done'], ['cancel', 'Cancelled']];
+
+/**
+ * The status Odoo shows for a transfer. Mizan stores one `waiting` state; it reads as "Waiting Another Operation" while
+ * another operation must bring the goods first, and as "Waiting" while the transfer waits for stock.
+ */
+export const pickingDisplayState = (db, picking) => (picking?.state === 'waiting' && db && waitsAnotherOperation(db, picking) ? 'waiting_another' : picking?.state ?? 'draft');
 
 /** Lines that differ only by quantity become one: a later delivery of stock can add to a place the line already uses. */
 export function joinHeld(lines) {
@@ -584,7 +631,11 @@ const lotKey = (l) => `${l.product_id}|${l.lot_name ?? ''}`;
 const returnsOf = (db, picking, excludePickingId = null) => search(db, 'stock.picking')
   .filter((p) => p.return_of === picking.id && p.state !== 'cancel' && p.id !== excludePickingId);
 
-/** Per product, what a done transfer still has to return: its quantities minus those of its other returns. */
+/**
+ * Per product, what a done transfer still has to return: its quantities minus those of its other returns. A return is
+ * itself returned within what it moved (Odoo 20 `_create_return` on a return, `action_return_all`): each transfer of a
+ * chain of returns is limited by its own quantities and its own returns.
+ */
 export function returnableQty(db, picking, excludePickingId = null) {
   const left = new Map();
   for (const l of picking.move_ids ?? []) left.set(l.product_id, (left.get(l.product_id) ?? 0) + doneQty(l));
@@ -597,7 +648,6 @@ export function returnableQty(db, picking, excludePickingId = null) {
 /** Build the return operation type and returnable move lines for a done transfer. */
 export function buildReturnSpec(db, picking, { excludePickingId = null, allowEmpty = false } = {}) {
   if (picking.state !== 'done') throw new Error('Only done transfers can be returned');
-  if (picking.return_of) throw new Error('A return cannot be returned; create a new transfer instead');
   const left = returnableQty(db, picking, excludePickingId);
   const byLot = new Map();
   for (const p of returnsOf(db, picking, excludePickingId)) {

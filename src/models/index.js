@@ -77,6 +77,7 @@ import { extendBatchForWave, extendPickingForWave } from './wave.js';
 import { packageModels } from './package.js';
 import { extendPickingForPackages } from './put-in-pack.js';
 import { lotExpiryModels } from './lot-expiry.js';
+import { lotSequenceModels } from './lot-sequence.js';
 import { putawayModels, extendPickingForPutaway } from './putaway-models.js';
 import { lotTraceModels } from './lot-trace.js';
 import { scrapModels, extendPickingForScrap } from './scrap.js';
@@ -131,9 +132,13 @@ import { productionWarehouseModels } from './production-warehouse.js';
 import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
+import { movesAnalysisModels } from './moves-analysis.js';
 import { purchaseVendorModels } from './purchaseVendor.js';
 import { printLabelsButton, printLabelsListAction } from './labels.js';
 import { productQuantityModels } from './stock-forecast-report.js';
+import { extendProductForReplenish } from './product-replenish.js';
+import { extendLotForProperties, extendProductForLotProperties } from './lot-properties.js';
+import { productStockFigureModels, stockReportView } from './product-stock-figures.js';
 import {
   extendPickingForCorrections, extendPurchaseOrderForDeadlines, extendSaleOrderForDeadlines,
 } from './picking-corrections.js';
@@ -151,6 +156,7 @@ MODEL_MODULES.countryModels = countryModels;
 MODEL_MODULES.purchaseReceiptModels = purchaseReceiptModels;
 MODEL_MODULES.purchaseOrderControlModels = purchaseOrderControlModels;
 MODEL_MODULES.purchaseReportModels = purchaseReportModels;
+MODEL_MODULES.movesAnalysisModels = movesAnalysisModels;
 MODEL_MODULES.purchaseVendorModels = purchaseVendorModels;
 MODEL_MODULES.purchaseOrderLineModels = purchaseOrderLineModels;
 // Last of the purchase.order chain (purchase-accounting link).
@@ -161,11 +167,12 @@ MODEL_MODULES.physicalInventoryModels = physicalInventoryModels;
 MODEL_MODULES.locationFieldModels = locationFieldModels; // stock.location and product.category (valuation-changes.js)
 MODEL_MODULES.pickingTypeModels = pickingTypeModels; // stock.warehouse (warehouse.js), stock.picking (picking-actions.js)
 MODEL_MODULES.productionWarehouseModels = productionWarehouseModels; // mrp.production (workorder.js)
+MODEL_MODULES.lotSequenceModels = lotSequenceModels;
 MODEL_MODULES.lotExpiryModels = lotExpiryModels;
 MODEL_MODULES.packageModels = packageModels;
 MODEL_MODULES.lotTraceModels = lotTraceModels;
 MODEL_MODULES.lotValuationModels = {
-  get 'stock.lot'() { return extendLotForValuation(lotTraceModels['stock.lot']); },
+  get 'stock.lot'() { return extendLotForProperties(extendLotForValuation(lotTraceModels['stock.lot'])); },
 };
 MODEL_MODULES.scrapModels = scrapModels;
 MODEL_MODULES.batchExtensionModels = {
@@ -180,9 +187,11 @@ MODEL_MODULES.pickingCorrectionModels = {
   get 'sale.order'() { return extendSaleOrderForDeadlines(quotePlusModels['sale.order']); },
   get 'purchase.order'() { return extendPurchaseOrderForDeadlines(purchaseAccountingModels['purchase.order']); },
 };
-MODEL_MODULES.productQuantityModels = productQuantityModels;
+MODEL_MODULES.productQuantityModels = {
+  get product() { return extendProductForLotProperties(extendProductForReplenish(productQuantityModels.product)); },
+};
 MODEL_MODULES.inventoryInfoModels = {
-  get product() { return extendProductForInventoryInfo(productQuantityModels.product); },
+  get product() { return extendProductForInventoryInfo(MODEL_MODULES.productQuantityModels.product); },
   get 'stock.picking'() { return extendPickingForLineNotes(MODEL_MODULES.pickingCorrectionModels['stock.picking']); },
 };
 MODEL_MODULES.productionLocationModels = {
@@ -190,6 +199,7 @@ MODEL_MODULES.productionLocationModels = {
   get 'mrp.production'() { return extendProductionForLocation(productionWarehouseModels['mrp.production']); },
 };
 MODEL_MODULES.quantRelocateModels = { get 'stock.quant'() { return extendQuantForRelocate(quantModels['stock.quant']); } };
+MODEL_MODULES.productStockFigureModels = productStockFigureModels(MODEL_MODULES.productionLocationModels);
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
@@ -617,7 +627,7 @@ const allApps = [
         { key: 'inventory-counts', label: 'Inventory Counts', model: 'stock.inventory.count', domain: (r) => !r.sheet_id },
       ] },
       { key: 'products', label: 'Products', model: 'product' },
-      { key: 'stock', label: 'Stock', model: 'product', view: 'list', domain: (r) => r.type === 'goods' },
+      { key: 'stock', label: 'Stock', model: 'product', view: 'list', ...stockReportView },
       { key: 'lots', label: 'Lots/Serial Numbers', model: 'stock.lot', feature: 'group_stock_production_lot' },
       { key: 'batches', label: 'Batch Transfers', model: 'stock.picking.batch', feature: 'group_stock_picking_batch', domain: (r) => !r.is_wave, defaults: { is_wave: false } },
       { key: 'waves', label: 'Wave Transfers', model: 'stock.picking.batch', feature: 'group_stock_picking_batch', domain: (r) => Boolean(r.is_wave), defaults: { is_wave: true } },
@@ -627,6 +637,7 @@ const allApps = [
       { label: 'Configuration', children: [{ key: 'settings', label: 'Settings', type: 'settings', block: 'inventory_operations' }, { key: 'attributes', label: 'Attributes', model: 'product.attribute' }, { key: 'attribute-values', label: 'Attribute Values', model: 'product.attribute.value' }, { key: 'product-categories', label: 'Product Categories', model: 'product.category' }, { key: 'product-tags', label: 'Product Tags', model: 'product.tag' }, { key: 'scrap-reason-tags', label: 'Scrap Reason Tags', model: 'stock.scrap.reason.tag' }, { key: 'package-types', label: 'Package Types', model: 'stock.package.type' }, { key: 'carriers', label: 'Delivery Methods', model: 'delivery.carrier' }, { key: 'warehouses', label: 'Warehouses', model: 'stock.warehouse' }, { key: 'operation-types', label: 'Operation Types', model: 'stock.picking.type' }, { key: 'locations', label: 'Locations', model: 'stock.location', feature: 'group_stock_multi_locations' }, { key: 'storage-categories', label: 'Storage Categories', model: 'stock.storage.category', feature: 'group_stock_multi_locations' }, { key: 'putaway-rules', label: 'Putaway Rules', model: 'stock.putaway.rule', feature: 'group_stock_multi_locations' }, { key: 'routes', label: 'Routes', model: 'stock.route', feature: 'group_stock_adv_location' }, { key: 'uom-categories', label: 'UoM Categories', model: 'uom.category' }, { key: 'uoms', label: 'Units of Measure', model: 'uom.uom' }, { key: 'packagings', label: 'Packagings', model: 'product.packaging' }] },
       { label: 'Reporting', children: [
         { key: 'moves-history', label: 'Moves History', type: 'report', report: 'inventoryMoves' },
+        { key: 'moves-analysis', label: 'Moves Analysis', model: 'stock.move.analysis', view: 'pivot' },
         { key: 'stock-by-location', label: 'Locations', type: 'report', report: 'stockByLocation', feature: 'group_stock_multi_locations' },
         { key: 'report', label: 'Stock', model: 'product', view: 'pivot', domain: (r) => r.type === 'goods' },
         { key: 'valuation-report', label: 'Valuation', type: 'report', report: 'valuation' },
@@ -959,6 +970,7 @@ const allApps = [
       { label: 'Email', children: [{ key: 'mail-templates', label: 'Email Templates', model: 'mail.template' }] },
       { key: 'sms-templates', label: 'SMS Templates', model: 'sms.template' },
       { key: 'activity-types', label: 'Activity Types', model: 'mail.activity.type' },
+      { key: 'sequences', label: 'Sequences', model: 'ir.sequence' },
     ] },
   ] },
 ];

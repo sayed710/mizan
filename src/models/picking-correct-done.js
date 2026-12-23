@@ -10,6 +10,7 @@ import {
   CORRECTABLE_TYPES, checkChangesAllowed, checkTransferEligible, lotNameOf, updateNextSteps, updateOrderQuantities,
 } from './picking-correct-done-checks.js';
 import { productProperty } from './productconfig-helpers.js';
+import { rootPickingType } from './return-chain.js';
 import { lineDestination } from './putaway.js';
 import { transferQuants } from './quant.js';
 import { moveStock } from './sales.js';
@@ -85,8 +86,7 @@ function stockLineFor(db, picking, move, qty, compId, sign) {
 }
 
 function counterpartRoleFor(db, picking, p, compId) {
-  const original = picking.return_of ? read(db, 'stock.picking', picking.return_of) : null;
-  const customerSide = (picking.picking_type === 'outgoing' && !picking.return_of) || original?.picking_type === 'outgoing';
+  const customerSide = rootPickingType(db, picking) === 'outgoing';
   const hasOutput = Boolean(productProperty(db, p, 'property_stock_account_output_categ_id', compId));
   const anglo = Boolean(read(db, 'res.company', compId)?.anglo_saxon_accounting);
   return customerSide ? (hasOutput || anglo ? 'output' : 'cogs') : 'input';
@@ -112,7 +112,7 @@ function receiptIncrease(db, picking, change, { date, compId, lotId, method, des
     product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), date, reference: picking.name, description: desc,
     quantity: qty, unit_cost: cost, value, remaining_qty: qty, remaining_value: value,
     price_difference: method === 'standard' ? round(qty * effCost) - value : 0,
-    kind: 'in', picking_id: picking.id, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
+    kind: 'in', picking_id: picking.id, picking_line: change.idx, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
   }, role);
   return settleCost(next, p.id, lotId, compId, method);
 }
@@ -154,7 +154,7 @@ function receiptDecrease(db, picking, change, { date, compId, lotId, method, des
     product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), date, reference: picking.name, description: desc,
     quantity: -qty, unit_cost: qty ? finalVal / qty : 0, value: -finalVal, ...openShortfall(short, finalVal - value),
     price_difference: method === 'standard' ? -(round(qty * effCost) - finalVal) : 0,
-    kind: 'out', picking_id: picking.id, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
+    kind: 'out', picking_id: picking.id, picking_line: change.idx, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
   }, role);
   return settleCost(next, p.id, lotId, compId, method);
 }
@@ -182,7 +182,7 @@ function applyDeliveryCorrection(db, picking, change, { date, compId, lotId, met
     next = addLayer(next, {
       product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), date, reference: picking.name, description: desc,
       quantity: -qty, unit_cost: used.value / qty, value: -used.value, ...openShortfall(used),
-      kind: 'out', picking_id: picking.id, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
+      kind: 'out', picking_id: picking.id, picking_line: change.idx, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
     }, role);
     return settleCost(next, p.id, lotId, compId, method);
   }
@@ -200,7 +200,7 @@ function applyDeliveryCorrection(db, picking, change, { date, compId, lotId, met
   next = addLayer(next, {
     product_id: p.id, ...(lotId != null ? { lot_id: lotId } : {}), date, reference: picking.name, description: desc,
     quantity: qty, unit_cost: cost, value, remaining_qty: qty, remaining_value: value,
-    kind: 'in', picking_id: picking.id, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
+    kind: 'in', picking_id: picking.id, picking_line: change.idx, so_line: move.so_line, location_id: sl.location_id ?? undefined, company_id: compId,
   }, role);
   return settleCost(next, p.id, lotId, compId, method);
 }

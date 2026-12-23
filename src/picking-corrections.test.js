@@ -260,7 +260,7 @@ test('U4: Return opens draft with 0s, Return All / Clear, zero validation refusa
   assert.deepEqual(read(db, 'stock.picking', ret2Id).move_ids.map((m) => [m.lot_name, m.qty]), [['L1', 1], ['L2', 2]]);
 });
 
-test('U5: Exchange on return of delivery, overDeliveryError before/after return done, cancel & recreate, return of exchange', () => {
+test('U5: Exchange on return of delivery, validated before or after the return, cancel & recreate, return of exchange', () => {
   const { db: db0, id: prodId } = stockProduct(seed(), { qty: 10, cost: 10 });
   const so = create(db0, 'sale.order', { partner_id: 1, order_line: [{ product_id: prodId, qty: 5, price_unit: 20, tax: 0 }] });
   let db = run(so.db, 'sale.order', so.id, 'Confirm');
@@ -295,8 +295,8 @@ test('U5: Exchange on return of delivery, overDeliveryError before/after return 
   // Second exchange refused while first is not cancelled
   assert.throws(() => run(db, 'stock.picking', retId, 'Exchange'), /This return already has an exchange/);
 
-  // Exchange cannot be validated before the return is done (overDeliveryError)
-  assert.throws(() => run(db, 'stock.picking', ex1Id, 'Validate'), /more than .* still has to deliver/);
+  // Validated before the return is done, the exchange counts on top until the goods come back.
+  assert.equal(read(run(db, 'stock.picking', ex1Id, 'Validate'), 'sale.order', so.id).order_line[0].qty_delivered, 7);
 
   // Cancel exchange and create again
   db = run(db, 'stock.picking', ex1Id, 'Cancel');

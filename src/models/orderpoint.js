@@ -61,6 +61,26 @@ export {
   orderpointWarnings,
 };
 
+/**
+ * A draft manufacturing order of `qty` for a rule (or a rule-like object with an `origin`). With `date` (the Replenish
+ * window's Scheduled Date) it starts and is due then, as Odoo's _prepare_mo_vals sets date_start and date_deadline from
+ * the procurement date (no manufacturing lead time here).
+ */
+export function manufactureOrderpoint(db, op, prod, qty, { date = null } = {}) {
+  const bom = search(db, 'mrp.bom').find((b) => b.product_id === op.product_id);
+  if (!bom) throw new Error(`${prod?.name || 'Product'}: create a bill of materials to manufacture`);
+  return create(db, 'mrp.production', {
+    product_id: op.product_id,
+    bom_id: bom.id,
+    product_qty: qty,
+    state: 'draft',
+    origin: op.origin ?? 'Replenishment',
+    company_id: op.company_id ?? 1,
+    ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
+    ...(date ? { date_start: date, date_deadline: date } : {}),
+  });
+}
+
 function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
   let next = db;
   const orderedIds = [];
@@ -80,17 +100,7 @@ function executeOrderpoints(db, ids, { toMax = false, at = today() } = {}) {
     if (resupplyRoute || op.route_id === 'resupply') {
       next = resupplyOrderpoint(next, op, resupplyRoute, qty, at);
     } else if (orderpointRoute(op, prod) === 'manufacture') {
-      const bom = search(next, 'mrp.bom').find((b) => b.product_id === op.product_id);
-      if (!bom) throw new Error(`${prod?.name || 'Product'}: create a bill of materials to manufacture`);
-      next = create(next, 'mrp.production', {
-        product_id: op.product_id,
-        bom_id: bom.id,
-        product_qty: qty,
-        state: 'draft',
-        origin: 'Replenishment',
-        company_id: op.company_id ?? 1,
-        ...(op.warehouse_id ? { warehouse_id: op.warehouse_id } : {}),
-      }).db;
+      next = manufactureOrderpoint(next, op, prod, qty).db;
     } else {
       const bought = buyOrderpoint(next, op, prod, qty, at);
       if (bought === next) continue;

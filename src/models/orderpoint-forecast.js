@@ -4,6 +4,7 @@ import { addDays, dayOf, today } from './common.js';
 import { childLocationIds, pastRemoval } from './location-strategy.js';
 import {
   blanketCanServe,
+  supplierLines,
   supplierMinQty,
   supplierUomId,
   supplierValidOn,
@@ -223,10 +224,10 @@ export const defaultRuleRoute = (product, hasBom) =>
 
 export const orderpointRoute = (op, product) => op.route_id || (product?.route === 'mto_make' ? 'manufacture' : 'buy');
 
-export const ownLineOf = (op) => (l) => l.orderpoint_id === op.id && l.product_id === op.product_id;
+export const ownLineOf = (op) => (l) => (l.orderpoint_id ?? null) === (op.id ?? null) && l.product_id === op.product_id;
 
 export const isReplenishment = (op, states = ['draft']) => (po) =>
-  states.includes(po.state) && po.origin === 'Replenishment' && (po.company_id ?? 1) === (op.company_id ?? 1);
+  states.includes(po.state) && po.origin === (op.origin ?? 'Replenishment') && (po.company_id ?? 1) === (op.company_id ?? 1);
 
 /**
  * A blanket order competes while it can serve the new demand plus all lines of this product already on active
@@ -258,6 +259,26 @@ export function explicitSupplierLine(db, op, prod, stockUnit, date) {
 }
 
 /**
+ * The vendor chosen in the Replenish window (`procurement_partner_id`, Odoo's procurement_partner) always gets the order.
+ * Its line for the quantity prices it; failing that, its line without the minimum, then without dates, as Odoo's
+ * stock.rule _pick_supplier relaxes them, still gives currency, agreement and lead time, but no price (Odoo's
+ * _prepare_purchase_order_line prices only a line that _select_seller accepts for the quantity, else 0).
+ */
+function chosenPartnerSupplier(db, op, prod, qty, at) {
+  const partnerId = op.procurement_partner_id;
+  const companyId = op.company_id ?? 1;
+  const stockUnit = stockUomId(db, prod);
+  const serves = servesDemand(db, op, stockUnit);
+  const probeQty = Math.max(qty || 0, 0);
+  const strict = vendorLine(db, prod.id, { partnerId, qty: probeQty, date: at, companyId, uomId: stockUnit, accept: (s) => serves(s, probeQty) });
+  if (strict) return { seller: strict, partnerId, qualified: true, explicit: false };
+  const lines = supplierLines(db, prod.id, { partnerId, companyId, uomId: stockUnit })
+    .sort((a, b) => Number(a.sequence ?? 10) - Number(b.sequence ?? 10) || Number(a.price) - Number(b.price) || a.id - b.id);
+  const loose = lines.find((s) => supplierValidOn(s, at)) ?? lines[0] ?? null;
+  return { seller: loose, partnerId, qualified: false, explicit: false, offAgreement: Boolean(loose) && !serves(loose, probeQty) };
+}
+
+/**
  * Selects the supplierinfo line and vendor partner that a Buy rule would order `qty` from.
  * Never raises qty to vendor min; when no line's minimum is met, picks the vendor as if the smallest min were ordered.
  */
@@ -265,6 +286,7 @@ export function effectiveSupplierForRule(db, op, prod, qty, at = today()) {
   if (!prod || op.route_id === 'resupply' || effectiveResupplyRoute(db, op, prod) || orderpointRoute(op, prod) === 'manufacture') {
     return { seller: null, partnerId: null, qualified: false };
   }
+  if (op.procurement_partner_id) return chosenPartnerSupplier(db, op, prod, qty, at);
   const idx = getForecastIndex(db);
   if (idx && !op.supplier_id && !(idx.supplierByProduct.get(prod.id)?.length)) {
     return { seller: null, partnerId: prod.vendor_id ?? null, qualified: false, explicit: false };

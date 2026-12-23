@@ -5,6 +5,7 @@ import { orderPickings, propagateCancel, purchaseReceiptModels } from './purchas
 import { autoQuantity, joinHeld, partlyHeld, releasePlaces } from './picking.js';
 import { openPickingScrap } from './scrap.js';
 import { clearTransferPlannedLinks } from './package-ops.js';
+import { reversesFlow } from './return-chain.js';
 import { effectivePickingType } from './stock-location.js';
 import { autoPrintTarget } from './stock-print.js';
 
@@ -102,11 +103,11 @@ export function unreservePicking(db, picking) {
 }
 
 const printLink = (ids, report) => `#/print/stock.picking/${ids.join(',')}?report=${report}`;
-/** Odoo's Print menu of a transfer; a return slip is for goods that can still come back. */
+/** Odoo's Print menu of a transfer; a return slip is for goods that can still come back, a return of a return included. */
 const PRINTS = [
   { label: 'Print Operations', report: 'operations', when: (r) => r.state !== 'cancel' },
   { label: 'Print Delivery Slip', report: 'slip', when: (r) => r.state !== 'cancel' },
-  { label: 'Print Return Slip', report: 'return', when: (r) => r.state === 'done' && !r.return_of && r.picking_type !== 'internal' },
+  { label: 'Print Return Slip', report: 'return', when: (r, db) => r.state === 'done' && !reversesFlow(db, r) && r.picking_type !== 'internal' },
 ];
 const printButtons = PRINTS.map(({ label, report, when }) => ({ label, when, run: (db, r) => ({ db, go: printLink([r.id], report) }) }));
 const printListActions = PRINTS.slice(0, 2).map(({ label, report }) => ({ label, requiresSelection: true, run: (db, ids) => ({ db, go: printLink(ids, report) }) }));
