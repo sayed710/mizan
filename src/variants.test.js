@@ -168,3 +168,35 @@ test('a template save replays on the server with its variants', () => {
   assert.deepEqual(variantsOf(server, id).map((v) => [v.name, v.list_price, v.invoice_policy, v.active, v.variant_removed]),
     [['Shirt (Red)', 155, 'delivery', false, true], ['Shirt (Blue)', 150, 'delivery', undefined, undefined], ['Shirt (Green)', 152, 'delivery', undefined, undefined]]);
 });
+
+test('moving a product from attribute text to attribute lines keeps its variants, and back drops the extras', () => {
+  const { db, id, red, blue, size, large, line } = shirt();
+  let legacy = create(db, 'product', { name: 'Cap', list_price: 50, attributes: 'Size: Large; Color: Red, Blue' });
+  const cap = legacy.id;
+  legacy = generateVariants(legacy.db, read(legacy.db, 'product', cap));
+  const kept = named(legacy, cap, 'Large', 'Red');
+  assert.equal(kept.variant_value_ids, undefined);
+  // The lines may list the attributes in another order than the text did.
+  const lined = write(legacy, 'product', cap, { attribute_line_ids: [line([red, blue]), { attribute_id: size, value_ids: [large], sequence: 20 }] });
+  assert.equal(variantsOf(lined, cap).length, 2);
+  const now = read(lined, 'product', kept.id);
+  assert.deepEqual([now.active !== false, now.name, now.variant_value_ids, now.list_price], [true, 'Cap (Red, Large)', [red, large].sort((a, b) => a - b), 56]);
+
+  const back = write(lined, 'product', cap, { attribute_line_ids: [], attributes: 'Color: Red, Blue; Size: Large' });
+  const plain = read(back, 'product', kept.id);
+  assert.deepEqual([plain.active !== false, plain.variant_value_ids, plain.list_price], [true, [], 50]);
+  assert.equal(variantsOf(back, id).length, 2);
+});
+
+test('renaming an attribute value renames its variants, but not a name someone chose', () => {
+  const { db, id, red, blue } = shirt();
+  const own = named(db, id, 'Blue');
+  const named2 = write(write(db, 'product', own.id, { name: 'Navy shirt' }), 'product.attribute.value', blue, { name: 'Navy' });
+  assert.deepEqual([read(named2, 'product', own.id).name, read(named2, 'product', own.id).variant_values], ['Navy shirt', ['Navy']]);
+  const renamed = write(named2, 'product.attribute.value', red, { name: 'Crimson' });
+  const crimson = named(renamed, id, 'Crimson');
+  assert.equal(crimson.name, 'Shirt (Crimson)');
+  // Still the same combinations: generating again adds nothing.
+  assert.equal(variantsOf(generateVariants(renamed, read(renamed, 'product', id)), id).length, 2);
+  assert.equal(read(applyDiff(db, diffDb(db, renamed)), 'product', crimson.id).name, 'Shirt (Crimson)');
+});

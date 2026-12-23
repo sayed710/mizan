@@ -6,7 +6,7 @@ import { categoryPath, categoryProperty, valuationTransitionError } from './prod
 export { categoryPath, categoryProperty, productProperty, migrateProductCategories } from './productconfig-helpers.js';
 import { ecommerceModels } from './ecommerce.js';
 import { categoryRouteIds } from './stock-rule-search.js';
-import { variantChangeError, variantsOnWrite } from './variants.js';
+import { renameValueOnVariants, variantChangeError, variantsOnWrite } from './variants.js';
 
 const relation = (relation, label) => ({ type: 'many2one', relation, label });
 const many = (relation, label) => ({ type: 'many2many', relation, label });
@@ -175,7 +175,7 @@ export const productConfigModels = {
   },
   'product.attribute.value': {
     label: 'Attribute Values', fields: { name: { type: 'char', label: 'Name', required: true }, sequence: { type: 'integer', label: 'Sequence' }, attribute_id: { ...relation('product.attribute', 'Attribute'), required: true }, default_extra_price: { type: 'float', label: 'Extra Price' }, is_custom: { type: 'boolean', label: 'Custom Value' }, html_color: { type: 'char', label: 'HTML Color' }, color: { type: 'integer', label: 'Color' }, active: { type: 'boolean', label: 'Active' } },
-    defaults: () => ({ sequence: 10, default_extra_price: 0, active: true }), list: ['name', 'attribute_id', 'sequence', 'default_extra_price', 'active'], form: { title: 'name', groups: [['attribute_id', 'sequence', 'default_extra_price'], ['is_custom', 'html_color', 'color', 'active']] },
+    defaults: () => ({ sequence: 10, default_extra_price: 0, active: true }), onWrite: renameValueOnVariants, list: ['name', 'attribute_id', 'sequence', 'default_extra_price', 'active'], form: { title: 'name', groups: [['attribute_id', 'sequence', 'default_extra_price'], ['is_custom', 'html_color', 'color', 'active']] },
   },
   'product.template.attribute.line': { label: 'Attribute Lines', fields: { ...lineFields, product_id: relation('product', 'Product') }, defaults: () => ({ value_ids: [], sequence: 10 }), list: ['product_id', 'attribute_id', 'value_ids', 'sequence'], form: { groups: [['product_id', 'attribute_id', 'value_ids', 'sequence']] } },
   'product.tag': { label: 'Product Tags', fields: { name: { type: 'char', label: 'Name', required: true }, sequence: { type: 'integer', label: 'Sequence' }, color: { type: 'integer', label: 'Color' }, visible_to_customers: { type: 'boolean', label: 'Visible to Customers' } }, defaults: () => ({ sequence: 10, color: 0, visible_to_customers: false }), list: ['name', 'sequence', 'color', 'visible_to_customers'], form: { title: 'name', groups: [['sequence', 'color', 'visible_to_customers']] } },

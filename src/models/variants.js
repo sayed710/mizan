@@ -81,11 +81,13 @@ export function variantChangeError(db, before, after) {
   return null;
 }
 
+const inOrder = (lines) => [...(lines ?? [])].sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0));
+
 /** Every value combination the template offers now; `ids` is null for the older attribute text. */
 function combinations(db, template) {
   const lines = template.attribute_line_ids ?? [];
   const groups = lines.length
-    ? [...lines].sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0)).map((line) => {
+    ? inOrder(lines).map((line) => {
       const values = (line.value_ids ?? []).map((id) => read(db, 'product.attribute.value', id));
       if (!line.attribute_id || !values.length || values.some((v) => !v || v.attribute_id !== line.attribute_id)) throw new Error('Select values belonging to each attribute');
       return values;
@@ -101,13 +103,23 @@ const matches = (variant, ids, combo) => (combo.ids && ids.length
   ? same([...ids].sort((a, b) => a - b), combo.ids)
   : same(variant.variant_values ?? [], combo.values));
 
-/** A variant's value ids, plus the value of each attribute added with a single value (Odoo keeps the variant then). */
+/**
+ * A variant's value ids (found by name for one made from the older attribute text), plus the value of each attribute
+ * added with a single value: Odoo keeps the variant then.
+ */
 function valueIds(db, template, variant) {
-  const ids = variant.variant_value_ids ?? [];
-  if (!ids.length) return ids;
-  const attributes = new Set(ids.map((id) => read(db, 'product.attribute.value', id)?.attribute_id));
-  const added = (template.attribute_line_ids ?? []).filter((l) => l.value_ids?.length === 1 && !attributes.has(l.attribute_id));
-  return added.length ? [...ids, ...added.map((l) => l.value_ids[0])].sort((a, b) => a - b) : ids;
+  const lines = template.attribute_line_ids ?? [];
+  const values = (list) => list.map((id) => read(db, 'product.attribute.value', id));
+  let own = values(variant.variant_value_ids ?? []);
+  if (!own.length && lines.length) {
+    const offered = values(lines.flatMap((l) => l.value_ids ?? []));
+    own = (variant.variant_values ?? []).reduce((found, name) => [...found,
+      offered.find((v) => v?.name === name && !found.some((f) => f?.attribute_id === v.attribute_id))], []);
+  }
+  if (!own.length || own.some((v) => !v)) return variant.variant_value_ids ?? [];
+  const attributes = new Set(own.map((v) => v.attribute_id));
+  const added = lines.filter((l) => l.value_ids?.length === 1 && !attributes.has(l.attribute_id));
+  return [...own.map((v) => v.id), ...added.map((l) => l.value_ids[0])].sort((x, y) => x - y);
 }
 
 /** Variant price: the template's price plus the template's extra price of each of the variant's values. */
@@ -203,7 +215,7 @@ function syncVariants(db, id, before, regenerate) {
       offered.add(combo);
       values = combo.values;
       if (!same(variant.variant_values, combo.values)) patch.variant_values = combo.values;
-      if (combo.ids && !same(variant.variant_value_ids, combo.ids)) patch.variant_value_ids = combo.ids;
+      if (!same(variant.variant_value_ids ?? [], combo.ids ?? [])) patch.variant_value_ids = combo.ids ?? [];
       if (variant.variant_removed) Object.assign(patch, { active: true, variant_removed: false });
     } else if (combos && variant.active !== false) {
       Object.assign(patch, { active: false, variant_removed: true });
@@ -230,4 +242,18 @@ export function variantsOnWrite(db, after, before, vals) {
 /** Create one product per combination of attribute values; existing variants get what they are missing. */
 export function generateVariants(db, template) {
   return syncVariants(withExtraPrices(db, template.id), template.id, null, true);
+}
+
+/** The attribute value write hook: variants carry their values' names, in the order of the template's attributes. */
+export function renameValueOnVariants(db, value, before) {
+  if (!before || before.name === value.name) return db;
+  return rows(db, 'product').filter((p) => p.variant_of && p.variant_value_ids?.includes(value.id)).reduce((next, variant) => {
+    const template = stored(next, variant.variant_of);
+    const names = variant.variant_values ?? [];
+    const place = inOrder(template?.attribute_line_ids).findIndex((l) => l.attribute_id === value.attribute_id);
+    const index = names[place] === before.name ? place : names.indexOf(before.name);
+    if (!template || index < 0) return next;
+    const values = names.map((name, i) => (i === index ? value.name : name));
+    return write(next, 'product', variant.id, { variant_values: values, ...(variant.name === variantName(template, names) ? { name: variantName(template, values) } : {}) });
+  }, db);
 }
