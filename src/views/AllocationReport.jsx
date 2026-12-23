@@ -57,7 +57,7 @@ function NeedRow({ need, entry, ids, editable, refDate, onAct }) {
   return (
     <tr>
       <td />
-      <td className="num qty">
+      <td className={`num qty${shownQty >= need.demand - EPS ? '' : isAssigned ? ' warning' : ' danger'}`}>
         <bdi dir="ltr">{`${fmtQty(shownQty)} / ${fmtQty(need.demand)}`}</bdi>
         {entry.uomName ? ` ${t(entry.uomName)}` : ''}
       </td>
