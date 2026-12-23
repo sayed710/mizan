@@ -59,7 +59,7 @@ test('SRV-1: Review > Sales > Invoices To Be Issued / Invoiced Not Delivered fil
 
   let db = seed();
   // Ensure second company exists
-  const comp2Res = create(db, 'res.company', { name: 'Branch Delta', currency: 'USD' });
+  const comp2Res = create(db, 'res.company', { name: 'Branch Delta' });
   db = comp2Res.db;
   const comp2Id = comp2Res.id;
   db = {
@@ -96,7 +96,7 @@ test('SRV-1: Review > Sales > Invoices To Be Issued / Invoiced Not Delivered fil
     order_line: [
       { product_id: product.id, name: 'Widget To Issue', qty: 5, qty_delivered: 5, qty_invoiced: 2, price_unit: 100, tax: 0 },
       { product_id: product.id, name: 'Widget Inv Not Del', qty: 4, qty_delivered: 1, qty_invoiced: 4, price_unit: 100, tax: 0 },
-      { name: 'Down Payment', qty: 1, qty_delivered: 1, qty_invoiced: 0, price_unit: 100, down_payment_key: 'dp-srv1' },
+      { name: 'Down Payment', qty: 1, qty_delivered: 1, qty_invoiced: 0, price_unit: 100, is_downpayment: true },
     ],
   });
   db = order1.db;
@@ -381,7 +381,7 @@ test('SRV-2: Review > Inventory > Inventory Valuation period selector drives val
   db = l2.db;
 
   // Ensure second company exists to verify Finding 1 (All Companies omitted in Valuation)
-  const valComp2 = create(db, 'res.company', { name: 'Valuation Branch 2', currency: 'USD' });
+  const valComp2 = create(db, 'res.company', { name: 'Valuation Branch 2' });
   db = valComp2.db;
   db = {
     ...db,
@@ -502,7 +502,7 @@ test('SRV-3: Data Inalterability Check exposes journal filter and checks individ
   db = jArchived.db;
 
   // Second company with its own restricted journal (Finding 4 regression test):
-  const comp2 = create(db, 'res.company', { name: 'Audit Company 2', currency: 'USD' });
+  const comp2 = create(db, 'res.company', { name: 'Audit Company 2' });
   db = comp2.db;
   const jComp2 = create(db, 'account.journal', { name: 'Company 2 Journal', code: 'JSEC_C2', restrict_mode_hash_table: true, company_id: comp2.id });
   db = jComp2.db;

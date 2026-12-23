@@ -22,6 +22,7 @@ import { hasCashBasisTaxes } from './cash-basis-setting.js';
 import { effectiveInvoicePdfReportId, INVOICE_PDF_REPORTS } from './invoiceReports.js';
 import { INVOICE_QR_OPTIONS } from './qr.js';
 import { scrapLocationId } from './stock-location.js';
+import { countryReferenceError } from './country.js';
 
 // Integration: initialize with ensureMainCompany(seed()) so existing partner/currency IDs stay stable.
 // After Confirm returns its new database, call interCompanyRules(next, saleId).
@@ -439,6 +440,39 @@ function canFillSuspenseAccount(db, before, r) {
     .every((journal) => usableSuspenseAccount(db, r.id, r.account_journal_suspense_account_id, journal));
 }
 
+/**
+ * A company address must point at an existing country and state, and the state must belong to the country (the
+ * res.country / res.country.state foreign keys Odoo stores through the company partner, and the state field's
+ * country domain).
+ */
+function companyAddressError(db, r) {
+  const countryError = countryReferenceError(db, r);
+  if (countryError) return countryError;
+  if (r.state_id == null) return null;
+  const state = Number.isInteger(r.state_id) ? record(db, 'res.country.state', r.state_id) : null;
+  if (!state) return 'Selected state does not exist';
+  if (r.country_id != null && state.country_id !== r.country_id) return 'Select a state belonging to the selected country';
+  return null;
+}
+
+/**
+ * Keep the company address consistent when one side changes, like Odoo: picking a state sets its country
+ * (res.company._onchange_state), and changing the country clears a state of another country (the company address
+ * lives on its partner, whose _onchange_country_id does this).
+ */
+function companyAddressOnchange(r, key, db) {
+  if (!db) return {};
+  if (key === 'state_id') {
+    const state = r.state_id ? record(db, 'res.country.state', r.state_id) : null;
+    return state?.country_id && state.country_id !== r.country_id ? { country_id: state.country_id } : {};
+  }
+  if (key === 'country_id' && r.state_id) {
+    const state = record(db, 'res.country.state', r.state_id);
+    return !r.country_id || !state || state.country_id !== r.country_id ? { state_id: null } : {};
+  }
+  return {};
+}
+
 function companyGuard(db, before, r, ctx) {
   const completionError = inventoryCompletionError(db, before, r);
   if (completionError) return completionError;
@@ -600,7 +634,11 @@ function companyGuard(db, before, r, ctx) {
     const incotermChanged = !before || (before.incoterm_id ?? null) !== (r.incoterm_id ?? null);
     if (incotermChanged && incoterm.active === false) return 'Select an active incoterm';
   }
-  const countryChanged = before && (r.country ?? '') !== (before.country ?? '');
+  const countryIdChanged = !before || (r.country_id ?? null) !== (before.country_id ?? null);
+  const stateIdChanged = !before || (r.state_id ?? null) !== (before.state_id ?? null);
+  const addressError = (countryIdChanged || stateIdChanged) && companyAddressError(db, r);
+  if (addressError) return addressError;
+  const countryChanged = before && ((r.country ?? '') !== (before.country ?? '') || countryIdChanged);
   const currencyChanged = before && (r.currency_id ?? null) !== (before.currency_id ?? null);
   if (countryChanged || currencyChanged) {
     const staged = {
@@ -1238,6 +1276,10 @@ export const companyModels = {
       eta_building_number: { type: 'char', label: 'Building Number' },
       eta_person_threshold: { type: 'float', label: 'ETA Person Buyer Threshold', default: 50000, help: 'Invoices to individuals at or above this EGP total need the buyer national ID and address' },
       city: { type: 'char', label: 'City' }, country: { type: 'char', label: 'Country' },
+      // The company address's country and state (Odoo's res.company.country_id/state_id); tax, report and e-invoicing
+      // logic reads them, falling back to the free-text country.
+      country_id: { type: 'many2one', relation: 'res.country', label: 'Country' },
+      state_id: { type: 'many2one', relation: 'res.country.state', label: 'State', domain: (s, r) => !r?.country_id || s.country_id === r.country_id },
       report_footer: { type: 'text', label: 'Report Footer' },
       logo: { type: 'text', label: 'Logo' }, active: { type: 'boolean', label: 'Active' },
       intercompany_rule: { type: 'selection', label: 'Inter-Company Rule', options: [['none', 'None'], ['sale_purchase', 'Create Purchase from Sale'], ['invoice_bill', 'Synchronize invoices/bills']] },
@@ -1319,7 +1361,7 @@ export const companyModels = {
     invariant: (db, rec, before) => chartTemplateInvariantError(db, rec, before),
     onCreate: onCompanyCreate,
     onWrite: onCompanyWrite,
-    onchange: (r, key, db) => key === 'parent_id' && r.parent_id ? { currency_id: record(db, 'res.company', r.parent_id)?.currency_id } : {},
+    onchange: (r, key, db) => key === 'parent_id' && r.parent_id ? { currency_id: record(db, 'res.company', r.parent_id)?.currency_id } : companyAddressOnchange(r, key, db),
     list: ['name', 'parent_id', 'currency_id', 'email', 'active'],
     kanban: { title: 'name', lines: ['parent_id', 'currency_id', 'email'] },
     form: {

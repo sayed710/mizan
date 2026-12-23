@@ -379,7 +379,7 @@ test('Finding 6: postAnalytic does not duplicate allocations on pre-upgrade in_r
   const planId = db.records['account.analytic.plan'][0].id;
   const a1 = create(db, 'account.analytic.account', { name: 'Analytic One', plan_id: planId });
   const a2 = create(a1.db, 'account.analytic.account', { name: 'Analytic Two', plan_id: planId });
-  const vendor = create(a2.db, 'res.partner', { name: 'Refund Vendor', supplier: true });
+  const vendor = create(a2.db, 'res.partner', { name: 'Refund Vendor', supplier_rank: 1 });
   const product = search(vendor.db, 'product')[0];
   const refund = create(vendor.db, 'account.move', {
     move_type: 'in_refund',
@@ -505,7 +505,7 @@ test('Finding 7: category upgrade preserves conflicting legacy income/expense ac
   assert.throws(() => write(companyCategory.db, 'product.category', companyCategory.id, { company_id: otherCompany.id }), /Legacy Expense Account.*another company/);
 
   // Periodic vendor bills use the retained legacy expense; perpetual delivery uses COGS.
-  const vendor = create(migrated, 'res.partner', { name: 'Vendor 7', supplier: true });
+  const vendor = create(migrated, 'res.partner', { name: 'Vendor 7', supplier_rank: 1 });
   const bill = create(vendor.db, 'account.move', {
     move_type: 'in_invoice',
     partner_id: vendor.id,

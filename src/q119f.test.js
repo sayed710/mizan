@@ -425,7 +425,7 @@ test('4: escapeXml and taxReturnToXml strip disallowed XML 1.0 chars, escape mar
     company_id: 1,
     date_from: '2026-04-01',
     date_to: '2026-04-30',
-    template: 'generic',
+    tax_return_template: 'generic',
   });
   const xml = taxReturnToXml(ret.db, read(ret.db, 'account.return', ret.id));
   assert.ok(isValidXml10Text(xml), 'exported XML must contain zero characters outside XML 1.0 Char production');

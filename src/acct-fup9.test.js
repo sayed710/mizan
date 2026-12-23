@@ -218,7 +218,7 @@ test('1. Follow-up level configuration supports mail template, SMS template, Att
   const partner = create(lvl.db, 'res.partner', {
     name: 'Template Customer',
     email: 'tpl@example.test',
-    mobile: '+201001234567',
+    phone: '+201001234567',
     customer_rank: 1,
   });
   const inv = makeOverdueInvoice(partner.db, { partnerId: partner.id, dueDate: '2026-01-01', amount: 250 });
@@ -274,7 +274,7 @@ test('2. FollowUpWizard offers Email, Print, SMS, Attach Invoices (no By post) a
   const partner = create(lvl.db, 'res.partner', {
     name: 'Wizard Customer',
     email: 'wiz@example.test',
-    mobile: '+201001112233',
+    phone: '+201001112233',
     customer_rank: 1,
   });
   const due = addDays(today(), -15);

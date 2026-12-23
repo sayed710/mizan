@@ -1,7 +1,7 @@
 // Expense reports preserve the standalone expense workflow while grouping accounting and approval.
 import { create, read, search, write, postNote } from '../orm.js';
 import { nextName, promptedAmount, today } from './common.js';
-import { currentActor, employeeFor } from './authority.js';
+import { currentActor, employeeFor, manages } from './authority.js';
 import { paymentJournal, postEntry, partnerAccount } from './ledger.js';
 import { moreModels } from './more.js';
 import { round } from '../money.js';
@@ -166,6 +166,30 @@ function resetSheet(db, id) {
   return transition(db, r, 'draft', 'draft');
 }
 
+// Odoo 20 hr.expense._get_locked_fields: the analytic distribution follows is_editable. It stays open in draft,
+// submitted and approved (an approver may correct it before posting), and is closed for everyone once the expense is
+// posted, paid or refused (only the superuser writes it then), so the expense keeps matching its journal entry. Mizan
+// also keeps the older single analytic_account_id, which posting falls back to, under the same rule.
+const ANALYTIC_FIELDS = ['analytic_distribution', 'analytic_account_id'];
+const ANALYTIC_OPEN_STATES = ['draft', 'submitted', 'approved'];
+const sortedValue = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v ?? null);
+
+/** Why this server save may not change the expense's analytic allocation, or null when it may. */
+export function expenseAnalyticError(db, before, after, ctx) {
+  if (!before || typeof ctx?.isAdmin !== 'boolean') return null;
+  if (ANALYTIC_FIELDS.every((k) => JSON.stringify(sortedValue(before[k])) === JSON.stringify(sortedValue(after[k])))) return null;
+  // Judged on the stored state and on the state this save leaves: Odoo books the entry from the distribution in place
+  // when posting, so a save that posts (or refuses) the expense cannot also change its allocation.
+  if (![before.state, after.state ?? before.state].every((s) => ANALYTIC_OPEN_STATES.includes(s))) return 'The analytic distribution of a posted, paid or refused expense cannot change';
+  if (before.state === 'draft' || ctx.isAdmin) return null;
+  // Odoo: an approver may edit someone else's submitted expense, never their own. Mizan's report manager_id can be
+  // edited on a draft report without Odoo's approver-only domain, so, as for approving the report (approvalError), the
+  // editor must manage the employee; naming yourself the report's manager is not enough.
+  const me = employeeFor(db, ctx.login);
+  const approver = me && me.id !== before.employee_id && manages(db, me.id, before.employee_id);
+  return approver ? null : "Only the employee's manager can change the analytic distribution of a submitted expense";
+}
+
 export const expensePlusModels = {
   'hr.expense.sheet': {
     label: 'Expense Reports',
@@ -234,11 +258,15 @@ export const expensePlusModels = {
       sale_order_id: { type: 'many2one', relation: 'sale.order', label: 'Re-invoice Customer Order' },
       reinvoice: { type: 'selection', label: 'Re-invoice', options: [['no', 'No'], ['cost', 'At Cost'], ['sales_price', 'At Sales Price']] },
       analytic_account_id: { type: 'many2one', relation: 'account.analytic.account', label: 'Analytic Account' },
+      // Read when posting (expense-accounts.js) and preferred over analytic_account_id, as in Odoo.
+      analytic_distribution: { type: 'distribution', label: 'Analytic Distribution' },
       duplicate_warning: { type: 'char', label: 'Duplicate Warning', readonly: true },
       reinvoiced: { type: 'boolean', label: 'Re-invoiced', readonly: true },
     },
     defaults: () => ({ ...expense.defaults(), reinvoice: 'no', reinvoiced: false }),
     guard: (db, before, after, ctx) => {
+      const analytic = expenseAnalyticError(db, before, after, ctx);
+      if (analytic) return analytic;
       if (after.sheet_id && !before?.sheet_id) {
         const report = read(db, 'hr.expense.sheet', after.sheet_id);
         if (!report || report.state !== 'draft' || report.employee_id !== after.employee_id || !report.expense_line_ids.some((l) => l.expense_id === after.id)) return 'Use Create Report to group draft expenses';
@@ -255,6 +283,8 @@ export const expensePlusModels = {
     form: {
       ...expense.form,
       groups: [...expense.form.groups, ['sheet_id', 'sale_order_id', 'reinvoice', 'analytic_account_id', 'duplicate_warning']],
+      // The analytic allocation has its own state rule (expenseAnalyticError) instead of the generic lock.
+      unlockedFields: ANALYTIC_FIELDS,
       buttons: [...expense.form.buttons.map((b) => ({ ...b, when: (r) => !r.sheet_id && b.when(r) })),
         { label: 'Create Report', when: (r) => r.state === 'draft' && !r.sheet_id, run: (db, r) => createSheet(db, [r.id], { name: r.name }) }],
     },
