@@ -270,3 +270,21 @@ test('the page still opens when payment is asked and there is nothing to charge 
   await f.post('pay');
   assert.equal(f.db(), before);
 });
+
+test('a user who may only read the document gets no customer link', async (t) => {
+  const f = await fixture(t, {}, { canWrite: (user, model) => model !== 'sale.order' });
+  const response = await f.get(`/api/portal-link/sale.order/${f.id}`, { headers: { Cookie: 'staff=1' } });
+  assert.equal(response.status, 403);
+  assert.ok(!(await response.text()).includes('access_token'));
+});
+
+test('internal errors are logged and the customer gets a plain message', async (t) => {
+  const logged = [];
+  const f = await fixture(t, {}, { commitDb: () => { throw new Error('SECRET journal 700100 is misconfigured'); }, log: (...entry) => logged.push(entry) });
+  const response = await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  assert.equal(response.status, 303);
+  const location = decodeURIComponent(response.headers.get('location'));
+  assert.doesNotMatch(location, /SECRET|700100/);
+  assert.match(location, /could not be completed/);
+  assert.match(logged[0][2].error.message, /SECRET/);
+});

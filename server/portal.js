@@ -31,8 +31,11 @@ export function portalUrl(secret, model, record) {
 
 const optionsOf = (r) => r.option_ids ?? [];
 const optionAdded = (r, o) => o.is_present || (r.order_line ?? []).some((l) => l.product_id === o.product_id);
+/** A refusal written for the customer. Any other error is internal: it is logged, never shown. */
+class Refusal extends Error {}
+const refuse = (message) => { throw new Refusal(message); };
 const editable = (r) => ['draft', 'sent'].includes(r.state) && !r.is_expired && (!r.validity_date || r.validity_date >= today());
-const assertEditable = (r) => { if (!editable(r)) throw new Error('This quotation is closed or expired'); };
+const assertEditable = (r) => { if (!editable(r)) refuse('This quotation is closed or expired'); };
 /** Odoo _has_to_be_signed: only an open quotation that asks for online signature and has none. */
 const signaturePending = (r) => editable(r) && Boolean(r.require_signature) && !r.signature;
 /** The prepayment the customer still has to make; 0 when none is asked, it is covered or there is nothing to charge. */
@@ -45,21 +48,21 @@ function paymentDue(db, r) {
 /** Adapter contract: signQuote(db, orderId, { name, signature }) -> db. */
 export function portalSignQuote(db, r, { name, signature }) {
   assertEditable(r);
-  if (r.signature) throw new Error('This quotation is already signed');
-  if (!signaturePending(r)) throw new Error('This quotation does not require a signature');
-  if (!name?.trim() || name.trim().length > 120 || !signature?.trim() || signature.trim().length > 2000) throw new Error('Enter your name and typed signature');
+  if (r.signature) refuse('This quotation is already signed');
+  if (!signaturePending(r)) refuse('This quotation does not require a signature');
+  if (!name?.trim() || name.trim().length > 120 || !signature?.trim() || signature.trim().length > 2000) refuse('Enter your name and typed signature');
   return quotePlus.signQuote(db, r.id, { name: name.trim(), signature: signature.trim() });
 }
 
 /** Adapter contract: payQuote(db, orderId, amount, { journal }) -> db; demo gate and replay protection stay server-side. */
 export function portalPayQuote(db, r, env = process.env) {
   assertEditable(r);
-  if (!demoPaymentsAllowed(env)) throw new Error('Online demo payments are not available; please use bank transfer');
-  if (!r.require_payment) throw new Error('This quotation does not require online payment');
-  if (r.require_signature && !r.signature) throw new Error('Sign the quotation before paying');
-  if (r.payment_state === 'paid') throw new Error('This quotation is already paid');
+  if (!demoPaymentsAllowed(env)) refuse('Online demo payments are not available; please use bank transfer');
+  if (!r.require_payment) refuse('This quotation does not require online payment');
+  if (r.require_signature && !r.signature) refuse('Sign the quotation before paying');
+  if (r.payment_state === 'paid') refuse('This quotation is already paid');
   const amount = paymentDue(db, r);
-  if (!amount) throw new Error('There is nothing to pay on this quotation');
+  if (!amount) refuse('There is nothing to pay on this quotation');
   const booked = quotePlus.payQuote(db, r.id, amount, { journal: 'BNK1' });
   const next = write(booked, ORDER, r.id, { payment_state: 'paid', payment_provider: 'demo', amount_paid: amount });
   return postNote(next, ORDER, r.id, `Demo prepayment recorded: ${amount.toFixed(2)} (no real payment)`);
@@ -68,11 +71,11 @@ export function portalPayQuote(db, r, env = process.env) {
 /** Add one offered option at its stored price, consuming it so repeated submissions cannot duplicate it. */
 export function portalAddOption(db, r, rawIndex) {
   assertEditable(r);
-  if (r.signature || r.payment_state === 'paid') throw new Error('A signed or paid quotation cannot be changed');
+  if (r.signature || r.payment_state === 'paid') refuse('A signed or paid quotation cannot be changed');
   const index = /^\d{1,6}$/.test(rawIndex ?? '') ? Number(rawIndex) : -1;
   const option = optionsOf(r)[index];
-  if (!option || optionAdded(r, option) || !read(db, 'product', option.product_id)) throw new Error('Choose an available optional product');
-  if (!Number.isFinite(Number(option.price_unit)) || Number(option.price_unit) < 0 || !Number.isFinite(Number(option.qty)) || !(Number(option.qty) > 0)) throw new Error('This optional product is not configured correctly');
+  if (!option || optionAdded(r, option) || !read(db, 'product', option.product_id)) refuse('Choose an available optional product');
+  if (!Number.isFinite(Number(option.price_unit)) || Number(option.price_unit) < 0 || !Number.isFinite(Number(option.qty)) || !(Number(option.qty) > 0)) refuse('This optional product is not configured correctly');
   return quotePlus.addOption(db, r.id, index);
 }
 
@@ -148,7 +151,7 @@ function homePage(db, user, urlFor) {
 }
 
 /** Mountable portal handlers with a durable kv secret and the host server's authentication, headers and rate limiter. */
-export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, canSee = () => true, clientIp, tooMany, recordFailure, readRaw, securityHeaders, env = process.env }) {
+export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, canSee = () => true, canWrite = () => true, clientIp, tooMany, recordFailure, readRaw, securityHeaders, env = process.env, log = (level, message, extra) => console.error(message, extra) }) {
   sql.prepare("INSERT OR IGNORE INTO kv (key, value) VALUES ('portal_secret', ?)").run(randomBytes(32).toString('hex'));
   const secret = sql.prepare("SELECT value FROM kv WHERE key = 'portal_secret'").get().value;
   const urlFor = (model, r) => portalUrl(secret, model, r);
@@ -158,6 +161,11 @@ export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, ca
     return true;
   };
   const error = (res, status, text) => send(res, status, page(text, `<h1>${escape(text)}</h1>`));
+  const shown = (e, id) => {
+    if (e instanceof Refusal) return e.message;
+    log('error', 'portal request failed', { document: id, error: e });
+    return 'Your request could not be completed. Please contact us.';
+  };
   const limited = (req, res, prefix, max) => {
     const key = `${prefix}:${clientIp(req)}`;
     if (tooMany(key, max)) { error(res, 429, 'Too many requests, try again later'); return true; }
@@ -181,7 +189,8 @@ export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, ca
       if (!user || user.isPortal) return error(res, user ? 403 : 401, 'Staff login required');
       const allowed = allowedFor(user);
       if (!link || !paths[link[1]]) return error(res, 404, 'Document not found');
-      if (allowed && !allowed.has(link[1])) return error(res, 403, 'No access to this document');
+      // The link acts as the customer (sign, pay, decline): only someone who may edit the document gets it.
+      if ((allowed && !allowed.has(link[1])) || !canWrite(user, link[1])) return error(res, 403, 'No access to this document');
       const r = documentOf(getDb(), link[1], Number(link[2]));
       if (!r || !canSee(user, link[1], r)) return error(res, 404, 'Document not found');
       return send(res, 200, JSON.stringify({ url: urlFor(link[1], r) }), { 'Content-Type': 'application/json; charset=utf-8' });
@@ -227,7 +236,7 @@ export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, ca
         const rawProviderId = String(input.get('provider_id') ?? '').trim();
         const providerId = /^\d+$/.test(rawProviderId) ? Number(rawProviderId) : NaN;
         const selected = Number.isSafeInteger(providerId) ? offeredInvoiceProviders(db, r, env).find((p) => p.id === providerId) : null;
-        if (!selected) throw new Error('Selected payment provider is not available');
+        if (!selected) refuse('Selected payment provider is not available');
         const checkout = createInvoiceCheckout(db, r.id, selected.id, { returnUrl: back });
         if (checkout.db !== db) commitDb(checkout.db, { actor: 'portal' });
         let location = checkout.redirectUrl;
@@ -238,7 +247,7 @@ export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, ca
         }
         return send(res, 303, '', { Location: location });
       } catch (e) {
-        return send(res, 303, '', { Location: redirectWithMessage(back, e.message) });
+        return send(res, 303, '', { Location: redirectWithMessage(back, shown(e, `${model} ${r.id}`)) });
       }
     }
     let message;
@@ -247,7 +256,7 @@ export function createPortal({ sql, getDb, commitDb, sessionUser, allowedFor, ca
         : route[3] === 'pay' ? portalPayQuote(db, r, env) : portalAddOption(db, r, input.get('option'));
       commitDb(next, { actor: 'portal' });
       message = 'Your quotation has been updated';
-    } catch (e) { message = e.message; }
+    } catch (e) { message = shown(e, `${model} ${r.id}`); }
     return send(res, 303, '', { Location: redirectWithMessage(back, message) });
   };
   return { handle, portalUrl: urlFor };
