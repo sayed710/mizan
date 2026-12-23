@@ -1,6 +1,7 @@
 // Sales order control, as Odoo's sale app has it. The server checks every change from the records alone (sync.js passes
 // `ctx`; local writes do not), so a modified client cannot skip what the buttons do.
 import { read, write } from '../orm.js';
+import { openOrderDocuments } from './sales.js';
 import { lineTaxSnapshots } from './purchase-order-control.js';
 import { isSectionOrNote, lineTaxIds, resolveLineTaxes, taxBreakdown, taxSnapshot } from './taxes.js';
 import { lineToStockQty } from './uom.js';
@@ -16,6 +17,7 @@ const DELETE_ERROR = 'You can not delete a sent quotation or a confirmed sales o
 const SETTLED_ERROR = 'The company, currency, fiscal position, warehouse, taxes, loyalty rewards and payments of a confirmed or cancelled sales order cannot change';
 const INVOICED_ERROR = 'The invoiced quantity of an order line follows its invoices';
 const TAX_ERROR = 'The taxes of an order line do not match the taxes chosen on it';
+const OPEN_ERROR = 'Cancel this order with its Cancel button: it still has open deliveries or draft invoices.';
 const SIGNATURE_ERROR = 'Set to Quotation clears the signature of a cancelled sales order';
 
 /**
@@ -52,6 +54,7 @@ function transitionError(db, before, r, ctx) {
   if (before && r.state !== from && !NEXT[from]?.includes(r.state)) return TRANSITION_ERROR;
   // A new quotation has to be signed again, and a cancelled order's signature is not edited otherwise.
   if (from === 'cancel' && (r.state === 'draft' ? r.signature || r.signed_by || r.signed_on : (before.signature ?? '') !== (r.signature ?? ''))) return SIGNATURE_ERROR;
+  if (r.state === 'cancel' && from !== 'cancel' && Object.values(openOrderDocuments(db, 'sale.order', r)).some((list) => list.length)) return OPEN_ERROR;
   if (confirmed(r.state) && !confirmed(before?.state) && lacksDelivery(db, ctx.originalDb ?? db, r)) return NO_DELIVERY_ERROR;
   return null;
 }

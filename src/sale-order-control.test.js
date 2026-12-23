@@ -122,8 +122,7 @@ test('M4: a cancelled order set back to quotation keeps what it delivered and sh
   const validate = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate');
   const done = validate.run(part, read(part, 'stock.picking', first.id), { backorder: true }).db;
   assert.equal(read(done, 'sale.order', sold.id).order_line[0].qty_delivered, 1);
-  const backorder = search(done, 'stock.picking').find((p) => p.sale_id === sold.id && p.state !== 'done');
-  const cancelled = forge(forge(done, 'stock.picking', backorder.id, { state: 'cancel' }), 'sale.order', sold.id, { state: 'cancel' });
+  const cancelled = press(done, sold.id, 'Cancel');
   const signed = forge(cancelled, 'sale.order', sold.id, { signature: 'Ahmed', signed_by: 'Ahmed', signed_on: '2026-01-01' });
   // The signature goes with the step back, and is not edited on the cancelled order.
   assert.throws(() => sync(signed, forge(signed, 'sale.order', sold.id, { state: 'draft' })), /signature/);
@@ -137,4 +136,16 @@ test('M4: a cancelled order set back to quotation keeps what it delivered and sh
   assert.deepEqual(open.map((p) => p.move_ids.map((m) => [m.product_id, m.qty])), [[[7, 2]]]);
   assert.equal(read(again, 'sale.order', sold.id).order_line[0].qty, 3);
   assert.equal(read(applyDiff(more, diffDb(more, again), { author: 'boss', isAdmin: true }), 'sale.order', sold.id).state, 'sale');
+});
+
+test('W1: cancelling closes what is open, keeps what is done, and a written state cannot skip it', () => {
+  const sold = confirmedOrder();
+  const admin = { author: 'boss', isAdmin: true };
+  assert.throws(() => sync(sold.db, forge(sold.db, 'sale.order', sold.id, { state: 'cancel' }), admin), /open deliveries or draft invoices/);
+  const billed = press(sold.db, sold.id, 'Create Invoice', { method: 'regular' });
+  const half = forge(billed, 'stock.picking', search(billed, 'stock.picking').find((p) => p.sale_id === sold.id).id, { state: 'cancel' });
+  assert.throws(() => sync(billed, forge(half, 'sale.order', sold.id, { state: 'cancel' }), admin), /open deliveries or draft invoices/);
+  const saved = sync(billed, press(billed, sold.id, 'Cancel'), admin);
+  assert.equal(read(saved, 'sale.order', sold.id).state, 'cancel');
+  assert.deepEqual(search(saved, 'account.move').filter((m) => m.sale_id === sold.id).map((m) => m.state), ['cancel']);
 });

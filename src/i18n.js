@@ -2584,6 +2584,7 @@ const ar = {
   'The invoiced quantity of an order line follows its invoices': 'الكمية المفوترة لبند الأمر تتبع فواتيره',
   'The taxes of an order line do not match the taxes chosen on it': 'ضرائب بند الأمر لا تطابق الضرائب المختارة له',
   'Set to Quotation': 'إعادة إلى عرض سعر', 'Set to Quotation clears the signature of a cancelled sales order': 'إعادة الأمر الملغى إلى عرض سعر تمسح توقيعه',
+  'Cancel this order with its Cancel button: it still has open deliveries or draft invoices.': 'ألغِ هذا الأمر بزر الإلغاء: ما زالت له أوامر تسليم مفتوحة أو فواتير مسودة.',
   'Return the received goods before cancelling the order': 'أرجِع البضاعة المستلمة قبل إلغاء الأمر',
   'A transfer keeps the purchase order, its operation type and the transfer it was created from': 'يحتفظ التحويل بأمر الشراء ونوع العملية والتحويل الذي أُنشئ منه',
   'Add to Purchase Order': 'إضافة إلى أمر شراء',

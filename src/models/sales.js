@@ -172,37 +172,50 @@ export function overReturnError(db, picking) {
   return over ? `Returning ${over[1]} ${name(over[0])} is more than ${original?.name ?? 'the original transfer'} has left to return (${left.get(over[0]) ?? 0})` : null;
 }
 
-/** Recompute an order's invoiced quantities from its invoices/bills that are not cancelled (`move` is one of them). */
-/**
- * Cancel a sale or purchase order, also once confirmed (FLOW-017): its open transfers and draft invoices or bills are
- * cancelled with it. Delivered or received goods must be returned, and posted invoices or bills credited, first.
- */
-export function cancelOrder(db, model, order) {
-  if (order.state === 'cancel') return db;
+/** What Cancel closes with an order: its transfers not done yet and its draft invoices and credit notes, or bills. */
+export function openOrderDocuments(db, model, order) {
   const field = model === 'sale.order' ? 'sale_id' : 'purchase_id';
-  // Service delivery is historical work, not physical stock to return; posted service invoices still need credits.
+  const types = model === 'sale.order' ? ['out_invoice', 'out_refund'] : ['in_invoice'];
+  return {
+    pickings: search(db, 'stock.picking').filter((p) => p[field] === order.id && ['draft', 'waiting', 'ready'].includes(p.state)),
+    invoices: search(db, 'account.move').filter((m) => m.state === 'draft' && types.includes(m.move_type) && (m.company_id ?? 1) === (order.company_id ?? 1)
+      && (m[field] === order.id || (!m[field] && m.partner_id === order.partner_id && (m.origin || m.invoice_origin) === order.name))),
+  };
+}
+
+/** Odoo purchase: received goods must be returned, and posted bills refunded, before a purchase order is cancelled. */
+function purchaseCancelError(db, order) {
   if ((order.order_line ?? []).some((l) => Number(l.qty_delivered) > 0 && read(db, 'product', l.product_id)?.type !== 'service')) {
-    throw new Error(model === 'sale.order' ? 'Return the delivered goods before cancelling the order' : 'Return the received goods before cancelling the order');
+    return 'Return the received goods before cancelling the order';
   }
-  const type = model === 'sale.order' ? 'out_invoice' : 'in_invoice';
-  const moves = search(db, 'account.move').filter((m) => m.move_type === type
-    && (m.company_id ?? 1) === (order.company_id ?? 1) && m.state !== 'cancel'
-    && (m[field] === order.id || (!m[field] && m.partner_id === order.partner_id && (m.origin || m.invoice_origin) === order.name)));
-  const refunds = search(db, 'account.move').filter((m) => m.state === 'posted' && m.move_type === (type === 'out_invoice' ? 'out_refund' : 'in_refund'));
+  const moves = search(db, 'account.move').filter((m) => m.move_type === 'in_invoice' && m.state === 'posted' && (m.company_id ?? 1) === (order.company_id ?? 1)
+    && (m.purchase_id === order.id || (!m.purchase_id && m.partner_id === order.partner_id && (m.origin || m.invoice_origin) === order.name)));
+  const refunds = search(db, 'account.move').filter((m) => m.state === 'posted' && m.move_type === 'in_refund');
   const totalOf = (m) => amounts(m.invoice_line_ids ?? []).total;
-  const uncredited = moves.filter((m) => m.state === 'posted').some((m) => {
+  const uncredited = moves.some((m) => {
     const credits = refunds.filter((n) => (n.reversed_entry_id ? n.reversed_entry_id === m.id : n.invoice_origin === m.name)
       && n.partner_id === m.partner_id && (n.company_id ?? 1) === (m.company_id ?? 1) && (n.currency_id ?? null) === (m.currency_id ?? null));
     return totalOf(m) - credits.reduce((sum, n) => sum + totalOf(n), 0) > 0.005;
   });
-  if (uncredited) throw new Error(model === 'sale.order' ? 'Issue a credit note for the posted invoices before cancelling the order' : 'Issue a refund for the posted bills before cancelling the order');
-  const open = search(db, 'stock.picking').filter((p) => p[field] === order.id && ['draft', 'waiting', 'ready'].includes(p.state));
-  let next = open.reduce((acc, p) => write(acc, 'stock.picking', p.id, { state: 'cancel' }), db);
-  next = moves.filter((m) => m.state === 'draft').reduce((acc, m) => write(acc, 'account.move', m.id, { state: 'cancel' }), next);
+  return uncredited ? 'Issue a refund for the posted bills before cancelling the order' : null;
+}
+
+/**
+ * Cancel a sale or purchase order, also once confirmed: its open transfers and draft invoices or bills are cancelled with
+ * it. A sales order keeps its done deliveries and posted invoices, as Odoo does (replaces FLOW-017's refusal).
+ */
+export function cancelOrder(db, model, order) {
+  if (order.state === 'cancel') return db;
+  const refused = model === 'purchase.order' ? purchaseCancelError(db, order) : null;
+  if (refused) throw new Error(refused);
+  const { pickings, invoices } = openOrderDocuments(db, model, order);
+  let next = pickings.reduce((acc, p) => write(acc, 'stock.picking', p.id, { state: 'cancel' }), db);
+  next = invoices.reduce((acc, m) => write(acc, 'account.move', m.id, { state: 'cancel' }), next);
   if (model === 'sale.order' && ['sale', 'done'].includes(order.state)) next = restoreOrderCodes(next, order);
   return write(next, model, order.id, { state: 'cancel' });
 }
 
+/** Recompute an order's invoiced quantities from its invoices/bills that are not cancelled (`move` is one of them). */
 export function syncInvoicedQty(db, move) {
   const sale = Boolean(move.sale_id);
   const model = sale ? 'sale.order' : 'purchase.order';
