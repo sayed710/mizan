@@ -58,7 +58,6 @@ function makeSaleJournal(db, companyId, code = `SAL${companyId}`) {
     type: 'sale',
     company_id: companyId,
     default_account_id: income.id,
-    default_for_invoices: true,
     invoice_sequence_prefix: `INV${companyId}/`,
     invoice_sequence_next_number: 1,
   });
