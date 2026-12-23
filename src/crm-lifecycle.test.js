@@ -129,6 +129,27 @@ test('turning Is Won on or off on a stage updates the leads in it', () => {
   assert.equal(lead(applyDiff(on, diffDb(on, off)), id).probability, lead(off, id).probability);
 });
 
+test('a stage switched to won or back also covers leads another user added meanwhile', () => {
+  const { db, id, open } = fixture({ probability: 35 });
+  const placed = write(db, 'crm.lead', id, { stage_id: open });
+  const diff = diffDb(placed, write(placed, 'crm.stage', open, { is_won: true }));
+  const other = create(placed, 'crm.lead', { name: 'Meanwhile', stage_id: open, probability: 20 });
+  const won = applyDiff(other.db, diff);
+  assert.deepEqual([id, other.id].map((l) => [lead(won, l).probability, lead(won, l).date_closed]), [[100, today()], [100, today()]]);
+  // And back: the lead won by someone else in the meantime is open again.
+  const back = diffDb(won, write(won, 'crm.stage', open, { is_won: false }));
+  const late = create(won, 'crm.lead', { name: 'Late', stage_id: open });
+  const reopened = applyDiff(late.db, back);
+  assert.ok(lead(reopened, late.id).probability < 100);
+  assert.equal(lead(reopened, late.id).date_closed, null);
+});
+
+test('marking lost sets the probability to 0 whatever the same change says', () => {
+  const { db, id } = fixture({ probability: 35 });
+  const lost = write(db, 'crm.lead', id, { active: false, lost_reason_id: 1, probability: 60 });
+  assert.deepEqual([lead(lost, id).probability, lead(lost, id).automated_probability], [0, 0]);
+});
+
 test('a new lead belongs to its creator, API leads to nobody, and assignment is dated', () => {
   const { db, id } = fixture();
   assert.equal(lead(db, id).user, 'Admin');

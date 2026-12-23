@@ -57,9 +57,9 @@ export function finalizeLead(db, clean, before) {
     const leftWon = moved && !won && inWonStage(db, before) && Number(before.probability) === 100;
     const losing = !active && !won && Boolean(lead().lost_reason_id) && (before.active !== false || leftWon);
     if (restored) Object.assign(next, { lost_reason_id: null, lost_feedback: '' });
-    if (lead().probability === before.probability) {
-      if (losing) Object.assign(next, both(0));
-      else if (restored) Object.assign(next, both(won ? 100 : openProbability(db, lead())));
+    if (losing) Object.assign(next, both(0));
+    else if (lead().probability === before.probability) {
+      if (restored) Object.assign(next, both(won ? 100 : openProbability(db, lead())));
       else if (leftWon) Object.assign(next, both(openProbability(db, lead())));
     }
   }
@@ -101,18 +101,21 @@ export function guardLead(db, before, lead) {
   return null;
 }
 
-/** Turning "Is Won" on or off on a stage re-decides the leads standing in it. */
-export function applyStageWon(db, stage, before) {
-  if (!before || Boolean(before.is_won) === Boolean(stage.is_won)) return db;
+/** What turning "Is Won" on or off on a stage changes on the leads standing in it, by lead id. */
+export function stageWonChanges(db, stage, before) {
   const updates = new Map();
+  if (!before || Boolean(before.is_won) === Boolean(stage.is_won)) return updates;
   // ponytail: the history is rescanned per lead leaving won; batch the scorer if a stage ever holds thousands.
   for (const lead of db.records['crm.lead'] ?? []) {
     if (lead.stage_id !== stage.id || lead.active === false) continue;
-    if (stage.is_won) updates.set(lead.id, { ...both(100), date_closed: lead.date_closed || today() });
-    else if (Number(lead.probability) === 100) updates.set(lead.id, { ...both(openProbability(db, lead)), date_closed: null });
+    const isFull = Number(lead.probability) === 100;
+    if (stage.is_won && !(isFull && lead.date_closed)) updates.set(lead.id, { ...both(100), date_closed: lead.date_closed || today() });
+    else if (!stage.is_won && isFull) updates.set(lead.id, { ...both(openProbability(db, lead)), date_closed: null });
   }
-  return writeMany(db, 'crm.lead', updates);
+  return updates;
 }
+
+export const applyStageWon = (db, stage, before) => writeMany(db, 'crm.lead', stageWonChanges(db, stage, before));
 
 export const proratedRevenue = (db, lead) => roundCurrency(
   (Number(lead.expected_revenue) || 0) * (Number(lead.probability) || 0) / 100,
