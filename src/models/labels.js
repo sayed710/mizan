@@ -1,7 +1,8 @@
 // Product, lot, location and transfer label preparation (Odoo 20 label layout rules).
 import { read } from '../orm.js';
 import { findCompanyCurrencyRecord, formatCurrency, roundCurrency } from '../money.js';
-import { currentCompany } from './company.js';
+import { allocationReport } from './allocation.js';
+import { addressLines, currentCompany } from './company.js';
 import { locationCompleteName } from './location-fields.js';
 import { priceFor } from './pricelist.js';
 import { stockUomId } from './uom.js';
@@ -304,3 +305,37 @@ export const printLabelsListAction = (model) => ({
   requiresSelection: true,
   run: (db, ids) => ({ db, go: `#/labels/${model}?ids=${ids.join(',')}` }),
 });
+
+/** Allocation labels for one or more source transfers: one per allocated unit, rounded up. */
+export function allocationLabels(db, pickingIds, { outPickingId = null } = {}) {
+  const ids = Array.isArray(pickingIds) ? pickingIds : (pickingIds != null ? [pickingIds] : []);
+  const report = allocationReport(db, ids);
+  if (report.reason) return [];
+  const outId = outPickingId ? Number(outPickingId) : null;
+  const out = [];
+  for (const entry of report.products) {
+    const productDisplay = entry.product?.default_code ? `[${entry.product.default_code}] ${entry.product.name}` : (entry.product?.name ?? '');
+    for (const need of entry.needs) {
+      if (need.assigned <= EPS) continue;
+      if (outId && need.picking.id !== outId) continue;
+      const copies = Math.ceil(need.assigned - EPS);
+      if (copies <= 0) continue;
+      const partner = need.partner ?? null;
+      out.push({
+        productId: entry.product.id,
+        product: entry.product?.name ?? '',
+        productDisplay,
+        reference: entry.product?.default_code ?? '',
+        barcode: entry.product?.barcode ?? '',
+        pickingId: need.picking.id,
+        pickingName: need.picking.name ?? '',
+        sourceDocument: need.origin || need.picking.name || '',
+        partnerName: partner?.name ?? '',
+        partner,
+        address: partner ? addressLines(partner, 'Tax ID') : [],
+        copies,
+      });
+    }
+  }
+  return out;
+}

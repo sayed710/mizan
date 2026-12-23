@@ -19,6 +19,7 @@ import { moveQuantStock } from './quant.js';
 import { creditWarning } from './finance.js';
 import { reversesFlow, rootPickingType } from './return-chain.js';
 import { arrivedWith, isShort, PICKING_DISPLAY_STATES, pickingDisplayState, reserveArrivals, reservePicking, returnableQty, returnPicking, validatePicking, withHoldsInDemand, withPolicyState } from './picking.js';
+import { reserveAllocated } from './allocation.js';
 import { effectivePickingType, externalLocationId } from './stock-location.js';
 import { isLocationDescendantOrSelf, lineDestination } from './putaway.js';
 import { canValidatePicking, createChecks } from './qualityplus.js';
@@ -755,6 +756,7 @@ export const salesModels = {
           procurement_route: { type: 'selection', label: 'Route', hidden: true, options: [['stock', 'From Stock'], ['mto_buy', 'Buy on Order'], ['mto_make', 'Manufacture on Order'], ['mto_resupply', 'Resupply on Order'], ['dropship', 'Dropship']] },
           so_line: { type: 'integer', label: 'Order Line', hidden: true },
           po_line: { type: 'integer', label: 'Order Line', hidden: true },
+          allocated_from: { type: 'integer', label: 'Allocated From', hidden: true, copy: false },
         },
         onchange: keepShownQuantities,
         newLine: () => ({ product_id: null, qty: 1, quantity: null, unit_id: null, lot_name: '', location_dest_id: null }),
@@ -909,7 +911,10 @@ export const salesModels = {
                 }
               }
               // A routed step does this itself, after its next step took the goods.
-              if (!r.warehouse_route && r.picking_type === 'incoming') next = reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, out.done));
+              if (!r.warehouse_route) {
+                next = reserveAllocated(next, read(next, 'stock.picking', r.id), out.done).db;
+                if (r.picking_type === 'incoming') next = reserveArrivals(next, r.company_id ?? 1, arrivedWith(r, out.done));
+              }
               return { db: reconcileSaleInterim(next, r.sale_id) };
             } finally { setActiveCompany(previousCompany); }
           },

@@ -5,6 +5,7 @@ import { models } from '../registry.js';
 import { effectivePickingType, resolvePickingTypeId } from './stock-location.js';
 import { countryIdFor } from './country.js';
 import { lineDestination } from './putaway.js';
+import { hasAllocationButton } from './allocation.js';
 
 const doneQty = (l) => (l.quantity == null || l.quantity === '' ? Number(l.qty) || 0 : Number(l.quantity) || 0);
 export const pickingTypeOf = (db, p) => p?.picking_type_id ?? resolvePickingTypeId(db, p);
@@ -379,6 +380,18 @@ export const batchModels = {
           run: (db, r) => ({ db: write(db, 'stock.picking.batch', r.id, { state: 'cancel' }) }),
         },
         { label: 'Print', when: (r) => (r.picking_lines ?? []).length > 0, run: (db, r) => ({ db, go: `#/print/stock.picking.batch/${r.id}` }) },
+        {
+          label: 'Allocation',
+          when: (r, db) => {
+            if (!r?.id || r.state === 'cancel') return false;
+            const pickings = (r.picking_lines ?? []).map((l) => read(db, 'stock.picking', l.picking_id)).filter((p) => p && p.state !== 'cancel');
+            return pickings.length > 0 && hasAllocationButton(db, pickings);
+          },
+          run: (db, r) => {
+            const ids = (r.picking_lines ?? []).map((l) => read(db, 'stock.picking', l.picking_id)).filter((p) => p && p.state !== 'cancel').map((p) => p.id);
+            return { db, go: `#/inventory/allocation?ids=${ids.join(',')}` };
+          },
+        },
       ],
       smart: [{ label: 'Transfers', model: 'stock.picking', field: 'id', ids: (db, r) => (r?.picking_lines ?? []).map((l) => l.picking_id).filter(Boolean), target: 'inventory/transfers' }],
       title: 'name',
