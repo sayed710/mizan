@@ -115,3 +115,11 @@ test('W5: discount, reward and shipping lines do not make an order To Invoice by
     assert.equal(statusOf(invoiced, order.id), 'invoiced');
   }
 });
+
+test('M7: an ordered-quantity line delivered beyond its order is an upselling opportunity', () => {
+  const order = confirmed(seed(), [{ ...lamp, qty: 3 }]);
+  let db = press(order.db, 'sale.order', order.id, 'Create Invoice');
+  db = deliver(db, order.id, 5);
+  assert.equal(statusOf(db, order.id), 'upselling');
+  assert.ok(models['sale.order'].fields.invoice_status.options.some(([v]) => v === 'upselling'));
+});

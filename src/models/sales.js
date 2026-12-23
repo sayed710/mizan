@@ -306,14 +306,19 @@ const billsOnlyWithOthers = (db, l) => Boolean(l.is_reward || l.is_delivery
 /** Odoo sale.order.line _compute_invoice_status. */
 const lineInvoiceStatus = (db, order, line) => {
   if (Math.abs(qtyToInvoice(db, line, order)) > 1e-9) return 'to_invoice';
-  return (Number(line.qty_invoiced) || 0) >= (Number(line.qty) || 0) - 1e-9 ? 'invoiced' : 'no';
+  const qty = Number(line.qty) || 0;
+  // Invoiced on the ordered quantity but delivered beyond it: there is more to sell.
+  const policy = line.product_id ? read(db, 'product', line.product_id)?.invoice_policy : null;
+  if (policy && policy !== 'delivery' && qty >= 0 && (Number(line.qty_delivered) || 0) > qty + 1e-9) return 'upselling';
+  return (Number(line.qty_invoiced) || 0) >= qty - 1e-9 ? 'invoiced' : 'no';
 };
 const saleInvoiceStatus = (r, db) => {
   if (r.state !== 'sale' || !r.order_line?.length) return 'no';
   const lines = r.order_line.filter((l) => !l.is_downpayment && !l.display_type).map((l) => ({ line: l, status: lineInvoiceStatus(db, r, l) }));
   const due = lines.filter((l) => l.status === 'to_invoice');
   if (due.length) return lines.some((l) => l.status === 'no') && due.every((l) => billsOnlyWithOthers(db, l.line)) ? 'no' : 'to_invoice';
-  return lines.length && lines.every((l) => l.status === 'invoiced') ? 'invoiced' : 'no';
+  if (!lines.length || !lines.every((l) => ['invoiced', 'upselling'].includes(l.status))) return 'no';
+  return lines.every((l) => l.status === 'invoiced') ? 'invoiced' : 'upselling';
 };
 const INVOICE_STATUS = [['no', 'Nothing to Invoice'], ['to_invoice', 'To Invoice'], ['invoiced', 'Fully Invoiced']];
 
@@ -985,7 +990,7 @@ export const salesModels = {
       // Odoo sale.order expected_date: the earliest (or, shipping all at once, the latest) line date by lead time.
       expected_date: { type: 'date', label: 'Expected Date', readonly: true, compute: (r, db) => orderExpectedDate(db, r), help: 'Delivery date you can promise to the customer, computed from the minimum lead time of the order lines.' },
       note: { type: 'text', label: 'Terms and Conditions' },
-      invoice_status: { type: 'selection', label: 'Invoice Status', options: INVOICE_STATUS, compute: saleInvoiceStatus },
+      invoice_status: { type: 'selection', label: 'Invoice Status', options: [...INVOICE_STATUS, ['upselling', 'Upselling Opportunity']], compute: saleInvoiceStatus },
       validity_date: { type: 'date', label: 'Expiration' },
       user: { type: 'char', label: 'Salesperson' },
       source: { type: 'selection', label: 'Source', readonly: true, options: [['backend', 'Backend'], ['website', 'Website'], ['marketplace', 'Marketplace']] },
