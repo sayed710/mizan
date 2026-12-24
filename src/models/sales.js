@@ -174,37 +174,50 @@ export function overReturnError(db, picking) {
   return over ? `Returning ${over[1]} ${name(over[0])} is more than ${original?.name ?? 'the original transfer'} has left to return (${left.get(over[0]) ?? 0})` : null;
 }
 
-/** Recompute an order's invoiced quantities from its invoices/bills that are not cancelled (`move` is one of them). */
-/**
- * Cancel a sale or purchase order, also once confirmed (FLOW-017): its open transfers and draft invoices or bills are
- * cancelled with it. Delivered or received goods must be returned, and posted invoices or bills credited, first.
- */
-export function cancelOrder(db, model, order) {
-  if (order.state === 'cancel') return db;
+/** What Cancel closes with an order: its transfers not done yet and its draft invoices and credit notes, or bills. */
+export function openOrderDocuments(db, model, order) {
   const field = model === 'sale.order' ? 'sale_id' : 'purchase_id';
-  // Service delivery is historical work, not physical stock to return; posted service invoices still need credits.
+  const types = model === 'sale.order' ? ['out_invoice', 'out_refund'] : ['in_invoice'];
+  return {
+    pickings: search(db, 'stock.picking').filter((p) => p[field] === order.id && ['draft', 'waiting', 'ready'].includes(p.state)),
+    invoices: search(db, 'account.move').filter((m) => m.state === 'draft' && types.includes(m.move_type) && (m.company_id ?? 1) === (order.company_id ?? 1)
+      && (m[field] === order.id || (!m[field] && m.partner_id === order.partner_id && (m.origin || m.invoice_origin) === order.name))),
+  };
+}
+
+/** Odoo purchase: received goods must be returned, and posted bills refunded, before a purchase order is cancelled. */
+function purchaseCancelError(db, order) {
   if ((order.order_line ?? []).some((l) => Number(l.qty_delivered) > 0 && read(db, 'product', l.product_id)?.type !== 'service')) {
-    throw new Error(model === 'sale.order' ? 'Return the delivered goods before cancelling the order' : 'Return the received goods before cancelling the order');
+    return 'Return the received goods before cancelling the order';
   }
-  const type = model === 'sale.order' ? 'out_invoice' : 'in_invoice';
-  const moves = search(db, 'account.move').filter((m) => m.move_type === type
-    && (m.company_id ?? 1) === (order.company_id ?? 1) && m.state !== 'cancel'
-    && (m[field] === order.id || (!m[field] && m.partner_id === order.partner_id && (m.origin || m.invoice_origin) === order.name)));
-  const refunds = search(db, 'account.move').filter((m) => m.state === 'posted' && m.move_type === (type === 'out_invoice' ? 'out_refund' : 'in_refund'));
+  const moves = search(db, 'account.move').filter((m) => m.move_type === 'in_invoice' && m.state === 'posted' && (m.company_id ?? 1) === (order.company_id ?? 1)
+    && (m.purchase_id === order.id || (!m.purchase_id && m.partner_id === order.partner_id && (m.origin || m.invoice_origin) === order.name)));
+  const refunds = search(db, 'account.move').filter((m) => m.state === 'posted' && m.move_type === 'in_refund');
   const totalOf = (m) => amounts(m.invoice_line_ids ?? []).total;
-  const uncredited = moves.filter((m) => m.state === 'posted').some((m) => {
+  const uncredited = moves.some((m) => {
     const credits = refunds.filter((n) => (n.reversed_entry_id ? n.reversed_entry_id === m.id : n.invoice_origin === m.name)
       && n.partner_id === m.partner_id && (n.company_id ?? 1) === (m.company_id ?? 1) && (n.currency_id ?? null) === (m.currency_id ?? null));
     return totalOf(m) - credits.reduce((sum, n) => sum + totalOf(n), 0) > 0.005;
   });
-  if (uncredited) throw new Error(model === 'sale.order' ? 'Issue a credit note for the posted invoices before cancelling the order' : 'Issue a refund for the posted bills before cancelling the order');
-  const open = search(db, 'stock.picking').filter((p) => p[field] === order.id && ['draft', 'waiting', 'ready'].includes(p.state));
-  let next = open.reduce((acc, p) => write(acc, 'stock.picking', p.id, { state: 'cancel' }), db);
-  next = moves.filter((m) => m.state === 'draft').reduce((acc, m) => write(acc, 'account.move', m.id, { state: 'cancel' }), next);
+  return uncredited ? 'Issue a refund for the posted bills before cancelling the order' : null;
+}
+
+/**
+ * Cancel a sale or purchase order, also once confirmed: its open transfers and draft invoices or bills are cancelled with
+ * it. A sales order keeps its done deliveries and posted invoices, as Odoo does (replaces FLOW-017's refusal).
+ */
+export function cancelOrder(db, model, order) {
+  if (order.state === 'cancel') return db;
+  const refused = model === 'purchase.order' ? purchaseCancelError(db, order) : null;
+  if (refused) throw new Error(refused);
+  const { pickings, invoices } = openOrderDocuments(db, model, order);
+  let next = pickings.reduce((acc, p) => write(acc, 'stock.picking', p.id, { state: 'cancel' }), db);
+  next = invoices.reduce((acc, m) => write(acc, 'account.move', m.id, { state: 'cancel' }), next);
   if (model === 'sale.order' && ['sale', 'done'].includes(order.state)) next = restoreOrderCodes(next, order);
   return write(next, model, order.id, { state: 'cancel' });
 }
 
+/** Recompute an order's invoiced quantities from its invoices/bills that are not cancelled (`move` is one of them). */
 export function syncInvoicedQty(db, move) {
   const sale = Boolean(move.sale_id);
   const model = sale ? 'sale.order' : 'purchase.order';
@@ -1229,18 +1242,27 @@ export const salesModels = {
         {
           label: 'Confirm',
           primary: true,
+          server: '/api/op/sale.confirm',
           when: (r) => ['draft', 'sent'].includes(r.state),
           // Routes first (MTO buy/make, dropship), then a delivery for what ships from our stock.
           run: (db, r) => {
             const comboErr = comboOrderError(db, r);
             if (comboErr) throw new Error(comboErr);
-            const { lines, missing, delays } = supplyLines(db, r);
-            const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: lines, date_confirmed: today() });
+            // An order confirmed again (Set to Quotation) supplies and ships only what it has not delivered yet.
+            const pending = (r.order_line ?? []).map((l) => {
+              const done = Number(l.qty_delivered) || 0;
+              if (!done || read(db, 'product', l.product_id)?.type !== 'goods') return l;
+              const left = Math.round(((Number(l.qty) || 0) - done) * 1e6) / 1e6;
+              return left > 0 ? { ...l, qty: left } : { ...l, product_id: null };
+            });
+            const { lines, missing, delays } = supplyLines(db, { ...r, order_line: pending });
+            const routed = (r.order_line ?? []).map((l, i) => (lines[i].procurement_route ? { ...l, procurement_route: lines[i].procurement_route } : l));
+            const confirmed = write(incrementPartnerRank(consumeOrderCodes(db, r), r.partner_id, 'customer_rank'), 'sale.order', r.id, { state: 'sale', order_line: routed, date_confirmed: today() });
             const order = read(confirmed, 'sale.order', r.id);
             // Odoo sale_stock _prepare_procurement_values: each line is due on the promised date or by its lead time,
             // planned the Security Lead Time earlier; what is bought, made or resupplied for it is planned for that day too.
             const { lineDates } = saleProcurementDates(confirmed, order, today());
-            const { db: procured, stockLines } = procure(confirmed, order, { missing, lineDates, delays });
+            const { db: procured, stockLines } = procure(confirmed, { ...order, order_line: lines }, { missing, lineDates, delays });
             // The delivery is dated by the lines it ships (Odoo: the picking's scheduled date from its moves); a line due
             // on another day than the transfer keeps its own date.
             const scheduled = transferDate(order, stockLines.map((l) => lineDates[l.order_line_index]));
@@ -1251,13 +1273,13 @@ export const salesModels = {
             return { db: createPicking(procured, { type: 'outgoing', partner_id: r.partner_shipping_id ?? r.partner_id, origin: r.name, lines: dated, link: { sale_id: r.id }, carrier_id: r.carrier_id ?? null, scheduled_date: scheduled ?? r.commitment_date }) };
           },
         },
-        { label: 'Create Invoice', primary: true, unavailable: 'Nothing left to invoice: Create Invoice is not available for this record in its current state', when: (r, db) => r.state === 'sale' && (r.invoice_status ?? saleInvoiceStatus(r, db)) === 'to_invoice',
+        { label: 'Create Invoice', primary: true, server: '/api/op/sale.invoice', unavailable: 'Nothing left to invoice: Create Invoice is not available for this record in its current state', when: (r, db) => r.state === 'sale' && (r.invoice_status ?? saleInvoiceStatus(r, db)) === 'to_invoice',
           wizard: () => ({ title: 'Create Invoice', fields: [
             { name: 'method', type: 'selection', label: 'Invoicing Method', required: true, default: 'regular', options: [['regular', 'Regular Invoice'], ['percentage', 'Down Payment (Percentage)'], ['fixed', 'Down Payment (Fixed Amount)']] },
             { name: 'amount', type: 'float', label: 'Amount', default: 0 },
           ] }),
           run: (db, r, options = {}) => invoiceFrom(db, r, 'out_invoice', 'sale_id', options) },
-        { label: 'Down Payment', when: (r, db) => r.state === 'sale' && (r.invoice_status ?? saleInvoiceStatus(r, db)) === 'no' && r.order_line?.some((l) => (Number(l.qty_invoiced) || 0) < (Number(l.qty) || 0)),
+        { label: 'Down Payment', server: '/api/op/sale.downpayment', when: (r, db) => r.state === 'sale' && (r.invoice_status ?? saleInvoiceStatus(r, db)) === 'no' && r.order_line?.some((l) => (Number(l.qty_invoiced) || 0) < (Number(l.qty) || 0)),
           wizard: () => ({ title: 'Down Payment', fields: [
             { name: 'method', type: 'selection', label: 'Invoicing Method', required: true, default: 'percentage', options: [['percentage', 'Down Payment (Percentage)'], ['fixed', 'Down Payment (Fixed Amount)']] },
             { name: 'amount', type: 'float', label: 'Amount', default: 0 },
@@ -1266,7 +1288,7 @@ export const salesModels = {
             if (!['percentage', 'fixed'].includes(options?.method)) throw new Error('Choose a valid invoicing method');
             return invoiceFrom(db, r, 'out_invoice', 'sale_id', options);
           } },
-        { label: 'Cancel', when: (r) => r.state !== 'cancel', run: (db, r) => ({ db: cancelOrder(db, 'sale.order', r) }) },
+        { label: 'Cancel', server: '/api/op/sale.cancel', when: (r) => r.state !== 'cancel', run: (db, r) => ({ db: cancelOrder(db, 'sale.order', r) }) },
       ],
       smart: [
         { label: 'Delivery', model: 'stock.picking', field: 'sale_id', target: 'inventory/transfers' },

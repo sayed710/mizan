@@ -98,7 +98,9 @@ export function withLocks(models) {
         const fields = editableFields(model, before, db).filter((f) => !maintained.includes(f) && !unlocked.includes(f)
           && !(name === 'account.move' && f === 'line_ids' && (ctx?.verifiedBankRewrite || isInvoiceReset))
           && !(name === 'stock.picking' && f === 'move_ids' && isDoneCorrection(db, before, r, ctx))
-          && !(isAgreementUnlink && f === 'requisition_id'));
+          && !(isAgreementUnlink && f === 'requisition_id')
+          // Set to Quotation clears a cancelled order's signature (sale-order-control.js checks that it is cleared).
+          && !(name === 'sale.order' && f === 'signature' && before.state === 'cancel' && r.state === 'draft'));
         // A vendor bill added to an unlocked confirmed order appends its lines (purchase-bill-link.js): the approved ones
         // before them still may not change.
         const proposed = name === 'purchase.order' && linesAddedByBill(db, before, r) ? { ...r, order_line: r.order_line.slice(0, before.order_line?.length ?? 0) } : r;

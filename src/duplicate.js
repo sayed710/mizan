@@ -3,6 +3,7 @@ import { fieldReadonly } from './field-metadata.js';
 import { parentPropertyDefinitions, prunePropertyValues } from './properties.js';
 import { moveDate, recordLockDate } from './models/finance.js';
 import { addDays, today } from './models/common.js';
+import { taxSnapshotField } from './models/purchase-order-control.js';
 import { accountCode, accountCompanyIds, activeDbCompanyId, codeForUniqueness, explicitAccountCode, hasNonEmptyCodeMap, rootCompanyId } from './models/account-company.js';
 
 const ACCOUNT_CODE_NUMBER_REGEX = /^(.*?)(\d*)(\D*?)$/;
@@ -43,6 +44,11 @@ function searchNewAccountCode(db, startCode, companyId, cache = new Set([startCo
 
 // Readonly fields are left to the model defaults unless the field is marked `copy: true` (it defines what the record is).
 const editable = (fields, vals, target) => Object.fromEntries(Object.entries(vals).filter(([k]) => fields[k]?.copy !== false && (!fieldReadonly(fields[k], target) || fields[k]?.copy)));
+/** A copied order line keeps the taxes stored on it, which are read-only: without them its totals, or its tax check, would differ. */
+const copyLine = (model, fields, line) => ({
+  ...editable(fields, line, line),
+  ...(['sale.order', 'purchase.order'].includes(model) ? Object.fromEntries(Object.entries(line).filter(([k]) => taxSnapshotField(k))) : {}),
+});
 const generated = { 'mrp.production': ['workorders', 'move_raw'], 'maintenance.request': ['stage', 'stage_id', 'kanban_state', 'close_date'] };
 
 /** Values for a copy of `rec`: readonly and workflow fields are left out so the model defaults apply, as on a new record. */
@@ -56,7 +62,7 @@ export function duplicateValues(model, rec, db = null) {
     .filter(([k]) => k !== def.form?.statusbar && !excluded.has(k))
     .map(([k, v]) => {
       if (def.fields[k]?.type === 'one2many' && Array.isArray(v)) {
-        return [k, v.map((line) => editable(def.fields[k].fields ?? {}, line, line))];
+        return [k, v.map((line) => copyLine(model, def.fields[k].fields ?? {}, line))];
       }
       if (def.fields[k]?.type === 'properties' && v && typeof v === 'object') {
         const cloned = structuredClone(v);

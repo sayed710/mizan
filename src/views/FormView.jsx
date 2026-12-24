@@ -629,7 +629,17 @@ export function FormView({ leaf, id, base, params }) {
     // Buttons that need input open an in-app dialog; the button runs with what was entered.
     if (!b.prompt) {
       const spec = b.wizard?.(getDb(), current, { defaults: leaf?.defaults ?? {} });
-      if (spec) { setWizard({ b, spec, error: null }); return; }
+      if (spec) {
+        // A step the server runs as an operation sends it what the dialog asked for.
+        const { endpoint, live } = sendTarget(b);
+        setWizard({ b, spec, error: null, ...(live && endpoint.startsWith('/api/op/') ? { live: (values) => {
+          const savedId = save();
+          if (savedId == null) return;
+          serverAction(endpoint, { model, id: savedId, ...values })
+            .then((res) => { setError(null); if (res?.message) alert(t(res.message)); if (res?.go) location.hash = res.go; }, (e) => fail(e));
+        } } : {}) });
+        return;
+      }
     }
     // Without the integration the button only records the send: say so, ask first and leave a trace.
     const { endpoint, live, channel } = sendTarget(b);
