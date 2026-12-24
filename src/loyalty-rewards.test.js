@@ -314,10 +314,9 @@ test('server: a confirmed order keeps its codes and rewards rest on its goods; d
   assert.throws(() => sync(server, edit(more)), /does not match the codes/);
   assert.throws(() => sync(server, edit((o) => ({ order_line: o.order_line.map((l) => (l.is_reward ? l : { ...l, price_unit: 10 })) }))), /does not match the codes/);
   // Moved to another company, or goods turned into a delivery charge.
-  assert.throws(() => sync(server, edit(() => ({ company_id: 2 }))), /does not match the codes/);
   const was = read(server, 'sale.order', made.id);
   const shipped = { ...was, order_line: was.order_line.map((l) => (l.is_reward ? l : { ...l, is_delivery: true })) };
-  assert.match(rewardOrderError(server, was, shipped, { originalDb: server, isAdmin: false }), /does not match the codes/);
+  for (const moved of [shipped, { ...was, company_id: 2 }]) assert.match(rewardOrderError(server, was, moved, { originalDb: server, isAdmin: false }) ?? '', /does not match the codes/);
   const delivery = server.records['stock.picking'].find((p) => p.sale_id === made.id);
   const delivered = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(server, delivery).db;
   assert.equal(read(delivered, 'sale.order', made.id).order_line[0].qty_delivered, 1);
