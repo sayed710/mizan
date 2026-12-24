@@ -274,9 +274,8 @@ test('account.invoice.report splits lines, converts FX, negates credit notes, ex
   // Group by product category and average price aggregation
   const byCategory = groupRecords(cleanDb, 'account.invoice.report', postedInvoices, 'product_categ_id');
   assert.equal(byCategory.length, 2);
-  // Hardware has Laptop inv (+500 avg) & Laptop cn (+500 avg); Services has Consulting (100) & FX Consulting (100)
-  // Together average of all 4 rows = (500 + 100 + 100 + 500) / 4 = 300
-  assert.equal(aggregate(postedInvoices, 'price_average', 'account.invoice.report'), 300);
+  // As Odoo, the group average is untaxed total / quantity (credit note negative): 1000 / (2 - 1 + 3 + 2).
+  assert.equal(aggregate(postedInvoices, 'price_average', 'account.invoice.report'), 1000 / 6);
 });
 
 function mountDom(hash) {

@@ -42,7 +42,8 @@ import { cashRoundingApplies, cashRoundingError, configuredAccount, invoiceCashR
 import { inventoryClosingMoveError, stockClosingAccountError } from './inventory-closing-guard.js';
 import { accountDefaultTaxIds, accountTax, cashBasisTransitionAccount, cashBasisGroups, postedCashBasis, computeLineTaxes, entryTaxRepartitionSide, expandTaxIdsWithGroup, fiscalPositionFor, isLegacyCashBasisRelease, isSectionOrNote, lineTaxIds, mapAccount, productTax, replaceTaxSnapshot, resolveLineTaxes, sameTaxIds, taxBaseTags, taxLabel, taxRepartitionSplits, taxRowsFactor, taxSnapshot, validateTaxCompany } from './taxes.js';
 import { discountTaxComputation, dueDate, earlyDiscount, mixedDiscountFactor } from './terms.js';
-import { downPaymentOvercommitted, refreshAdvanceDeductions, saleCustomerWarnings, syncInvoicedQty } from './sales.js';
+import { downPaymentOvercommitted, refreshAdvanceDeductions, syncInvoicedQty } from './sale-invoicing.js';
+import { saleCustomerWarnings } from './sales.js';
 import { availableDistribution, checkMandatoryPlans, defaultDistributionForLine, distributionOfLine, findAnalyticDistribution, normalizeDistribution, postAnalytic, removeAnalytic, syncDeferredAnalyticDistribution } from './analyticplus.js';
 import { billableLines, checkBillMatch, priceDifferenceLines, shouldBePaid } from './billcontrol.js';
 import { allocateCents, companyCurrencyRecord, documentCurrency, documentMoney, findCompanyCurrencyRecord, formatCurrency, isCurrencyZero, roundCurrency, round as round2 } from '../money.js';

@@ -198,7 +198,7 @@ test('a confirmed order re-checks combo lines whenever they change', () => {
 });
 
 test('a delivered combo parent becomes invoiceable with its components', async () => {
-  const { qtyToInvoice } = await import('./models/sales.js');
+  const { qtyToInvoice } = await import('./models/sale-invoicing.js');
   const setup = comboOrder();
   const db = structuredClone(setup.db);
   for (const id of setup.products) db.records.product.find((p) => p.id === id).invoice_policy = 'delivery';
