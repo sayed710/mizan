@@ -17,6 +17,7 @@ import { findCompanyCurrencyRecord, formatCurrency } from '../src/money.js';
 import { generateInvoicePdf, invoicePdfFingerprint } from './invoicePdf.js';
 import { buildReportTable } from './reportTables.js';
 import { renderReportPdf } from './reportPdf.js';
+import { orderEmail } from './saleMail.js';
 
 // A resent RFQ is written as sent again, as the Send RFQ button does, so its pending prices are retried (or the send
 // refused) before the mail is rendered (purchase-order-lines.js prepareWrite).
@@ -225,7 +226,7 @@ function storedInvoicePdfAttachment(rec, blobs = null) {
 /**
  * @returns {Promise<{status: number, body: object, db?: object}>}
  */
-export async function sendDocument(cfg, db, user, { model, id, send = null }, { blobs = null, writeOptions = null, readable = null, generatePdf = generateInvoicePdf, deliver = sendMail } = {}) {
+export async function sendDocument(cfg, db, user, { model, id, send = null }, { blobs = null, writeOptions = null, readable = null, generatePdf = generateInvoicePdf, deliver = sendMail, portalUrl = () => null } = {}) {
   const effectiveReadable = readable ?? (user && !user.isAdmin && user.apps?.length ? modelsForApps(user.apps) : null);
   const effectiveCompanies = writeOptions?.companies ?? (user?.companies ? new Set(user.companies) : null);
   const effectiveWriteOpts = writeOptions ?? {
@@ -547,8 +548,11 @@ export async function sendDocument(cfg, db, user, { model, id, send = null }, { 
   } catch (err) {
     return preSmtpTransitionError(err);
   }
-  const email = { to: partner.email, ...documentEmail(validated, model, read(validated, model, rec.id), company) };
-  await sendMail(cfg, email);
+  const stored = read(validated, model, rec.id);
+  const email = model === 'sale.order'
+    ? await orderEmail(validated, stored, { url: portalUrl(stored) })
+    : { to: partner.email, ...documentEmail(validated, model, stored, company) };
+  await deliver(cfg, email);
   return { status: 200, body: { ok: true }, db: validated };
 }
 

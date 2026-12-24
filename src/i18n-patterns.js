@@ -57,6 +57,7 @@ const patterns = {
   'Quotation declined by {1}: {2}': 'رفض {1} عرض السعر: {2}',
   'Confirmation SMS sent to {1}': 'أُرسلت رسالة التأكيد النصية إلى {1}',
   'Delivery confirmation {1}': 'تأكيد التسليم {1}',
+  'Order signed by {1}': 'وقّع {1} على الطلب',
   'Journal {1} belongs to another company': 'دفتر اليومية {1} يتبع شركة أخرى',
   '{1} does not belong to the company of this sales team': '{1} لا يتبع شركة فريق المبيعات هذا',
   // Purchase accrual entries (Odoo 20 account.accrued.orders.wizard)
