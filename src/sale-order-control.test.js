@@ -72,15 +72,34 @@ test('W4: hidden money fields of a confirmed order cannot be changed by a client
   assert.throws(() => sync(saved, forge(saved, 'sale.order', quoted.id, lines({ qty_invoiced: 0, sale_line_key: 'other' }))), /cannot change/);
 });
 
-test('W4: a cancel may take back only what confirming recorded on the codes', () => {
-  const sold = confirmedOrder();
-  const uses = [{ programId: 1, spent: 5, consumed_points: 5, earned: 2 }, { programId: 2, earn: true, earned: 10 }];
-  const db = forge(sold.db, 'sale.order', sold.id, { loyalty_uses: uses });
-  const cancel = (loyalty_uses) => () => sync(db, forge(cancelOrder(db, 'sale.order', read(db, 'sale.order', sold.id)), 'sale.order', sold.id, { loyalty_uses }), { author: 'boss', isAdmin: false });
-  assert.equal(read(cancel([{ programId: 1, spent: 5 }])(), 'sale.order', sold.id).state, 'cancel');
-  assert.throws(cancel([]), /cannot change|does not match the codes/);
-  assert.throws(cancel([{ programId: 1, spent: 5 }, { programId: 3, earn: true }]), /cannot change|does not match the codes/);
-  assert.throws(cancel([{ programId: 1, spent: 1 }]), /cannot change|does not match the codes/);
+test('W4: a cancel changes only what confirming recorded on the codes, and gives cards and programs theirs back', () => {
+  const program = create(seed(), 'loyalty.program', { name: 'Gifts', program_type: 'gift_card' });
+  const card = create(program.db, 'loyalty.card', { program_id: program.id, code: 'GIFT50', points: 50 });
+  const made = create(card.db, 'sale.order', { partner_id: 3, order_line: [{ product_id: 7, qty: 2, price_unit: 100, tax: 0 }],
+    loyalty_uses: [{ programId: program.id, cardCode: 'GIFT50', spent: 50, gift: true }] });
+  const db = press(made.db, made.id, 'Confirm');
+  assert.deepEqual([read(db, 'loyalty.card', card.id).points, read(db, 'loyalty.card', card.id).state], [0, 'used']);
+  const cancelled = cancelOrder(db, 'sale.order', read(db, 'sale.order', made.id));
+  const salesperson = { author: 'boss', isAdmin: false };
+  const send = (next, from = db) => () => sync(from, next, salesperson);
+  assert.equal(read(send(cancelled)(), 'loyalty.card', card.id).points, 50);
+  const [use] = read(cancelled, 'sale.order', made.id).loyalty_uses;
+  for (const loyalty_uses of [[], [use, { programId: 3, earn: true }], [{ ...use, spent: 1 }]]) {
+    assert.throws(send(forge(cancelled, 'sale.order', made.id, { loyalty_uses })), /cannot change|does not match the codes/);
+  }
+  // The order alone, or a card given back only in part or still used, would lose the customer's balance.
+  for (const patch of [{ points: 0, state: 'used' }, { points: 20 }, { state: 'used' }]) {
+    assert.throws(send(forge(cancelled, 'loyalty.card', card.id, patch)), /cannot change/, JSON.stringify(patch));
+  }
+  // A bill paid with the card in the same change took it again.
+  const bill = create(forge(cancelled, 'loyalty.card', card.id, { points: 20 }), 'pos.order', { state: 'paid', lines: [], loyalty_uses: [{ programId: program.id, cardCode: 'GIFT50', spent: 30, gift: true }] });
+  assert.doesNotThrow(send(bill.db));
+
+  const counted = forge(db, 'loyalty.program', program.id, { usage_count: 3 });
+  const limited = forge(counted, 'sale.order', made.id, (o) => ({ loyalty_uses: o.loyalty_uses.map((u) => ({ ...u, consumed_usage: 1 })) }));
+  const back = cancelOrder(limited, 'sale.order', read(limited, 'sale.order', made.id));
+  assert.equal(read(send(back, limited)(), 'loyalty.program', program.id).usage_count, 2);
+  assert.throws(send(forge(back, 'loyalty.program', program.id, { usage_count: 3 }), limited), /cannot change/);
 });
 
 test('W4: a quotation tax snapshot must be the one of its taxes', () => {

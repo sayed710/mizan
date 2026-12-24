@@ -1,6 +1,7 @@
 // Sales order control, as Odoo's sale app has it. The server checks every change from the records alone (sync.js passes
 // `ctx`; local writes do not), so a modified client cannot skip what the buttons do.
 import { read, write } from '../orm.js';
+import { restoreOrderCodes } from './loyalty.js';
 import { hasPushRule } from './push-steps.js';
 import { fromCustomer, reversesFlow, toCustomer } from './return-chain.js';
 import { invoicedQtyParts, linesWithAddedQty, openOrderDocuments } from './sales.js';
@@ -134,7 +135,33 @@ function touched(db, ctx, model, id) {
     || after.some((x) => stable(x) !== stable(before.find((y) => y.id === x.id)));
 }
 
-const spentOnly = (uses) => stable((uses ?? []).filter((u) => !u.earn).map((u) => Object.fromEntries(Object.entries(u).filter(([k]) => k !== 'earned' && !k.startsWith('consumed_')))));
+/**
+ * A cancel gives back what confirming took from cards and programs. Its codes must be what Cancel leaves, and the cards and
+ * programs must have got theirs back, less what orders confirmed and bills paid in the same change took.
+ */
+function codesGivenBack(db, original, before, r) {
+  if (!before.loyalty_uses?.length) return !r.loyalty_uses?.length;
+  const left = read(restoreOrderCodes(original, before), 'sale.order', before.id).loyalty_uses;
+  if (stable(left ?? []) !== stable(r.loyalty_uses ?? [])) return false;
+  // Uses of the records that are counted in `source` but not in `other`.
+  const only = (source, other, model, counted) => (source.records[model] ?? []).filter((o) => counted(o.state) && !counted(read(other, model, o.id)?.state)).flatMap((o) => o.loyalty_uses ?? []);
+  const given = only(original, db, 'sale.order', confirmed);
+  const taken = only(db, original, 'sale.order', confirmed);
+  const paid = only(db, original, 'pos.order', (state) => state === 'paid');
+  const sum = (uses, value) => uses.reduce((total, u) => total + (Number(value(u)) || 0), 0);
+  return before.loyalty_uses.every((use) => {
+    const [cardWas, card] = [original, db].map((source) => (use.consumed_card_id ? read(source, 'loyalty.card', use.consumed_card_id) : null));
+    if (cardWas && card) {
+      const drawn = [...taken.filter((u) => u.consumed_card_id === card.id), ...paid.filter((u) => u.cardCode === card.code)];
+      const due = sum(given, (u) => u.consumed_card_id === card.id && u.consumed_points) - sum(drawn, (u) => u.consumed_points ?? u.spent);
+      if ((Number(card.points) || 0) - (Number(cardWas.points) || 0) < due - 0.005 || (!drawn.length && card.state !== use.consumed_state)) return false;
+    }
+    const [was, now] = [original, db].map((source) => read(source, 'loyalty.program', use.programId));
+    if (!use.consumed_usage || !was || !now) return true;
+    const uses = sum(given, (u) => u.programId === was.id && u.consumed_usage) - sum([...taken, ...paid], (u) => u.programId === was.id && (u.consumed_usage ?? 1));
+    return (Number(now.usage_count) || 0) <= Math.max(0, (Number(was.usage_count) || 0) - uses);
+  });
+}
 
 /**
  * The hidden money fields of an order: a salesperson's client may not change them once it is confirmed (or cancelled, as
@@ -153,8 +180,7 @@ function moneyError(db, before, r, ctx) {
   // The key ties a line to its invoices: with another one, what was invoiced would be due again.
   if ((before.order_line ?? []).some((l, i) => l.sale_line_key && r.order_line?.[i]?.sale_line_key !== l.sale_line_key)) return SETTLED_ERROR;
   const changed = (field, empty = null) => stable(before[field] ?? empty) !== stable(r[field] ?? empty);
-  // Cancel gives the rewards back, which removes only what confirming recorded on them.
-  const loyalty = r.state === 'cancel' && before.state !== 'cancel' ? spentOnly(before.loyalty_uses) !== stable(r.loyalty_uses ?? []) : changed('loyalty_uses', []);
+  const loyalty = r.state === 'cancel' && confirmed(before.state) ? !codesGivenBack(db, ctx.originalDb ?? db, before, r) : changed('loyalty_uses', []);
   if (changed('company_id', 1) || changed('currency_id') || changed('fiscal_position_id') || changed('warehouse_id') || loyalty) return SETTLED_ERROR;
   if (stable(lineTaxSnapshots(before.order_line)) !== stable(lineTaxSnapshots((r.order_line ?? []).slice(0, before.order_line?.length ?? 0)))) return SETTLED_ERROR;
   // Reversing a payment of the order updates what the order shows as paid.
