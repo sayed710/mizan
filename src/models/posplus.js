@@ -1,9 +1,9 @@
 // Restaurant bills, split tenders and POS loyalty.
 import { create, nextSequence, read, search, write } from '../orm.js';
-import { amounts } from './common.js';
+import { amounts, today } from './common.js';
 import { moreModels } from './more.js';
 import { openSession, payOrder, posOrderTotal, refundOrder, tendersOf, posPaymentMethods, resolvePosConfigAndPreset, orderCompany, resolvePosOrderCheckout } from './pos.js';
-import { applicablePrograms, applyCode, computeRewardLines, earnPoints, confirmProgramUsage, giftCardPay } from './loyalty.js';
+import { applicablePrograms, applyCode, rewardState, earnPoints, confirmProgramUsage, giftCardPay } from './loyalty.js';
 import { companyCurrencyRecord, findCompanyCurrencyRecord, round, roundCurrency } from '../money.js';
 import { companyFilter } from './company.js';
 import { cashRoundingApplies, cashRoundingError, configuredAccount } from './configured-account.js';
@@ -120,21 +120,24 @@ export function applyLoyaltyToOrder(db, orderId, code) {
   const resolvedConfigId = order.config_id ?? session?.config_id ?? search(db, 'pos.config')[0]?.id;
   if (!read(db, 'pos.config', resolvedConfigId)?.loyalty_enabled) throw new Error('Enable loyalty for this point of sale');
   if (order.loyalty_applied) throw new Error('Loyalty has already been applied to this bill');
-  let lines = order.lines;
-  let uses = [];
+  // Programs and cards are matched to the bill's company, which the bill itself may not store.
+  const scoped = { ...order, company_id: orderCompany(db, { ...order, config_id: resolvedConfigId }) };
+  let lines;
+  let uses;
   if (code) {
-    const applied = applyCode(db, order, code, { channel: 'pos' });
+    const applied = applyCode(db, scoped, code, { channel: 'pos' });
     lines = applied.lines;
-    const program = applied.card ? read(db, 'loyalty.program', applied.card.program_id) : search(db, 'loyalty.program').find((p) => p.code === String(code).trim());
+    const program = read(db, 'loyalty.program', applied.programId);
     const gift = program.program_type === 'gift_card';
     const spent = !applied.card ? 0 : gift ? round(amounts(order.lines).total - amounts(lines).total) : applied.pointsSpent;
-    uses = [{ programId: program.id, cardCode: applied.card?.code, gift, spent }];
+    uses = [{ programId: program.id, ...(applied.card ? { cardCode: applied.card.code } : {}), gift, spent }];
   } else {
-    const programs = applicablePrograms(db, order, { channel: 'pos' }).filter((p) => p.trigger !== 'with_code' && ['promotion', 'buy_x_get_y'].includes(p.program_type));
-    for (const program of programs) {
-      lines = [...lines, ...(program.reward_ids ?? []).flatMap((r) => computeRewardLines(db, program, r, order.lines))];
-      uses.push({ programId: program.id });
-    }
+    // Programs are picked and recomputed as of the bill's date.
+    const date = order.date_order ?? today();
+    const programs = applicablePrograms(db, scoped, { date, channel: 'pos' }).filter((p) => p.trigger !== 'with_code' && ['promotion', 'buy_x_get_y'].includes(p.program_type));
+    const state = rewardState(db, { ...scoped, order_line: order.lines }, { uses: [], added: programs.map((p) => ({ programId: p.id, auto: true, marked: true })), date, channel: 'pos' });
+    lines = state.lines;
+    uses = state.uses.map((use) => ({ programId: use.programId }));
   }
   return write(db, 'pos.order', orderId, { lines, loyalty_applied: true, loyalty_uses: uses });
 }
@@ -202,9 +205,10 @@ export function payWithMethods(db, orderId, payments) {
 
   let next = db;
   let points = 0;
+  let recorded = [];
   if (config?.loyalty_enabled) {
     const uses = new Map((order.loyalty_uses ?? []).map((u) => [u.programId, u]));
-    for (const p of applicablePrograms(next, order, { channel: 'pos' }).filter((p) => order.partner_id && p.program_type === 'loyalty' && p.trigger !== 'with_code')) uses.set(p.id, uses.get(p.id) ?? { programId: p.id });
+    for (const p of applicablePrograms(next, { ...order, company_id: orderComp }, { channel: 'pos' }).filter((p) => order.partner_id && p.program_type === 'loyalty' && p.trigger !== 'with_code')) uses.set(p.id, uses.get(p.id) ?? { programId: p.id });
     for (const use of uses.values()) {
       const program = read(next, 'loyalty.program', use.programId);
       const earned = order.partner_id ? earnPoints(next, program, order.lines, total) : 0;
@@ -215,6 +219,8 @@ export function payWithMethods(db, orderId, payments) {
       }
       next = confirmProgramUsage(next, program.id, { cardCode: use.gift ? undefined : use.cardCode, pointsSpent: use.spent, pointsEarned: earned, partnerId: order.partner_id });
       points += earned;
+      // Kept per program: the server counts them only toward that program's cards.
+      recorded = [...recorded, { ...use, earned }];
     }
   }
 
@@ -232,6 +238,7 @@ export function payWithMethods(db, orderId, payments) {
     payment_ids: resolved,
     change,
     loyalty_points_earned: round(points),
+    ...(recorded.length ? { loyalty_uses: recorded } : {}),
     ...(order.config_id ? {} : { config_id: resolvedConfigId }),
   });
   return { db: next, change, id: paid.id, name: paid.name, total: paid.total };
