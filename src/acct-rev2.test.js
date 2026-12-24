@@ -1,7 +1,7 @@
 import './models/index.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import * as sales from './models/sales.js';
+import * as sales from './models/sale-invoicing.js';
 import { invoiceReportModels } from './models/invoiceReport.js';
 
 test('quantity to invoice uses each product invoicing policy', () => {

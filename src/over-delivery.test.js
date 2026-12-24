@@ -4,7 +4,7 @@ import { create, read, search, write } from './orm.js';
 import { seed } from './seed.js';
 import { models, writableModelsForApps } from './models/index.js';
 import { applyDiff, diffDb } from './sync.js';
-import { qtyToInvoice } from './models/sales.js';
+import { qtyToInvoice } from './models/sale-invoicing.js';
 import { returnPicking } from './models/picking.js';
 
 // MEASURED R6 (sina1 sale order 7): 2 ordered, 3 shipped; Validate asks nothing, delivered 3, to invoice 2.

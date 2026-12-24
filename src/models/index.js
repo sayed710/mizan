@@ -132,6 +132,7 @@ import { pickingTypeModels } from './picking-type.js';
 import { productionWarehouseModels } from './production-warehouse.js';
 import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
+import { extendSaleOrderControl } from './sale-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
 import { saleReportModels } from './saleReport.js';
 import { movesAnalysisModels } from './moves-analysis.js';
@@ -193,6 +194,9 @@ MODEL_MODULES.pickingCorrectionModels = {
   get 'stock.picking'() { return extendPickingForValueAdjustment(extendPickingForCorrectDone(extendPickingForCorrections(MODEL_MODULES.pickingExtensionModels['stock.picking']))); },
   get 'sale.order'() { return extendSaleOrderForDeadlines(quotePlusModels['sale.order']); },
   get 'purchase.order'() { return extendPurchaseOrderForDeadlines(purchaseAccountingModels['purchase.order']); },
+};
+MODEL_MODULES.saleOrderControlModels = {
+  get 'sale.order'() { return extendSaleOrderControl(MODEL_MODULES.pickingCorrectionModels['sale.order']); },
 };
 MODEL_MODULES.productQuantityModels = {
   get product() { return extendProductForLotProperties(extendProductForReplenish(productQuantityModels.product)); },
@@ -327,8 +331,8 @@ const allApps = [
         customers,
       ] },
       { label: 'Reporting', children: [
-        { key: 'analysis', label: 'Pipeline Analysis', model: 'crm.lead', view: 'graph' },
-        { key: 'forecast', label: 'Forecast', model: 'crm.lead', view: 'pivot' },
+        { key: 'analysis', label: 'Pipeline Analysis', model: 'crm.lead', view: 'graph', domain: (r) => r.type !== 'lead' },
+        { key: 'forecast', label: 'Forecast', model: 'crm.lead', view: 'pivot', domain: (r) => r.type !== 'lead', groupBy: ['date_deadline', 'stage_id'], defaultFilters: ['upcoming'] },
       ] },
       { label: 'Configuration', children: [
         { key: 'stages', label: 'Stages', model: 'crm.stage' },

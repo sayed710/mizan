@@ -7,7 +7,7 @@ import { companyCurrencyRecord, documentCurrency, roundCurrency } from '../money
 import { conversionRate } from './currency.js';
 import { invoiceConversionDate, invoiceCurrencyRate } from './ledger.js';
 import { computeLineTaxes, isSectionOrNote } from './taxes.js';
-import { qtyToInvoice } from './sales.js';
+import { qtyToInvoice } from './sale-invoicing.js';
 import { consolidation, uomRatio } from './purchaseReport.js';
 
 const number = (n) => Number(n) || 0;

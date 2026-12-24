@@ -317,7 +317,7 @@ const rawProductLines = (label, priceField, extraFields = {}) => ({
     // A fresh line may not carry a quantity yet; it converts as zero.
     const qty = uom_id && stock ? convert(db, Number(line.qty) || 0, uom_id, stock, { round: false }) : line.qty;
     const base = product?.[priceField] ?? 0;
-    const price = record?.pricelist_id ? priceFor(db, record.pricelist_id, line.product_id, qty, base) : base;
+    const price = record?.pricelist_id ? priceFor(db, record.pricelist_id, line.product_id, qty, base, record.date_order) : base;
     const tax = key === 'product_id' ? (productTax(db, product, priceField === 'cost' ? 'purchase' : 'sale', record?.fiscal_position_id, record?.company_id) ?? taxSnapshot(null)) : null;
     // Picking a unit or a product makes the line's unit a chosen one, so its quantity rounds to that unit's step.
     const { uom_implicit: _implicit, ...chosen } = line;

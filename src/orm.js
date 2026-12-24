@@ -48,8 +48,8 @@ export const getPropertyCompany = () => propertyCompany ?? activeCompany;
 let activeAudit = null; // audit return ID in context for account.account.audit_status
 export const setActiveAudit = (id) => { activeAudit = Number(id) || null; };
 export const getActiveAudit = () => activeAudit;
-// A record of an optional-company model without a company (product.supplierinfo) is shared by every company.
-const inCompany = (model, r) => !activeCompany || SHARED_MODELS.has(model) || (OPTIONAL_COMPANY_MODELS.has(model) && !r.company_id) || (r.company_id ?? 1) === activeCompany;
+// A record of an optional-company model (product.supplierinfo, crm.team) is shared by every company while it has none.
+const inCompany = (model, r) => !activeCompany || (OPTIONAL_COMPANY_MODELS.has(model) ? !r.company_id : SHARED_MODELS.has(model)) || (r.company_id ?? 1) === activeCompany;
 
 const computedFieldsCache = new WeakMap();
 const getComputedFields = (fields) => {
