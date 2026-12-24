@@ -2,6 +2,7 @@ import './models/index.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { create, read, search, unlink } from './orm.js';
+import { duplicateValues } from './duplicate.js';
 import { models, modelsForApps, readOnlyForApps, writableModelsForApps } from './models/index.js';
 import { cancelOrder } from './models/sales.js';
 import { seed } from './seed.js';
@@ -220,4 +221,16 @@ test("another company's tax stays only on the line that had it", () => {
   const db = forge(quoted.db, 'account.tax', tax.id, { company_id: other.id });
   assert.ok(sync(db, forge(db, 'sale.order', quoted.id, lines({ qty: 2 }))));
   assert.throws(() => sync(db, forge(db, 'sale.order', quoted.id, (o) => ({ order_line: [...o.order_line, { ...line, product_id: 1, sale_line_key: 'new' }] }))), /Taxes: select a record/);
+});
+
+test('a copied quotation keeps its taxes and syncs for a salesperson', () => {
+  const db = seed();
+  const lines = models['sale.order'].fields.order_line;
+  const priced = lines.onchange({ ...lines.newLine({}, db), product_id: 1, qty: 2 }, 'product_id', db, { partner_id: 3 });
+  const made = create(db, 'sale.order', { partner_id: 3, order_line: [priced, { product_id: 7, qty: 2, price_unit: 100, tax: 14 }] });
+  const original = read(made.db, 'sale.order', made.id);
+  assert.ok(original.amount_tax > 0);
+  const copy = create(made.db, 'sale.order', duplicateValues('sale.order', original, made.db));
+  const saved = read(sync(made.db, copy.db), 'sale.order', copy.id);
+  assert.equal(saved.amount_total, original.amount_total);
 });

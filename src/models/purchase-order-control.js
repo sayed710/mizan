@@ -48,7 +48,7 @@ const DATE_APPROVE_ERROR = 'The order date is set when the purchase order is con
 const AUTO_LOCK_ERROR = 'This company locks purchase orders when they are confirmed.';
 const confirmed = (state) => state === 'purchase';
 /** Line fields that snapshot the chosen taxes: hidden on the form, so the generic lock does not compare them. */
-const taxSnapshotField = (k) => k.startsWith('tax') || k.endsWith('_repartition_line_ids');
+export const taxSnapshotField = (k) => k.startsWith('tax') || k.endsWith('_repartition_line_ids');
 export const lineTaxSnapshots = (lines) => (lines ?? []).map((l) => Object.fromEntries(Object.keys(l ?? {}).filter(taxSnapshotField).sort().map((k) => [k, l[k] ?? null])));
 
 /** Whether received goods were not all returned: by the done transfers, as the line quantities a client sends could be lowered. */
