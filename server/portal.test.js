@@ -19,7 +19,7 @@ async function fixture(t, env = {}, access = {}) {
   const attempts = new Map();
   const services = { sql, getDb: () => db, commitDb: (next) => { db = next; },
     sessionUser: (req) => req.headers.cookie === 'staff=1' ? { name: 'Staff', apps: null } : null,
-    allowedFor: () => null, clientIp: () => 'test', tooMany: (key) => (attempts.get(key) ?? 0) >= 10,
+    allowedFor: () => null, clientIp: () => 'test', tooMany: (key, max = 10) => (attempts.get(key) ?? 0) >= max,
     recordFailure: (key) => attempts.set(key, (attempts.get(key) ?? 0) + 1), readRaw, env,
     securityHeaders: { 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'" }, ...access,
   };
@@ -97,7 +97,7 @@ test('demo payment requires the environment gate, payment requirement and prior 
     assert.equal(page.includes('Pay with demo provider'), allowed);
     if (!allowed) assert.ok(page.includes(search(f.db(), 'payment.provider').find((p) => p.code === 'wire').pending_msg));
     await f.post('pay', { amount: '0', provider: 'other' });
-    assert.equal(read(f.db(), 'sale.order', f.id).payment_state === 'paid', allowed);
+    assert.equal(read(f.db(), 'sale.order', f.id).payment_state, allowed ? 'pending' : undefined, 'a deposit is not Paid');
     assert.equal(read(f.db(), 'sale.order', f.id).state, allowed ? 'sale' : 'draft');
     if (allowed) {
       assert.equal(read(f.db(), 'sale.order', f.id).amount_paid, 50);
@@ -157,9 +157,18 @@ test('cross-site posts, wrong origins, missing form tokens and oversized bodies 
   assert.equal(f.db(), before);
 });
 
-test('all portal POST attempts count toward the per-client rate limit', async (t) => {
+test('guessed tokens are limited after ten tries while a customer can keep using the page', async (t) => {
   const f = await fixture(t);
   for (let i = 0; i < 10; i++) assert.equal((await f.post('sign', { access_token: 'wrong' })).status, 404);
+  assert.equal((await f.post('sign', { access_token: 'wrong' })).status, 429);
+  assert.equal((await f.get(`/my/orders/${f.id}?access_token=wrong`)).status, 429);
+  assert.equal((await f.post('sign', { name: 'Sara', signature: 'Sara' })).status, 303);
+  assert.equal(read(f.db(), 'sale.order', f.id).state, 'sale');
+});
+
+test('form posts from one client stop at one hundred in a window', async (t) => {
+  const f = await fixture(t);
+  for (let i = 0; i < 100; i++) assert.equal((await f.post('sign', { name: '', signature: '' })).status, 303);
   assert.equal((await f.post('sign', { name: 'Sara', signature: 'Sara' })).status, 429);
   assert.equal(read(f.db(), 'sale.order', f.id).state, 'draft');
 });
@@ -223,4 +232,248 @@ test('portal credit note with nonzero residual labels remaining credit and credi
   assert.match(html, /<dt>Remaining credit<\/dt><dd>[^<]*80\.00<\/dd>/);
   assert.doesNotMatch(html, /Amount due/);
   assert.doesNotMatch(html, /Pay online/);
+});
+
+test('a quotation that does not ask for online signature cannot be signed from its link', async (t) => {
+  const f = await fixture(t);
+  f.set(write(f.db(), 'sale.order', f.id, { require_signature: false }));
+  assert.ok(!(await (await f.get(f.url)).text()).includes('Sign and accept'));
+  const before = f.db();
+  assert.equal((await f.post('sign', { name: 'Sara', signature: 'Sara' })).status, 303);
+  assert.equal(f.db(), before);
+});
+
+test('signed, cancelled and confirmed quotations refuse signing, paying and adding options', async (t) => {
+  const f = await fixture(t, { MIZAN_DEMO_PAYMENTS: '1' });
+  const open = write(f.db(), 'sale.order', f.id, { require_payment: true, prepayment_percent: 50 });
+  for (const vals of [{ state: 'cancel' }, { state: 'sale' }, { signature: 'Sara', require_payment: false }]) {
+    f.set(force(open, 'sale.order', f.id, vals));
+    const before = f.db();
+    for (const [action, body] of [['sign', { name: 'Sara', signature: 'Sara' }], ['pay', {}], ['option', { option: '0' }]]) {
+      assert.equal((await f.post(action, body)).status, 303);
+    }
+    assert.equal(f.db(), before, JSON.stringify(vals));
+    const html = await (await f.get(f.url)).text();
+    assert.doesNotMatch(html, /Sign and accept|Pay with demo provider|name="option"/);
+  }
+});
+
+test('the page still opens when payment is asked and there is nothing to charge yet', async (t) => {
+  const f = await fixture(t, { MIZAN_DEMO_PAYMENTS: '1' });
+  f.set(write(f.db(), 'sale.order', f.id, { order_line: [], require_signature: false, require_payment: true }));
+  const response = await f.get(f.url);
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.match(html, /name="option"/);
+  assert.doesNotMatch(html, /Pay with demo provider/);
+  const before = f.db();
+  await f.post('pay');
+  assert.equal(f.db(), before);
+});
+
+test('a user who may only read the document gets no customer link', async (t) => {
+  const f = await fixture(t, {}, { canWrite: (user, model) => model !== 'sale.order' });
+  const response = await f.get(`/api/portal-link/sale.order/${f.id}`, { headers: { Cookie: 'staff=1' } });
+  assert.equal(response.status, 403);
+  assert.ok(!(await response.text()).includes('access_token'));
+});
+
+test('internal errors are logged and the customer gets a plain message', async (t) => {
+  const logged = [];
+  const f = await fixture(t, {}, { commitDb: () => { throw new Error('SECRET journal 700100 is misconfigured'); }, log: (...entry) => logged.push(entry) });
+  const response = await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  assert.equal(response.status, 303);
+  const location = decodeURIComponent(response.headers.get('location'));
+  assert.doesNotMatch(location, /SECRET|700100/);
+  assert.match(location, /could not be completed/);
+  assert.match(logged[0][2].error.message, /SECRET/);
+});
+
+test('declining with a reason cancels the quotation and keeps the reason as plain text', async (t) => {
+  const f = await fixture(t);
+  assert.match(await (await f.get(f.url)).text(), /Decline this quotation/);
+  const reason = '<script>alert(1)</script> too expensive';
+  const response = await f.post('decline', { reason });
+  assert.equal(response.status, 303);
+  assert.doesNotMatch(response.headers.get('location'), /script/);
+  assert.equal(read(f.db(), 'sale.order', f.id).state, 'cancel');
+  const note = f.db().messages.find((m) => m.model === 'sale.order' && m.res_id === f.id && m.body.includes('declined by'));
+  assert.ok(note.body.endsWith(reason));
+  const html = await (await f.get(f.url)).text();
+  assert.doesNotMatch(html, /<script|Sign and accept|Decline this quotation/i);
+  const cancelled = f.db();
+  await f.post('decline', { reason: 'again' });
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  assert.equal(f.db(), cancelled);
+});
+
+test('declining is refused unless a signature is pending, the reason is sound and the token is right', async (t) => {
+  const f = await fixture(t);
+  const open = f.db();
+  for (const vals of [{ require_signature: false }, { signature: 'Sara' }, { validity_date: '2000-01-01' }, { state: 'cancel' }, { state: 'sale' }]) {
+    f.set(force(open, 'sale.order', f.id, vals));
+    const before = f.db();
+    await f.post('decline', { reason: 'no' });
+    assert.equal(f.db(), before, JSON.stringify(vals));
+  }
+  f.set(open);
+  await f.post('decline', { reason: '   ' });
+  await f.post('decline', { reason: 'x'.repeat(1001) });
+  await f.post('decline');
+  assert.equal((await f.post('decline', { access_token: 'f'.repeat(64), reason: 'no' })).status, 404);
+  assert.equal((await f.post('decline', { reason: 'no' }, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+  assert.equal((await f.get(f.url.replace('?', '/decline?'))).status, 404);
+  assert.equal(f.db(), open);
+});
+
+test('a full prepayment reads paid; a later view of the confirmed order offers nothing to pay', async (t) => {
+  const f = await fixture(t, { MIZAN_DEMO_PAYMENTS: '1' });
+  f.set(write(f.db(), 'sale.order', f.id, { require_signature: false, require_payment: true, prepayment_percent: 100 }));
+  await f.post('pay');
+  assert.equal(read(f.db(), 'sale.order', f.id).payment_state, 'paid');
+  assert.doesNotMatch(await (await f.get(f.url)).text(), /Pay with demo provider/);
+});
+
+test('the line table shows discount, unit, taxes, sections and notes, and its amounts add up', async (t) => {
+  const f = await fixture(t);
+  const inclusive = { tax: 10, tax_include: true, tax_name: 'VAT 10% included' };
+  const uom = search(f.db(), 'uom.uom')[0];
+  f.set(write(f.db(), 'sale.order', f.id, { order_line: [{ product_id: 1, qty: 2, price_unit: 110, discount: 10, uom_id: uom.id, ...inclusive }] }));
+  let html = await (await f.get(f.url)).text();
+  assert.match(html, /<th scope="col">Disc\.%<\/th><th scope="col">Taxes<\/th><th scope="col">Amount \(tax included\)<\/th>/);
+  assert.ok(html.includes(`<td>2 ${uom.name}</td><td>110.00</td><td>10%</td><td>VAT 10% included</td><td>198.00</td>`), html);
+
+  // Legacy and invoice documents carry sections and notes: they are headings, never priced rows.
+  const invoice = create(f.db(), 'account.move', { partner_id: 1, move_type: 'out_invoice', invoice_line_ids: [
+    { display_type: 'line_section', name: 'Hardware' },
+    { name: 'Router', qty: 1, price_unit: 100, tax: 0 },
+    { display_type: 'line_note', name: 'Delivered to reception' },
+  ] });
+  f.set(invoice.db);
+  html = await (await f.get(f.portal.portalUrl('account.move', read(f.db(), 'account.move', invoice.id)))).text();
+  assert.match(html, /<tr class="section"><th scope="colgroup" colspan="4">Hardware<\/th><\/tr>/);
+  assert.match(html, /<tr class="note"><td colspan="4">Delivered to reception<\/td><\/tr>/);
+  assert.equal((html.match(/<tr><td>/g) ?? []).length, 1);
+  assert.doesNotMatch(html, /Disc\.%|>Taxes</);
+});
+
+test('an Arabic customer reads the page right to left, in Arabic, including refusals', async (t) => {
+  const f = await fixture(t);
+  f.set(write(f.db(), 'res.partner', 1, { lang: 'ar' }));
+  const html = await (await f.get(f.url)).text();
+  assert.match(html, /<html lang="ar" dir="rtl">/);
+  assert.match(html, /وقّع واقبل/);
+  assert.match(html, /رفض عرض السعر هذا/);
+  assert.doesNotMatch(html, /Sign and accept|Valid until|Document lines|Status:/);
+  const location = (await f.post('sign', { name: '', signature: '' })).headers.get('location');
+  const after = await (await f.get(location)).text();
+  assert.match(after, /<p role="status">أدخل اسمك وتوقيعك المكتوب<\/p>/);
+});
+
+test('an expired quotation says so and offers no action', async (t) => {
+  const f = await fixture(t);
+  assert.doesNotMatch(await (await f.get(f.url)).text(), /has expired/);
+  f.set(write(f.db(), 'sale.order', f.id, { validity_date: '2000-01-01' }));
+  const html = await (await f.get(f.url)).text();
+  assert.match(html, /role="alert">This offer has expired/);
+  assert.doesNotMatch(html, /<form/);
+});
+
+test('a customer view is noted once a day; staff, print and wrong links note nothing', async (t) => {
+  const f = await fixture(t);
+  const views = () => (f.db().messages ?? []).filter((m) => m.res_id === f.id && m.body.startsWith('Quotation viewed by customer'));
+  await f.get(f.url, { headers: { Cookie: 'staff=1' } });
+  await f.get(`${f.url}&print=1`);
+  await f.get(`${f.url}0`);
+  assert.equal(views().length, 0);
+  await f.get(f.url);
+  await f.get(f.url);
+  assert.equal(views().length, 1);
+  assert.equal(views()[0].body, `Quotation viewed by customer ${read(f.db(), 'res.partner', 1).name}`);
+  f.set({ ...f.db(), messages: f.db().messages.map((m) => ({ ...m, date: '2000-01-01T00:00:00.000Z' })) });
+  await f.get(f.url);
+  assert.equal(views().length, 2);
+});
+
+test('lifecycle: sign, then the order page links to its delivery and its posted invoice only', async (t) => {
+  const f = await fixture(t);
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  assert.equal(read(f.db(), 'sale.order', f.id).state, 'sale');
+  const picking = search(f.db(), 'stock.picking').find((p) => p.sale_id === f.id);
+  const invoice = create(f.db(), 'account.move', { partner_id: 1, move_type: 'out_invoice', sale_id: f.id, name: 'INV/PORTAL/1', invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, tax: 0 }] });
+  f.set(invoice.db);
+  let html = await (await f.get(f.url)).text();
+  assert.ok(picking && html.includes(picking.name));
+  assert.doesNotMatch(html, /INV\/PORTAL\/1/, 'a draft invoice is not shown');
+  f.set(force(f.db(), 'account.move', invoice.id, { state: 'posted' }));
+  html = await (await f.get(f.url)).text();
+  const link = (label) => new RegExp(`href="([^"]+)">${label.replaceAll('/', '\\/')}<`).exec(html)[1].replaceAll('&amp;', '&');
+  const invoicePage = await (await f.get(link('INV/PORTAL/1'))).text();
+  assert.match(invoicePage, /INV\/PORTAL\/1/);
+  const delivery = link(picking.name);
+  const slip = await (await f.get(delivery)).text();
+  assert.match(slip, new RegExp(`<h1>Delivery ${picking.name.replaceAll('/', '\\/')}</h1>`));
+  assert.ok(slip.includes(read(f.db(), 'product', 1).name));
+  assert.equal((await f.get(delivery.replace(/access_token=.*/, `access_token=${'f'.repeat(64)}`))).status, 404);
+  assert.equal((await f.get(delivery.replace(`/delivery/${picking.id}`, '/delivery/999999'))).status, 404);
+  // A token opens its own order's deliveries only.
+  const other = create(f.db(), 'stock.picking', { picking_type: 'outgoing', partner_id: 2, move_ids: [] });
+  f.set(other.db);
+  assert.equal((await f.get(delivery.replace(`/delivery/${picking.id}`, `/delivery/${other.id}`))).status, 404);
+});
+
+test('an order link shows no invoice or transfer of an unrelated customer or another company', async (t) => {
+  const f = await fixture(t);
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  const linked = (name, vals) => {
+    const made = create(f.db(), 'account.move', { partner_id: 1, move_type: 'out_invoice', sale_id: f.id, name, invoice_line_ids: [{ name: 'Service', qty: 1, price_unit: 100, tax: 0 }] });
+    f.set(force(made.db, 'account.move', made.id, { state: 'posted', ...vals }));
+  };
+  linked('INV/OWN');
+  linked('INV/STRANGER', { partner_id: 2 });
+  linked('INV/ELSEWHERE', { company_id: 2 });
+  const child = create(f.db(), 'res.partner', { name: 'Billing desk', parent_id: 1, type: 'invoice' });
+  f.set(child.db);
+  linked('INV/CHILD', { partner_id: child.id });
+  const picking = search(f.db(), 'stock.picking').find((p) => p.sale_id === f.id);
+  f.set(force(f.db(), 'stock.picking', picking.id, { partner_id: 2 }));
+  const html = await (await f.get(f.url)).text();
+  assert.match(html, /INV\/OWN/);
+  assert.match(html, /INV\/CHILD/);
+  assert.doesNotMatch(html, /INV\/STRANGER|INV\/ELSEWHERE/);
+  assert.ok(!html.includes(picking.name));
+  assert.equal((await f.get(f.url.replace('?', `/delivery/${picking.id}?`))).status, 404);
+});
+
+test('a partly shipped delivery shows what was ordered, its backorder included', async (t) => {
+  const f = await fixture(t);
+  f.set(write(f.db(), 'sale.order', f.id, { order_line: [{ product_id: 1, qty: 10, price_unit: 100, tax: 0 }] }));
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  const picking = search(f.db(), 'stock.picking').find((p) => p.sale_id === f.id);
+  const shipped = { ...picking, state: 'done', move_ids: picking.move_ids.map((l) => ({ ...l, qty: 4, quantity: 4 })) };
+  const backorder = create(force(f.db(), 'stock.picking', picking.id, shipped), 'stock.picking', { picking_type: 'outgoing', partner_id: 1, sale_id: f.id, backorder_id: picking.id, move_ids: picking.move_ids.map((l) => ({ ...l, qty: 6, quantity: null })) });
+  f.set(backorder.db);
+  const slip = await (await f.get(f.url.replace('?', `/delivery/${picking.id}?`))).text();
+  assert.match(slip, /<td>10<\/td><td>4<\/td>/);
+});
+
+test('taxes are named as on the printed invoice', async (t) => {
+  const f = await fixture(t);
+  f.set(write(f.db(), 'sale.order', f.id, { order_line: [{ product_id: 1, qty: 1, price_unit: 100, tax: 14, tax_name: 'S14 internal', tax_invoice_label: 'VAT 14%' }] }));
+  const html = await (await f.get(f.url)).text();
+  assert.match(html, /VAT 14%/);
+  assert.doesNotMatch(html, /S14 internal/);
+});
+
+test('signing confirms a quotation whose prepayment is already covered, and waits for one that is not', async (t) => {
+  const f = await fixture(t);
+  const ask = (vals) => f.set(force(f.db(), 'sale.order', f.id, { require_payment: true, prepayment_percent: 50, ...vals }));
+  ask({ amount_paid: 10 });
+  const open = f.db();
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  assert.equal(read(f.db(), 'sale.order', f.id).state, 'draft');
+  f.set(open);
+  ask({ amount_paid: 50 });
+  await f.post('sign', { name: 'Sara', signature: 'Sara' });
+  assert.equal(read(f.db(), 'sale.order', f.id).state, 'sale');
 });

@@ -91,7 +91,8 @@ export function signQuote(db, orderId, { name, signature, date = today() } = {})
   if (typeof name !== 'string' || !name.trim()) throw new Error('Enter the signer name');
   if (typeof signature !== 'string' || !signature.trim()) throw new Error('Enter a signature');
   const next = write(db, 'sale.order', orderId, { signed_by: name.trim(), signed_on: date, signature: signature.trim() });
-  return r.require_payment ? next : confirm(next, orderId);
+  // Odoo _has_to_be_paid: a prepayment already covered, or of nothing, does not hold the order back.
+  return r.require_payment && prepaymentAmount(r, db) > (Number(r.amount_paid) || 0) ? next : confirm(next, orderId);
 }
 
 /** Amount due upfront in document currency; required zero percent means full payment. */

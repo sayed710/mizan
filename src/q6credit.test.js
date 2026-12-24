@@ -4,6 +4,7 @@ import { create, read, search, write } from './orm.js';
 import { models } from './models/index.js';
 import { addDays, today } from './models/common.js';
 import { seed } from './seed.js';
+import { creditWarning } from './models/finance.js';
 
 test('credit warnings compare dated foreign amounts and receivables in company currency', () => {
   const base = write(seed(), 'res.company', 1, { account_use_credit_limit: true });
@@ -63,12 +64,14 @@ test('sales credit warning tracks partial down payments and cancelled draft invo
   const partner = create(base, 'res.partner', { name: 'Partial sales customer', use_partner_credit_limit: true, credit_limit: 90 });
   const order = create(partner.db, 'sale.order', { partner_id: partner.id, order_line: [{ product_id: 1, qty: 1, price_unit: 100, tax: 0 }] });
   const run = (db, model, id, label, options) => models[model].form.buttons.find((button) => button.label === label).run(db, read(db, model, id), options).db;
-  const warning = (db) => models['sale.order'].form.warning(read(db, 'sale.order', order.id), db);
+  // The order's own form shows no banner once confirmed; ask what the next document would be told.
+  const warning = (db) => creditWarning(db, partner.id, 0);
   let db = run(order.db, 'sale.order', order.id, 'Confirm');
   assert.match(warning(db), /Partial sales customer has reached its credit limit of: \$90\.00\. Total amount due \(including this document\): \$100\.00/);
   db = run(db, 'sale.order', order.id, 'Create Invoice', { method: 'fixed', amount: 40 });
   const invoice = search(db, 'account.move').find((move) => move.sale_id === order.id && move.move_type === 'out_invoice');
-  assert.equal(warning(db), '');
+  // A draft invoice is not yet receivable, so the order still counts in full.
+  assert.match(warning(db), /Partial sales customer has reached its credit limit of: \$90\.00\. Total amount due \(including this document\): \$100\.00/);
   const cancelled = run(db, 'account.move', invoice.id, 'Cancel');
   assert.match(warning(cancelled), /Partial sales customer has reached its credit limit of: \$90\.00\. Total amount due \(including this document\): \$100\.00/);
   db = run(db, 'account.move', invoice.id, 'Confirm');
