@@ -22,7 +22,8 @@ import { paymentCompanyAmount, settlementCompanyAmount, settlementCompanyAllocat
 import { exchangeAccount } from './exchange-account.js';
 import { onlineAccountForJournal } from './onlineSync.js';
 import { effectiveCompanyLockDates, isAccountingManager } from './lockexception.js';
-import { invoicedQtyParts, linesWithAddedQty } from './sales.js';
+import { invoicedQtyParts } from './sale-invoicing.js';
+import { linesWithAddedQty } from './sales.js';
 import { withholdingPaymentError } from './withholding.js';
 import { flickFilingRule } from './flickAe.js';
 import { auditAccountStatusDeleteGuard } from './auditRules.js';

@@ -5,6 +5,7 @@ import { isVerifiedReopenBoard } from './assets.js';
 import { isCompanylessBudget } from './analyticplus.js';
 import { linesAddedByBill } from './purchase-links.js';
 import { isDoneCorrection } from './picking-correct-done.js';
+import { linesAddedByDelivery } from './sales.js';
 
 const groupFields = (items = []) => items.flatMap((item) => {
   if (typeof item === 'string') return [item];
@@ -103,7 +104,10 @@ export function withLocks(models) {
           && !(name === 'sale.order' && f === 'signature' && before.state === 'cancel' && r.state === 'draft'));
         // A vendor bill added to an unlocked confirmed order appends its lines (purchase-bill-link.js): the approved ones
         // before them still may not change.
-        const proposed = name === 'purchase.order' && linesAddedByBill(db, before, r) ? { ...r, order_line: r.order_line.slice(0, before.order_line?.length ?? 0) } : r;
+        // A confirmed sales order likewise gains the lines of products its deliveries added (sales.js).
+        const appended = (name === 'purchase.order' && linesAddedByBill(db, before, r))
+          || (name === 'sale.order' && before.state === 'sale' && linesAddedByDelivery(db, before, r));
+        const proposed = appended ? { ...r, order_line: r.order_line.slice(0, before.order_line?.length ?? 0) } : r;
         const changed = fields.filter((f) => !same(model.fields[f], before[f], proposed[f]));
         if (name === 'sign.request' && before.state !== 'sent') {
           for (const f of ['signature', 'sign_date', 'signer_ids', 'field_values']) {
