@@ -530,8 +530,9 @@ function keepsRewards(before, order) {
   });
 }
 
-// What rewards are computed from; lines without a quantity (sections, down payments) add nothing.
-const goodsKey = (order) => JSON.stringify((order?.order_line ?? []).filter((line) => !line.is_reward && numeric(line.qty)).map(lineKey).sort());
+// What rewards are computed from (company, currency, customer, goods); lines without a quantity (sections, down payments) add nothing.
+const goodsKey = (order) => JSON.stringify([order?.company_id ?? 1, order?.currency_id ?? null, order?.partner_id ?? null,
+  (order?.order_line ?? []).filter((line) => !line.is_reward && numeric(line.qty)).map((line) => `${lineKey(line)}${line.is_delivery ? ' delivery' : ''}`).sort()]);
 const stable = (value) => JSON.stringify(value, (key, item) => (item && typeof item === 'object' && !Array.isArray(item)
   ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item));
 
@@ -543,9 +544,25 @@ function confirmedEditError(db, original, before, order) {
   const staying = isConfirmed(order);
   const uses = staying ? (item) => item.loyalty_uses ?? [] : appliedUses;
   if (stable(uses(before)) !== stable(uses(order))) return MISMATCH;
-  const untouched = () => keepsRewards(before, order) && before.partner_id === order.partner_id && goodsKey(before) === goodsKey(order);
+  const untouched = () => keepsRewards(before, order) && goodsKey(before) === goodsKey(order);
   if (!staying || !rewardsOf(order).length || untouched()) return null;
   return forgedRewardError(db, original, before, order, []);
+}
+
+/**
+ * Whether what confirming recorded on a use can be what it took: a cancel gives exactly that back, so it names the use's
+ * own card (or the customer's, for points earned), as it was, and no more points or uses than the use took or earned.
+ */
+function honestConsumption(db, order, use, program, card) {
+  const points = numeric(use.consumed_points);
+  const usage = numeric(use.consumed_usage);
+  if (usage < 0 || usage > 1) return false;
+  if (use.consumed_card_id == null) return !points;
+  const taken = card ?? read(db, 'loyalty.card', use.consumed_card_id);
+  if (taken?.id !== use.consumed_card_id || taken.program_id !== program.id || (!card && taken.partner_id !== order.partner_id)) return false;
+  if ((use.consumed_state ?? 'active') !== 'active' && use.consumed_state !== card?.state) return false;
+  const spent = card && ['gift_card', 'loyalty'].includes(program.program_type) ? numeric(use.spent) : 0;
+  return points <= spent + 0.005 && points >= -numeric(use.earned) - 0.005;
 }
 
 /**
@@ -580,9 +597,7 @@ function forgedRewardError(db, original, before, order, restored) {
     const card = use.cardCode ? cardFor(basis, use.cardCode) : null;
     if (!program || (use.cardCode && card?.program_id !== program.id) || (use.gift && (!card || program.program_type !== 'gift_card'))) return UNKNOWN;
     if (card && !use.gift && card.partner_id != null && order.partner_id != null && card.partner_id !== order.partner_id) return 'This code belongs to another customer';
-    // A cancel gives back what confirming records, so it may not record more than the use took.
-    const took = ['gift_card', 'loyalty'].includes(program.program_type) && card?.id === use.consumed_card_id ? numeric(use.spent) : 0;
-    if (!confirmed && (numeric(use.consumed_points) > took + 0.005 || numeric(use.consumed_usage) > 1)) return MISMATCH;
+    if (!confirmed && !honestConsumption(db, order, use, program, card)) return MISMATCH;
     // Without a card: an automatic promotion, or the program's own code.
     const allowed = card || (use.auto ? program.trigger !== 'with_code' && ['promotion', 'buy_x_get_y'].includes(program.program_type)
       : Boolean(use.code) && String(program.code ?? '') === String(use.code));

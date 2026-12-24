@@ -302,11 +302,22 @@ test('server: a confirmed order keeps its codes and rewards rest on its goods; d
   const client = press(press(press(made.db, 'Promotions', made.id), 'Apply Coupon', made.id, 'GIFT150'), 'Confirm', made.id);
   const more = (o) => ({ ...o, loyalty_uses: o.loyalty_uses.map((u) => (u.cardCode ? { ...u, consumed_points: 1000 } : u)) });
   assert.throws(() => forge(made.db, client, more), /does not match the codes/);
+  // What a cancel gives back must be what the code itself took, from its own card.
+  const other = card(ten.db, gifts.id, 'OTHER', 5);
+  const spare = { ...client, records: { ...client.records, 'loyalty.card': [...client.records['loyalty.card'], read(other.db, 'loyalty.card', other.id)] } };
+  for (const patch of [{ consumed_card_id: other.id }, { consumed_card_id: null }, { consumed_points: -20 }, { consumed_usage: -1 }, { consumed_state: 'expired' }]) {
+    assert.throws(() => forge(other.db, spare, (o) => ({ ...o, loyalty_uses: o.loyalty_uses.map((u) => (u.cardCode ? { ...u, ...patch } : u)) })), /does not match the codes/, JSON.stringify(patch));
+  }
 
   const server = sync(made.db, client);
   const edit = (change) => write(server, 'sale.order', made.id, change(read(server, 'sale.order', made.id)));
   assert.throws(() => sync(server, edit(more)), /does not match the codes/);
   assert.throws(() => sync(server, edit((o) => ({ order_line: o.order_line.map((l) => (l.is_reward ? l : { ...l, price_unit: 10 })) }))), /does not match the codes/);
+  // Moved to another company, or goods turned into a delivery charge.
+  assert.throws(() => sync(server, edit(() => ({ company_id: 2 }))), /does not match the codes/);
+  const was = read(server, 'sale.order', made.id);
+  const shipped = { ...was, order_line: was.order_line.map((l) => (l.is_reward ? l : { ...l, is_delivery: true })) };
+  assert.match(rewardOrderError(server, was, shipped, { originalDb: server, isAdmin: false }), /does not match the codes/);
   const delivery = server.records['stock.picking'].find((p) => p.sale_id === made.id);
   const delivered = models['stock.picking'].form.buttons.find((b) => b.label === 'Validate').run(server, delivery).db;
   assert.equal(read(delivered, 'sale.order', made.id).order_line[0].qty_delivered, 1);
