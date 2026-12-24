@@ -630,6 +630,8 @@ function forgedRewardError(db, original, before, order, restored) {
       return same(other.program_id, line.program_id) && same(other.coupon_id, line.coupon_id) && same(other.product_id, line.product_id)
         && numeric(line.qty) >= 0 && numeric(line.qty) <= numeric(other.qty)
         && sent.total >= want.total - tolerance && sent.untaxed >= want.untaxed - tolerance
+        // A smaller discount is the customer's loss, but a reward line that charges would earn points on it.
+        && sent.total <= Math.max(0, want.total) + tolerance && sent.untaxed <= Math.max(0, want.untaxed) + tolerance
         && ((!sent.total && !want.total) || taxes(line) === taxes(other));
     });
     if (at < 0) return MISMATCH;

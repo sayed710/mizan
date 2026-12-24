@@ -337,6 +337,15 @@ test('server: an order earns the points its programs give, and swapped goods are
   assert.throws(() => forge(made.db, minted, claim([])), /does not match the codes/);
   assert.throws(() => forge(made.db, minted, (o) => ({ ...o, loyalty_uses: [...o.loyalty_uses, ...o.loyalty_uses] })), /does not match the codes/);
 
+  // A discount line turned into a charge, claiming the points on that charge.
+  const ten = promo(held.db, 'Ten', { discount: 10 });
+  const off = order(ten.db, [line(100)]);
+  const honest = press(press(off.db, 'Promotions', off.id), 'Confirm', off.id);
+  assert.equal(read(sync(off.db, honest), 'loyalty.card', held.id).points, 112.6);
+  const charged = write(honest, 'loyalty.card', held.id, { points: 10 + 1254 });
+  assert.throws(() => forge(off.db, charged, (o) => ({ ...rewards((l) => ({ ...l, price_unit: 1000 }))(o),
+    loyalty_uses: o.loyalty_uses.map((u) => (u.earned ? { ...u, earned: 1254, consumed_points: -1254 } : u)) })), /does not match the codes/);
+
   // The cheapest of two equal prices is the first line: with other taxes there, the discount is another one.
   const cheap = promo(seed(), 'Cheapest', { discount: 100, discount_applicability: 'cheapest' });
   const two = order(cheap.db, [line(100), line(114, zero)]);
