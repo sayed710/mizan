@@ -3,6 +3,7 @@ import { commercialPartnerId, companyRoundingMethod, monthFilters, today } from 
 import { companyCurrencyRecord, documentCurrency } from '../money.js';
 import { companyCurrency, conversionRate, toCompany } from './currency.js';
 import { computeLineTaxes, isSectionOrNote } from './taxes.js';
+import { convert, stockUomId, unitsCompatible } from './uom.js';
 import { invoiceConversionDate, invoiceCurrencyRate, invoiceLineAccount } from './ledger.js';
 import { isInbound, isRefund, paymentState } from './accounting.js';
 
@@ -60,7 +61,11 @@ export function invoiceReportLines(db) {
     (move.invoice_line_ids ?? []).forEach((line, index) => {
       if (isSectionOrNote(line)) return;
       const product = line.product_id ? read(db, 'product', line.product_id) : null;
-      const qtyRaw = sign * (Number(line.qty) || 0);
+      // Odoo reports the quantity in the product's unit, the one its cost is kept in.
+      const stockUom = stockUomId(db, product);
+      const measure = stockUom && unitsCompatible(db, line.uom_id, stockUom) ? stockUom : null;
+      const lineQty = Number(line.qty) || 0;
+      const qtyRaw = sign * (measure && line.uom_id ? convert(db, lineQty, line.uom_id, measure, { round: false }) : lineQty);
       const quantity = qtyRaw === 0 ? 0 : qtyRaw;
       const lineTaxes = computeLineTaxes(line, { currency: docCurr, roundingMethod, side });
       const bookedLine = booked.get(index);
@@ -88,7 +93,7 @@ export function invoiceReportLines(db) {
         account_id: bookedLine?.accountId ?? invoiceLineAccount(db, move, line),
         product_id: line.product_id ?? null,
         product_categ_id: product?.categ_id ?? null,
-        product_uom_id: line.uom_id ?? product?.uom_id ?? null,
+        product_uom_id: measure ?? line.uom_id ?? stockUom,
         quantity,
         price_subtotal_currency: sign * lineTaxes.untaxed,
         price_total_currency: sign * lineTaxes.total,
@@ -186,7 +191,7 @@ export const invoiceReportModels = {
       inventory_value: { type: 'monetary', label: 'Inventory Value', currency: 'company', optional: 'hide', readonly: true },
       price_subtotal: { optional: 'show', type: 'monetary', label: 'Untaxed Total', currency: 'company', readonly: true },
       price_total: { optional: 'show', type: 'monetary', label: 'Total', currency: 'company', readonly: true },
-      price_average: { optional: 'hide', type: 'float', label: 'Average Price', groupOperator: 'avg', readonly: true },
+      price_average: { optional: 'hide', type: 'float', label: 'Average Price', groupOperator: 'avg', avgWeight: 'quantity', readonly: true },
       currency_id: { type: 'many2one', relation: 'res.currency', label: 'Currency', readonly: true },
     },
   },

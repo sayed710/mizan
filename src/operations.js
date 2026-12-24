@@ -1,8 +1,7 @@
 // Workflow steps that book accounting records for users whose apps may not write accounting directly.
 // The server recomputes them from its own data, so the client never sends the journal entries or payments.
-import { read } from './orm.js';
-import { promptedAmount } from './models/common.js';
-import { payQuote } from './models/quoteplus.js';
+import { read, withPropertyCompany } from './orm.js';
+import { models } from './models/index.js';
 import { closeSession, payCart, payOrder } from './models/pos.js';
 import { payWithMethods, refundBill } from './models/posplus.js';
 
@@ -12,9 +11,30 @@ const record = (db, model, id) => {
   return r;
 };
 
-/** name -> { model the user must be able to write, run(db, body) -> db | { db, ...reply } } */
+/**
+ * A sales order's own form button run on the server's records, as the order's company: what it books (deliveries, loyalty
+ * cards, invoices) a salesperson's client may not write itself. `run` checks the button's `when`.
+ */
+const orderButton = (label, values = () => undefined) => ({
+  model: 'sale.order',
+  run: (db, body) => {
+    const order = record(db, 'sale.order', body.id);
+    const button = models['sale.order'].form.buttons.find((b) => b.label === label);
+    return withPropertyCompany(order.company_id ?? 1, () => button.run(db, order, values(body)));
+  },
+});
+/** What the invoicing dialog asks for; the invoicing itself validates it. */
+const invoicing = ({ method, amount }) => ({ method, amount });
+
+/** name -> { model (and `also`) the user must be able to write, run(db, body) -> db | { db, ...reply } } */
 export const OPERATIONS = {
-  'sale.prepay': { model: 'sale.order', run: (db, { id, text, amount = text }) => payQuote(db, record(db, 'sale.order', id).id, promptedAmount(amount) ?? Number.NaN) },
+  'sale.confirm': orderButton('Confirm'),
+  'sale.sign': orderButton('Sign', ({ name, signature }) => ({ name, signature })),
+  'sale.cancel': orderButton('Cancel'),
+  'sale.invoice': orderButton('Create Invoice', invoicing),
+  'sale.downpayment': orderButton('Down Payment', invoicing),
+  // It books a receipt into a bank journal, so it also needs the Accounting app (`also`).
+  'sale.prepay': { ...orderButton('Register Prepayment', ({ text, amount = text }) => ({ amount })), also: 'account.payment' },
   'pos.pay': {
     model: 'pos.order',
     run: (db, { cart = [], lines = null, method, partner_id = null, request_key = null, config_id = null, preset_id = null, payments = null }) => {
@@ -60,8 +80,11 @@ export const OPERATIONS = {
 export function runOperation(db, name, body, { allowed = null, direct = null } = {}) {
   const op = Object.hasOwn(OPERATIONS, name) ? OPERATIONS[name] : null;
   if (!op) throw Object.assign(new Error('Unknown operation'), { status: 404 });
-  if ((direct && !direct.has(op.model)) || (allowed && !allowed.has(op.model))) throw Object.assign(new Error(`No access to ${op.model}`), { status: 403 });
+  const refused = [op.model, op.also].find((model) => model && ((direct && !direct.has(model)) || (allowed && !allowed.has(model))));
+  if (refused) throw Object.assign(new Error(`No access to ${refused}`), { status: 403 });
   const out = op.run(db, body ?? {});
   const { db: next, ...reply } = out?.records ? { db: out } : out;
-  return { db: next, allowed: null, reply };
+  // A link to the invoice only helps a user who has the Accounting menus.
+  const closed = direct && !direct.has('account.move') && reply.go?.startsWith('#/accounting/');
+  return { db: next, allowed: null, reply: closed ? { ...reply, go: undefined } : reply };
 }

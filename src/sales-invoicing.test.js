@@ -32,7 +32,7 @@ for (const change of ['cancel', 'delete', 'post', 'reset']) test(`regular invoic
   assert.equal(net, 1000);
 });
 
-test('advance before partial delivery is deducted without negative invoices', () => {
+test('an advance larger than what was delivered is paid back by a credit note', () => {
   const configured = write(seed(), 'product', 7, { invoice_policy: 'delivery' });
   const order = create(configured, 'sale.order', { partner_id: 3, order_line: [{ product_id: 7, qty: 10, price_unit: 100, tax: 0 }] });
   let db = run(order.db, 'sale.order', order.id, 'Confirm').db;
@@ -44,14 +44,16 @@ test('advance before partial delivery is deducted without negative invoices', ()
   deliver(5);
   db = run(db, 'sale.order', order.id, 'Create Invoice').db;
   const partial = search(db, 'account.move').filter((m) => m.sale_id === order.id).at(-1);
-  assert.equal(partial.amount_total, 0);
-  assert.equal(partial.invoice_line_ids.find((l) => l.down_payment_key).qty, -5);
+  // Odoo takes the whole advance off: 500 delivered less 1000 is a credit note of 500.
+  assert.equal(partial.move_type, 'out_refund');
+  assert.equal(partial.amount_total, 500);
+  assert.equal(partial.invoice_line_ids.find((l) => l.down_payment_key).qty, 10);
   db = run(db, 'account.move', partial.id, 'Confirm').db;
   deliver(10);
   db = run(db, 'sale.order', order.id, 'Create Invoice').db;
   const final = search(db, 'account.move').filter((m) => m.sale_id === order.id).at(-1);
-  assert.equal(final.amount_total, 0);
-  assert.equal(final.invoice_line_ids.find((l) => l.down_payment_key).qty, -5);
+  assert.equal(final.amount_total, 500);
+  assert.equal(final.invoice_line_ids.find((l) => l.down_payment_key), undefined);
 });
 
 test('draft advance posting respects partial billing and remaining invoices deduct it', () => {

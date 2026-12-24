@@ -2,6 +2,7 @@ import './models/index.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from './seed.js';
+import { creditWarning } from './models/finance.js';
 import { assetAccounts } from './test-support/asset-accounts.js';
 import { create, read, search, write } from './orm.js';
 import { models } from './registry.js';
@@ -280,8 +281,7 @@ test('10. Mixed-currency billing converts linked invoice totals into the order c
 
   // Receivable is 50 USD; remaining uninvoiced order is 100 USD - 50 USD = 50 USD.
   // Total exposure is 50 + 50 = 100 USD > 80 USD credit limit, so form.warning must still trigger.
-  const order = read(db, 'sale.order', orderId);
-  const warning = models['sale.order'].form.warning(order, db);
+  const warning = creditWarning(db, partner.id, 0);
   assert.match(warning, /has reached its credit limit of: \$80\.00\. Total amount due \(including this document\): \$100\.00/);
 });
 

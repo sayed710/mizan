@@ -583,7 +583,7 @@ const PAYMENT_WEBHOOKS_PER_WINDOW = 600;
 const ACCOUNT_FAILURES_PER_WINDOW = 50;
 const VENDOR_BILL_MAIL_PER_WINDOW = 60;
 const hits = (k) => sql.prepare('SELECT COUNT(*) AS n FROM rate_events WHERE key = ? AND at > ?').get(k, Date.now() - WINDOW).n;
-const tooMany = (k) => hits(k) >= 10;
+const tooMany = (k, max = 10) => hits(k) >= max;
 const recordFailure = (k) => writeSql('INSERT INTO rate_events (key, at) VALUES (?, ?)', k, Date.now());
 const pruneRateEvents = () => {
   try { writeSql('DELETE FROM rate_events WHERE at <= ?', Date.now() - WINDOW); }
@@ -1541,7 +1541,7 @@ async function website(req, res, path) {
   return serveStatic(req, res, access || builtIn ? 200 : 404, path === '/' ? undefined : hash);
 }
 
-const portal = createPortal({ sql, getDb: () => db, commitDb, sessionUser, allowedFor: menuModelsFor, canSee: (u, model, rec) => visibleTo(companiesFor(u), model, rec, db), clientIp, tooMany, recordFailure, readRaw, securityHeaders: SECURITY_HEADERS });
+const portal = createPortal({ sql, getDb: () => db, commitDb, sessionUser, allowedFor: menuModelsFor, canSee: (u, model, rec) => visibleTo(companiesFor(u), model, rec, db), canWrite: (u, model) => (allowedFor(u)?.has(model) ?? true) && !readOnlyFor(u)?.has(model), clientIp, tooMany, recordFailure, readRaw, securityHeaders: SECURITY_HEADERS, log });
 const signing = createSigning({ getDb: () => db, commitDb, clientIp, tooMany, recordFailure, readRaw, securityHeaders: SECURITY_HEADERS });
 
 const LOG_REQUESTS = process.env.MIZAN_LOG_REQUESTS !== '0';

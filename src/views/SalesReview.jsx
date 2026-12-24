@@ -5,7 +5,7 @@ import { commit, getDb, useDb } from '../store.js';
 import { t } from '../i18n.js';
 import { round } from '../money.js';
 import { lineUntaxed } from '../models/taxes.js';
-import { invoiceSelectedSalesOrders, qtyToInvoice } from '../models/sales.js';
+import { invoiceSelectedSalesOrders, qtyToInvoice } from '../models/sale-invoicing.js';
 import { today } from '../models/common.js';
 import { currentCompany, documentCompany } from '../models/company.js';
 import { CompanySelect, companyNegativeFormat, reportCompanyScope, reportMoney } from './reportCompany.jsx';
