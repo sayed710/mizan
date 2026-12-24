@@ -69,7 +69,7 @@ test('confirming plans the delivery by the lead times: the transfer on the earli
   const del = delivery(db, so.id);
   assert.equal(del.scheduled_date, addDays(today(), 3));
   assert.deepEqual(del.move_ids.map((m) => [m.product_id, m.date ?? null]), [[quick, null], [slow, addDays(today(), 10)]]);
-  assert.equal(del.date_deadline ?? null, null, 'without a promised date the deadline stays empty, as before');
+  assert.equal(del.date_deadline, addDays(today(), 3), 'without a promised date the deadline is the expected date');
 
   // Shipping all at once: every line is due on the latest date.
   const once = sale(db0, [{ product_id: quick }, { product_id: slow }], { picking_policy: 'one' });

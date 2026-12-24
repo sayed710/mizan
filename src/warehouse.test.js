@@ -42,7 +42,7 @@ test('seed loads and main warehouse initialization is immutable and idempotent',
 });
 
 test('without a warehouse the order hook preserves the legacy ready transfer exactly', () => {
-  const s = seed(); const db = { ...s, records: { ...s.records, 'stock.warehouse': [] } };
+  const s = seed(); const db = { ...s, records: { ...s.records, 'stock.warehouse': [], 'sale.order': s.records['sale.order'].map(({ warehouse_id: _, ...o }) => o) } };
   const args = { type: 'outgoing', partner_id: 1, origin: 'Legacy', lines: [...line(2), { product_id: 6, qty: 1 }], link: { sale_id: 1 } };
   const next = createPicking(db, args);
   const expected = create(db, 'stock.picking', { picking_type: 'outgoing', partner_id: 1, origin: 'Legacy', move_ids: line(2), state: 'ready', carrier_id: null, sale_id: 1 }).db;
@@ -227,10 +227,11 @@ test('order confirmation rejects a warehouse or warehouse location from another 
   let company, wh, sale;
   ({ db, id: company } = create(db, 'res.company', { name: 'Other Company', currency_id: read(db, 'res.company', 1).currency_id }));
   ({ db, id: wh } = create(db, 'stock.warehouse', { name: 'Other Warehouse', code: 'OTHER', company_id: company }));
-  ({ db, id: sale } = create(db, 'sale.order', { company_id: company, partner_id: 1, warehouse_id: whId(db), order_line: [{ product_id: 7, qty: 1, price_unit: 10, tax: 0 }] }));
+  ({ db, id: sale } = create(db, 'sale.order', { company_id: company, partner_id: 1, order_line: [{ product_id: 7, qty: 1, price_unit: 10, tax: 0 }] }));
   const confirm = (state) => models['sale.order'].form.buttons.find((b) => b.label === 'Confirm').run(state, read(state, 'sale.order', sale)).db;
-  assert.throws(() => confirm(db), /warehouse.*company/i);
-  db = write(db, 'sale.order', sale, { warehouse_id: wh });
+  // The form and the server refuse such a choice (sale-delivery-status.js); a stored one still stops the confirmation.
+  const foreign = { ...db, records: { ...db.records, 'sale.order': db.records['sale.order'].map((o) => (o.id === sale ? { ...o, warehouse_id: whId(db) } : o)) } };
+  assert.throws(() => confirm(foreign), /warehouse.*company/i);
   db = write(db, 'stock.warehouse', wh, { lot_stock_id: read(db, 'stock.warehouse', whId(db)).lot_stock_id });
   assert.throws(() => confirm(db), /location.*company/i);
 });

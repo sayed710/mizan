@@ -3,6 +3,7 @@ import { create, getActiveCompany, read, setActiveCompany, write } from '../orm.
 import { currentActor, employeeFor } from './actor.js';
 import { today } from './common.js';
 import { reversesFlow } from './return-chain.js';
+import { orderExpectedDate } from './sale-lead-time.js';
 import { effectivePickingType } from './stock-location.js';
 import {
   buildReturnSpec, createReturnDraft, doneQty, heldQty, partlyHeld, reservePicking, shouldAutoReserve, typedDone,
@@ -146,7 +147,8 @@ export function splitPicking(db, picking) {
   });
 }
 
-const saleDeadline = (order) => order?.commitment_date || null;
+// Odoo sale_stock: a sale's deliveries are due on the promised date, else on the order's expected date.
+const saleDeadline = (db, order) => (order ? order.commitment_date || orderExpectedDate(db, order) : null);
 const isLatePicking = (r) => Boolean(r?.date_deadline && r?.scheduled_date && r.date_deadline < r.scheduled_date);
 
 function purchaseLineDeadline(db, order, picking) {
@@ -162,7 +164,7 @@ function purchaseLineDeadline(db, order, picking) {
 function expectedPickingDeadline(db, r, before = null, ctx = null) {
   if (!r || r.return_of || r.exchange_of) return null;
   if (!before && r.backorder_id) return read(db, 'stock.picking', r.backorder_id)?.date_deadline ?? null;
-  if (r.sale_id && r.picking_type !== 'dropship') return saleDeadline(read(db, 'sale.order', r.sale_id));
+  if (r.sale_id && r.picking_type !== 'dropship') return saleDeadline(db, read(db, 'sale.order', r.sale_id));
   if (r.purchase_id && (!r.sale_id || r.picking_type === 'dropship')) {
     const po = read(db, 'purchase.order', r.purchase_id);
     const origPo = ctx?.originalDb ? read(ctx.originalDb, 'purchase.order', r.purchase_id) : null;
@@ -174,11 +176,11 @@ function expectedPickingDeadline(db, r, before = null, ctx = null) {
   return before ? (before.date_deadline ?? null) : null;
 }
 
-/** Propagate commitment_date changes on a confirmed sale order to open deliveries without moving scheduled_date. */
+/** Propagate the deadline of a confirmed sale order (promised date changed or cleared) to open deliveries without moving scheduled_date. */
 export function propagateSaleDeadlines(db, order, before, sent = null) {
   if (!before || !['sale', 'done'].includes(order.state)) return db;
-  const deadline = saleDeadline(order);
-  if ((deadline ?? null) === (saleDeadline(before) ?? null)) return db;
+  const deadline = saleDeadline(db, order);
+  if (deadline === saleDeadline(db, before)) return db;
   const pickings = (db.records['stock.picking'] ?? []).filter((p) => (
     p.sale_id === order.id && p.picking_type !== 'dropship' && OPEN.includes(p.state) && !p.return_of && !p.exchange_of && !sent?.has(p.id)
   ));
