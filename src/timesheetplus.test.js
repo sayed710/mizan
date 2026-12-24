@@ -122,7 +122,7 @@ test('delivery sync counts only validated time-billed hours on eligible service 
   assert.equal(read(db, 'sale.order', order.id).order_line[0].qty_delivered, 2); // validation already synced it
   const line = search(db, model).find((r) => r.so_id === order.id && r.so_line_index === 0 && r.validated && r.billable === 'billable_time');
   const reset = write(synced, model, line.id, { validated: false });
-  assert.equal(read(syncDelivered(reset, order.id), 'sale.order', order.id).order_line[0].qty_delivered, 0);
+  assert.equal(read(syncDelivered(reset, order.id, [0]), 'sale.order', order.id).order_line[0].qty_delivered, 0);
 });
 
 test('utilization uses inclusive weekdays, includes fixed billable work and handles zero capacity', () => {

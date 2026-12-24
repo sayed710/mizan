@@ -1,4 +1,4 @@
-import { create, getActiveCompany, read, write, writeMany } from '../orm.js';
+import { create, currentAuthor, getActiveCompany, read, search, write, writeMany } from '../orm.js';
 import { commercialPartnerId, today, validDate } from './common.js';
 import { syncPartnerBankAccounts, validatePartnerBankLines } from './partnerbank.js';
 import { creditLimitEnabled, isPartnerFollowUpPostponed, partnerFollowUpStatus, postponeFollowUp, postponeFollowUpWizardSpec, unpostponeFollowUp, updatePartnerFollowUp } from './finance.js';
@@ -9,6 +9,7 @@ import { countryIdFor, countryReferenceError, stateIdFor } from './country.js';
 import { isMethodLineJournal, preferredPaymentMethodLineError } from './paymentmethod-helpers.js';
 import { isAuditedPartner } from './auditRules.js';
 import { models } from '../registry.js';
+import { applyStageWon, daysBetween, DEFAULT_PROBABILITY, finalizeLead, guardLead, inWonStage, prepareLead, proratedRevenue, stageOnchange, stageWonChanges } from './crm-lifecycle.js';
 import { leadTeamError } from './crmteams.js';
 
 const INVOICE_SENDING_METHODS = [['email', 'Email'], ['manual', 'Download']];
@@ -688,6 +689,17 @@ export function isWonLead(db, r) {
   return r.probability === 100;
 }
 
+const isLostLead = (r) => r.active === false && (!!r.lost_reason_id || r.probability === 0);
+
+/** Opportunities of a contact and its child contacts in the allowed companies, the lost ones included. */
+function partnerOpportunities(db, partnerId) {
+  const family = partnerDescendantIds(db, partnerId);
+  // company.js cannot be imported here (it needs the finished sales models), so its companyFilter is spelled out.
+  const allowed = db.settings?.allowed_company_ids ?? [db.settings?.current_company_id ?? 1];
+  return search(db, 'crm.lead', { includeArchived: true })
+    .filter((l) => (l.company_id == null || allowed.includes(l.company_id)) && l.type !== 'lead' && family.has(l.partner_id) && (l.active !== false || isLostLead(l)));
+}
+
 /** Lead → opportunity; creates the customer from the lead's company/contact when none is set. */
 export function convertLead(db, r) {
   if (r.partner_id || !(r.partner_name || r.contact_name)) return write(db, 'crm.lead', r.id, { type: 'opportunity' });
@@ -715,6 +727,8 @@ export const crmModels = {
       team_ids: { type: 'many2many', relation: 'crm.team', label: 'Sales Teams' },
     },
     defaults: (id) => ({ sequence: id ?? 10, is_won: false, fold: false, team_ids: [], rotting_threshold_days: 0 }),
+    onWrite: applyStageWon,
+    syncEffect: { model: 'crm.lead', changes: stageWonChanges },
     list: ['name', 'sequence', 'is_won', 'fold', 'rotting_threshold_days'],
     form: {
       title: 'name',
@@ -1162,7 +1176,12 @@ export const crmModels = {
       title: 'name',
       prepare: (r, db) => (!r?.use_partner_credit_limit && creditLimitEnabled(db) ? { ...r, credit_limit: read(db, 'res.company', db?.settings?.current_company_id ?? 1)?.account_default_credit_limit ?? 0 } : r),
       smart: [
-        { label: 'Opportunities', model: 'crm.lead', field: 'partner_id', target: 'crm/pipeline' },
+        {
+          // The contact's own and its child contacts' opportunities, the lost ones included.
+          label: 'Opportunities',
+          value: (db, r) => partnerOpportunities(db, r.id).length,
+          target: (r, db) => `crm/pipeline?view=list&rel=partner_id:${[...partnerDescendantIds(db, r.id)].join(',')}&filter=won&filter=ongoing&filter=lost`,
+        },
         { label: 'Sales', model: 'sale.order', field: 'partner_id', target: 'sales/quotations' },
         {
           label: 'Invoiced',
@@ -1249,8 +1268,9 @@ export const crmModels = {
       email: { type: 'char', label: 'Email' },
       phone: { type: 'char', label: 'Phone' },
       expected_revenue: { type: 'monetary', label: 'Expected Revenue' },
-      probability: { type: 'float', label: 'Probability (%)' },
-      automated_probability: { type: 'float', label: 'Automated Probability (%)', readonly: true },
+      prorated_revenue: { type: 'monetary', label: 'Prorated Revenue', readonly: true, compute: (r, db) => proratedRevenue(db, r) },
+      probability: { type: 'float', label: 'Probability (%)', groupOperator: 'avg', copy: false },
+      automated_probability: { type: 'float', label: 'Automated Probability (%)', readonly: true, groupOperator: 'avg', copy: false },
       team_id: { type: 'many2one', relation: 'crm.team', label: 'Sales Team' },
       assign_date: { type: 'date', label: 'Assigned on', readonly: true },
       stage_id: {
@@ -1282,6 +1302,10 @@ export const crmModels = {
       user: { type: 'char', label: 'Salesperson' },
       date_deadline: { type: 'date', label: 'Expected Closing' },
       create_date: { type: 'date', label: 'Created on', readonly: true },
+      date_conversion: { type: 'date', label: 'Conversion Date', readonly: true },
+      date_closed: { type: 'date', label: 'Closed Date', readonly: true },
+      day_open: { type: 'integer', label: 'Days to Assign', readonly: true, measure: true, groupOperator: 'avg', compute: (r) => daysBetween(r.create_date, r.assign_date) },
+      day_close: { type: 'integer', label: 'Days to Close', readonly: true, measure: true, groupOperator: 'avg', compute: (r) => daysBetween(r.create_date, r.date_closed) },
       priority: { type: 'priority', label: 'Priority' },
       tag_ids: { type: 'tags', label: 'Tags' },
       description: { type: 'text', label: 'Notes' },
@@ -1297,38 +1321,33 @@ export const crmModels = {
       medium: { type: 'selection', label: 'Medium', options: [['email', 'Email'], ['phone', 'Phone'], ['website', 'Website'], ['social', 'Social Media'], ['referral', 'Referral']] },
       source: { type: 'char', label: 'Source' },
     },
-    onchange: (r, key, db) => {
-      if (key === 'stage_id') {
-        const stage = typeof r.stage_id === 'number'
-          ? (db.records['crm.stage'] ?? []).find((s) => s.id === r.stage_id)
-          : (db.records['crm.stage'] ?? []).find((s) => s.name?.toLowerCase() === String(r.stage_id).toLowerCase());
-        const won = stage?.is_won || r.stage_id === 'won';
-        const legacyProbs = { new: 10, qualified: 30, proposition: 60, won: 100, 1: 10, 2: 30, 3: 60 };
-        return {
-          date_last_stage_update: today(),
-          probability: won ? 100 : (legacyProbs[r.stage_id] ?? r.probability),
-        };
-      }
+    onchange: (r, key, db, ctx) => {
+      if (key === 'stage_id') return stageOnchange(db, r, ctx?.previous);
       if (key !== 'partner_id' || !r.partner_id) return {};
       const p = (db.records['res.partner'] ?? []).find((x) => x.id === r.partner_id);
       return p ? { email: r.email || p.email || '', phone: r.phone || p.phone || '' } : {};
     },
-    defaults: () => ({ type: 'opportunity', probability: 10, user: 'Admin', priority: 0, tag_ids: [], create_date: today(), date_last_stage_update: today() }),
+    defaults: () => ({ type: 'opportunity', probability: DEFAULT_PROBABILITY, user: currentAuthor(), priority: 0, tag_ids: [], create_date: today(), date_last_stage_update: today() }),
+    // A lead created through the API waits unassigned, so the teams' rules can hand it out.
+    creatorDefaults: () => ({ user: '' }),
     createDefaults: (db, vals) => ({ stage_id: defaultStage(db, 'crm.stage', 'team_ids', vals.team_id) }),
-    guard: leadTeamError,
+    prepareCreate: prepareLead,
+    finalizeWrite: finalizeLead,
+    guard: (db, before, r, ...more) => guardLead(db, before, r) ?? leadTeamError(db, before, r, ...more),
     filters: [
-      [{ id: 'mine', label: 'My Pipeline', fn: (r) => r.user === 'Admin' }, { id: 'unassigned', label: 'Unassigned', fn: (r) => !r.user }],
+      [{ id: 'mine', label: 'My Pipeline', fn: (r) => r.user === currentAuthor() }, { id: 'unassigned', label: 'Unassigned', fn: (r) => !r.user }],
       [
         { id: 'won', label: 'Won', fn: (r) => r.is_won_stage },
         { id: 'ongoing', label: 'Ongoing', fn: (r) => r.active !== false && !r.is_won_stage },
-        { id: 'overdue', label: 'Overdue', fn: (r) => r.active !== false && r.date_deadline && r.date_deadline < today() },
+        { id: 'overdue', label: 'Overdue', fn: (r) => r.active !== false && !r.is_won_stage && !r.date_closed && r.date_deadline && r.date_deadline < today() },
         { id: 'rotting', label: 'Rotting', fn: (r) => !!r.is_rotting },
+        { id: 'lost', label: 'Lost', includeArchived: true, fn: isLostLead },
       ],
       [
-        { id: 'lost', label: 'Lost', fn: (r) => r.active === false && !!r.lost_reason_id },
+        { id: 'upcoming', label: 'Upcoming Closings', fn: (r) => !r.date_deadline || r.date_deadline >= `${today().slice(0, 7)}-01` },
       ],
     ],
-    groupBys: ['stage_id', 'user', 'partner_id', 'lost_reason_id', 'medium', 'date_deadline', 'create_date'],
+    groupBys: ['stage_id', 'user', 'partner_id', 'lost_reason_id', 'medium', 'date_deadline', 'create_date', 'date_closed'],
     kanban: {
       groupBy: 'stage_id',
       title: 'name',
@@ -1364,7 +1383,7 @@ export const crmModels = {
         },
         {
           label: 'Lost',
-          when: (r) => r.active !== false,
+          when: (r, db) => r.active !== false && !inWonStage(db, r),
           wizard: () => ({
             title: 'Lost Reason',
             fields: [
@@ -1379,6 +1398,7 @@ export const crmModels = {
               db: write(db, 'crm.lead', r.id, {
                 active: false,
                 probability: 0,
+                automated_probability: 0,
                 lost_reason_id: reasonId,
                 lost_feedback: v.lost_feedback ?? '',
               }),
@@ -1391,12 +1411,12 @@ export const crmModels = {
       smart: [{ label: 'Quotations', model: 'sale.order', field: 'opportunity_id', target: 'sales/quotations', sum: 'amount_total' }],
       title: 'name',
       groups: [
-        ['expected_revenue', 'probability', 'automated_probability', 'partner_id', 'email', 'phone'],
+        ['expected_revenue', 'prorated_revenue', 'probability', 'automated_probability', 'partner_id', 'email', 'phone'],
         ['team_id', 'user', 'date_deadline', 'priority', 'tag_ids'],
       ],
       tabs: [
         { label: 'Notes', fields: ['description'] },
-        { label: 'Extra Info', fields: ['partner_name', 'contact_name', 'website', 'street', 'city', 'country', 'campaign_id', 'medium', 'source', 'lost_reason_id', 'lost_feedback', 'date_last_stage_update'] },
+        { label: 'Extra Info', fields: ['partner_name', 'contact_name', 'website', 'street', 'city', 'country', 'campaign_id', 'medium', 'source', 'lost_reason_id', 'lost_feedback', 'date_last_stage_update', 'date_conversion', 'assign_date', 'day_open', 'date_closed', 'day_close'] },
       ],
       chatter: true,
     },

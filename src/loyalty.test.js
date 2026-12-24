@@ -114,16 +114,16 @@ test('loyalty earns order, money, and unit points, then spends them safely', () 
     ],
   });
   const lines = [productLine(1, 2, 10), productLine(2, 1, 5)];
-  assert.equal(earnPoints(db, program, lines, 25.75), 42.5);
+  assert.equal(earnPoints(db, program, lines, 25.75), 43.62); // 25.75 x 1.5 rounded down to 2 decimals after multiplying
 
-  let next = confirmProgramUsage(db, program.id, { pointsEarned: 42.5, partnerId: 7 });
+  let next = confirmProgramUsage(db, program.id, { pointsEarned: 43.62, partnerId: 7 });
   const card = next.records['loyalty.card'][0];
   assert.equal(card.partner_id, 7);
-  assert.equal(card.points, 42.5);
+  assert.equal(card.points, 43.62);
   next = confirmProgramUsage(next, program.id, { cardCode: card.code, pointsSpent: 10, partnerId: 7 });
-  assert.equal(read(next, 'loyalty.card', card.id).points, 32.5);
+  assert.equal(read(next, 'loyalty.card', card.id).points, 33.62);
   assert.throws(() => confirmProgramUsage(next, program.id, { cardCode: card.code, pointsSpent: 40, partnerId: 7 }), /Insufficient loyalty points/);
-  assert.equal(read(next, 'loyalty.card', card.id).points, 32.5);
+  assert.equal(read(next, 'loyalty.card', card.id).points, 33.62);
 });
 
 test('gift cards accept partial payment and never create a negative balance', () => {

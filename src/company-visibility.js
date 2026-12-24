@@ -15,7 +15,7 @@ export const VISIBILITY_SHARED_MODELS = new Set(['res.bank', 'res.partner', 'res
  * Records whose company is optional: an empty company shares the record with every company, a set one keeps it to that
  * company (Odoo's product_supplierinfo_comp_rule: company_id = False or one of the user's companies).
  */
-export const OPTIONAL_COMPANY_MODELS = new Set(['product.supplierinfo', 'stock.storage.category', 'crm.team', 'delivery.carrier']);
+export const OPTIONAL_COMPANY_MODELS = new Set(['product.supplierinfo', 'stock.storage.category', 'crm.team', 'loyalty.program', 'loyalty.card', 'delivery.carrier']);
 /** Group-wide reports hold every company's figures, so only users without a company limit may use them. */
 export const GROUP_WIDE_MODELS = new Set(['consolidation.chart', 'consolidation.period']);
 

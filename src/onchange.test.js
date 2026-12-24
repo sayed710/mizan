@@ -4,11 +4,11 @@ import { read, write } from './orm.js';
 import { models } from './models/index.js';
 import { seed } from './seed.js';
 
-test('moving a lead to another stage updates its probability (also outside the form)', () => {
-  const db = write(seed(), 'crm.lead', 1, { stage_id: 'proposition' });
-  assert.equal(read(db, 'crm.lead', 1).probability, 60);
-  const won = write(db, 'crm.lead', 1, { stage_id: 'won', probability: 95 }); // explicit value wins
-  assert.equal(read(won, 'crm.lead', 1).probability, 95);
+test('moving a lead between open stages keeps its probability; a won stage sets 100 (also outside the form)', () => {
+  const db = write(seed(), 'crm.lead', 1, { stage_id: 'proposition', probability: 80 });
+  assert.equal(read(write(db, 'crm.lead', 1, { stage_id: 'qualified' }), 'crm.lead', 1).probability, 80);
+  const won = write(db, 'crm.lead', 1, { stage_id: 'won', probability: 95 });
+  assert.equal(read(won, 'crm.lead', 1).probability, 100);
 });
 
 test('choosing a customer fills the quotation pricelist and the lead contact details', () => {

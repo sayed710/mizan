@@ -134,13 +134,15 @@ export function billableHours(db, saleOrderId) {
   });
 }
 
-/** Replace eligible service delivered quantities with validated timesheet hours. */
-export function syncDelivered(db, saleOrderId) {
+/** Replace eligible service delivered quantities with validated timesheet hours. `released` lines just lost one. */
+export function syncDelivered(db, saleOrderId, released = []) {
   const hours = billableHours(db, saleOrderId);
   const order = read(db, 'sale.order', saleOrderId);
+  // A line without validated billable time keeps what was typed by hand.
+  const timed = new Set([...released, ...search(db, model).filter((r) => isTimesheet(r) && r.validated && r.billable === 'billable_time' && r.so_id === saleOrderId).map((r) => r.so_line_index)]);
   const order_line = (order.order_line ?? []).map((line, index) => {
     const product = read(db, 'product', line.product_id);
-    return product && product.type !== 'goods' && product.invoice_policy === 'delivery' ? { ...line, qty_delivered: hours[index] } : line;
+    return timed.has(index) && product && product.type !== 'goods' && product.invoice_policy === 'delivery' ? { ...line, qty_delivered: hours[index] } : line;
   });
   return write(db, 'sale.order', saleOrderId, { order_line });
 }
@@ -198,7 +200,7 @@ export const timesheetPlusModels = {
         { label: 'Reset to Draft', admin: true, when: (r) => isTimesheet(r) && r.validated, run: (db, r) => {
           // Un-validated hours stop counting as delivered on the sales order.
           const reset = write(db, model, r.id, { validated: false, validated_by: '', validated_on: null });
-          return { db: r.so_id ? syncDelivered(reset, r.so_id) : reset };
+          return { db: r.so_id ? syncDelivered(reset, r.so_id, r.billable === 'billable_time' ? [r.so_line_index] : []) : reset };
         } },
         { label: 'Start Timer', when: (r) => isTimesheet(r) && !r.validated && !r.timer_start, run: (db, r) => ({ db: write(db, model, r.id, { timer_start: new Date().toISOString(), amount: cost(db, r) }) }) },
         { label: 'Stop Timer', when: (r) => isTimesheet(r) && !!r.timer_start, run: (db, r) => ({ db: stopTimer(db, r.id, new Date().toISOString()) }) },

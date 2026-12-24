@@ -5,7 +5,8 @@
 import { read } from '../orm.js';
 import { today } from './common.js';
 import { reversesFlow } from './return-chain.js';
-import { linesWithAddedQty, linesWithRemovedQty, purchaseLinesInvoicedOver } from './sales.js';
+import { purchaseLinesInvoicedOver } from './sale-invoicing.js';
+import { linesWithAddedQty, linesWithRemovedQty } from './sales.js';
 import { isSectionOrNote } from './taxes.js';
 
 const records = (db, model) => db.records?.[model] ?? [];
