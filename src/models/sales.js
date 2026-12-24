@@ -165,7 +165,7 @@ export function linesAddedByDelivery(db, before, r) {
     // The whole line is the generated one, apart from its key, its quantities, which other rules check, and the lead time
     // the product had when it was delivered.
     const filled = (v) => (!v || (typeof v === 'object' && !Object.keys(v).length) ? null : v);
-    return Boolean(expected) && Object.keys({ ...expected, ...line }).filter((k) => !['sale_line_key', 'qty_delivered', 'qty_invoiced', 'customer_lead'].includes(k))
+    return Boolean(expected) && Object.keys({ ...expected, ...line }).filter((k) => !['sale_line_key', 'qty_delivered', 'qty_invoiced', 'customer_lead', 'purchase_price'].includes(k))
       .every((k) => stableValue(filled(line[k])) === stableValue(filled(expected[k])));
   });
 }

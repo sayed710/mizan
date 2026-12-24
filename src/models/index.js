@@ -95,7 +95,7 @@ import { ecommerceModels } from './ecommerce.js';
 import { blogModels } from './blog.js';
 import { appointmentModels } from './appointments.js';
 import { whatsappModels } from './whatsapp.js';
-import { appOpen } from '../access.js';
+import { appOpen, canSeeCost } from '../access.js';
 import { today } from './common.js';
 import { companyModels, withCompany } from './company.js';
 import { withLocks } from './locks.js';
@@ -149,6 +149,7 @@ import { extendPickingForCorrectDone } from './picking-correct-done.js';
 import { viewDiagramButton } from './stock-rules-report.js';
 import { extendPickingForAvailability } from './picking-availability.js';
 import { extendPickingForAllocation } from './allocation.js';
+import { extendSaleOrderForMargins, hideLineCosts } from './saleMargin.js';
 
 // Generic entry menus search like Journal Entries, not like invoices.
 const entriesSearch = Object.fromEntries(['searchFields', 'filters', 'groupBys', 'groupByLabels'].filter((k) => k in journalEntriesView).map((k) => [k, journalEntriesView[k]]));
@@ -213,6 +214,7 @@ MODEL_MODULES.productStockFigureModels = productStockFigureModels(MODEL_MODULES.
 MODEL_MODULES.pickingAvailabilityModels = {
   get 'stock.picking'() { return extendPickingForAllocation(extendPickingForAvailability(MODEL_MODULES.inventoryInfoModels['stock.picking'])); },
 };
+MODEL_MODULES.saleMarginModels = { get 'sale.order'() { return extendSaleOrderForMargins(MODEL_MODULES.saleOrderControlModels['sale.order']); } };
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.
@@ -1131,7 +1133,8 @@ export function scopedWritableModels(appIds, diff, db) {
 /** `db` without the private employee fields the apps in `appIds` may not see. */
 /** Redacts a user's snapshot; models they may only read for the Accounting audit file lose their chatter too. */
 export function redactForApps(db, appIds, login = null) {
-  const out = redactRecordsForApps(db, appIds, login);
+  const redacted = redactRecordsForApps(db, appIds, login);
+  const out = canSeeCost(db, { apps: appIds }) ? redacted : hideLineCosts(redacted);
   const auditOnly = new Set(appIds ? Object.keys(ACCOUNTING_AUDIT_READS).filter((model) => auditReadOnly(appIds, model)) : []);
   if (!auditOnly.size || !out.messages) return out;
   return { ...out, messages: out.messages.filter((m) => !auditOnly.has(m.model)) };

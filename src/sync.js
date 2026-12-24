@@ -1,6 +1,8 @@
 import { INVENTORY_FEATURE_KEYS, resolveInventoryFeaturePatch } from './models/inventory-features.js';
 import { countedLocationsInDiff, locationStampedByCount } from './models/inventory-schedule.js';
 import { validSignatureImage } from './models/signatureImage.js';
+import { canSeeCost } from './access.js';
+import { keepStoredCosts, withoutLineCosts } from './models/saleMargin.js';
 import { assetHasSourceMove } from './models/assetLedger.js';
 import { enableDeliveredInterimReconciliation } from './models/angloSaxonAccounts.js';
 import { returnSourceLayers } from './models/valuation.js';
@@ -1228,6 +1230,7 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
     if (readOnly?.has(model)) throw new Error(`Only Accounting users can change ${models[model].label}`);
   };
   installCustomFields(db.settings?.customFields);
+  const hideCosts = !canSeeCost(db, { isAdmin, apps });
   // Apply every upsert first, then validate each record against the complete result: a change spanning models
   // (an expense and the report it joins) must not be judged against a half-applied diff.
   let records = { ...db.records };
@@ -1307,7 +1310,10 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
           ? (({ is_cash_difference, ...rest }) => rest)(submitted)
           : submitted;
       const visiblePrior = companies && prior ? scopeNestedCompanyArrays(model, prior, companies) : prior;
-      const cleaned = cleanRecord(model, merge(model, prior, input, d.bases?.[model]?.[raw.id], visiblePrior));
+      // A user who may not see costs works on orders without them: what they send is compared and merged that way, so
+      // a missing cost is no change, and the costs are put back below.
+      const seenAs = model === 'sale.order' && hideCosts ? withoutLineCosts : (record) => record;
+      const cleaned = cleanRecord(model, merge(model, prior, seenAs(input), seenAs(d.bases?.[model]?.[raw.id]), seenAs(visiblePrior)));
       if (model === 'account.move' && cleaned.state === 'draft' && cleaned.posting_order != null && (!submitted || submitted.posting_order === undefined)) delete cleaned.posting_order;
       if (companies) scopeNestedCompanyArrays(model, cleaned, companies, { prior, submitted, write: true });
       // Server-owned values (e.g. currency rate write_date) are recomputed from the stored record, never trusted from the client.
@@ -1339,6 +1345,18 @@ export function applyDiff(db, d, { author, isAdmin = false, allowed = null, logi
       if (at < 0) changed.push([target, next]); else changed[at] = [target, next];
       return next;
     }) };
+  }
+  // Once every upsert is in (a delivery's valuation layers included), orders get the costs their author may not set.
+  if (hideCosts) {
+    for (let i = 0; i < changed.length; i += 1) {
+      const [model, order] = changed[i];
+      if (model !== 'sale.order') continue;
+      const before = (db.records[model] ?? []).find((r) => r.id === order.id);
+      records = keepStoredCosts({ ...db, records }, order.id, before).records;
+      const kept = records[model].find((r) => r.id === order.id);
+      growth += json(kept) - json(order);
+      changed[i] = [model, kept];
+    }
   }
   // Reconstruct provenance only for new exchange entries referenced by newly added application rows.
   const oldMoves = byId(db.records['account.move']);

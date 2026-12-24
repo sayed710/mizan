@@ -98,7 +98,7 @@ function downPaymentLines(db, order, method, input) {
   if (!accountRecord || accountRecord.active === false || !accountInCompany(accountRecord, order.company_id ?? 1)) throw new Error(`Configure the down payment account on company ${company?.name ?? order.company_id ?? 1}`);
   // The invoice copies the order's fiscal position, so the configured account is mapped once here and posts as stored.
   const account = mapLineAccount(db, order, accountRecord.id);
-  const lines = order.order_line.filter((l) => Number(l.qty) > 0).map(({ qty_invoiced, qty_delivered, sale_line_key, purchase_method, product_id, uom_id, ...line }) => ({
+  const lines = order.order_line.filter((l) => Number(l.qty) > 0).map(({ qty_invoiced, qty_delivered, sale_line_key, purchase_method, purchase_price, product_id, uom_id, ...line }) => ({
     // The advance posts on its own account; the order line's product and unit stay aside so e-invoices can still name the item.
     ...line, name: 'Down Payment', down_payment_product_id: product_id ?? null, down_payment_uom_id: uom_id ?? null, account_id: account, account_fiscal_position_id: order.fiscal_position_id ?? null, qty: Number(line.qty) * ratio, down_payment_key: crypto.randomUUID(),
   }));
@@ -169,7 +169,7 @@ export function invoiceFrom(db, order, moveType, originField, options = {}) {
     // Goods taken back after invoicing are billed as a negative quantity; a vendor bill only takes what is left to bill.
     .filter((l) => (moveType === 'out_invoice' ? Math.abs(l.qty) > 1e-9 : l.qty > 0))
     // A line without its own description is labelled with the product, as when the product is picked on the invoice.
-    .map(({ qty_invoiced, qty_delivered, purchase_method, ...l }) => (l.name?.trim() || !l.product_id ? l : { ...l, name: read(db, 'product', l.product_id)?.name || '' }))
+    .map(({ qty_invoiced, qty_delivered, purchase_method, purchase_price, ...l }) => (l.name?.trim() || !l.product_id ? l : { ...l, name: read(db, 'product', l.product_id)?.name || '' }))
     // A bill line keeps the link to its order line; receipt and billing bookkeeping stays on the order.
     .map((l) => (moveType === 'in_invoice' ? billLineOf(l) : l));
   if (method !== 'regular') lines = downPaymentLines(db, order, method, options.amount);

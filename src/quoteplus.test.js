@@ -52,7 +52,7 @@ test('optional products are added once with their original price and discount an
   const q = quote({ order_line: [{ product_id: 6, qty: 2, price_unit: 100, tax: 14 }], option_ids: [{ product_id: 1, name: 'Chair', qty: 3, price_unit: 77, discount: 12, tax: 14 }] });
   const after = addOption(q.db, q.id, 0);
   const r = read(after, 'sale.order', q.id);
-  assert.deepEqual(r.order_line[1], { product_id: 1, name: 'Chair', qty: 3, price_unit: 77, discount: 12, tax: 14 });
+  assert.deepEqual(r.order_line[1], { product_id: 1, name: 'Chair', qty: 3, price_unit: 77, discount: 12, tax: 14, purchase_price: 120 });
   assert.equal(r.option_ids[0].is_present, true);
   assert.strictEqual(addOption(after, q.id, 0), after);
   const compute = definition.fields.option_ids.fields.is_present.compute;

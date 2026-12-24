@@ -225,7 +225,7 @@ export function seed() {
   const so2rec = read(db, 'sale.order', so2);
   const inv1 = add('account.move', {
     move_type: 'out_invoice', partner_id: 4, sale_id: so2, invoice_origin: so2rec.name,
-    invoice_date: addDays(today(), -18), invoice_date_due: addDays(today(), 12), invoice_line_ids: so2rec.order_line,
+    invoice_date: addDays(today(), -18), invoice_date_due: addDays(today(), 12), invoice_line_ids: so2rec.order_line.map(({ purchase_price, ...line }) => line),
   });
   db = postMove(db, inv1);
   db = payMove(db, inv1, read(db, 'account.move', inv1).amount_total, addDays(today(), -5));
