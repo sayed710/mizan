@@ -114,7 +114,8 @@ test('anglo-saxon COGS: the returned and shipped-again units are invoiced at wha
   db = run(db, 'sale.order', f.so, 'Create Invoice');
   const second = search(db, 'account.move').filter((m) => m.sale_id === f.so && m.move_type === 'out_invoice').at(-1);
   assert.notEqual(second.id, invoice.id);
-  db = postMove(db, second.id);
+  // Posted by the same user the diff is synced as: the invoice carries the order's salesperson, who signs it.
+  db = postMove(db, second.id, ADMIN);
   assert.equal(cogs(second.id).debit, 80);
   const output = read(db, 'res.company', 1).account_stock_output_id;
   const net = [f.delivery, ret.id, again.id].map((id) => search(db, 'stock.valuation.layer').find((l) => l.picking_id === id).move_id)

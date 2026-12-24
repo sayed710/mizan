@@ -12,7 +12,7 @@ import { accountId, journalId } from './models/ledger.js';
 import { migrate } from './migrations.js';
 import { diffDb, applyDiff } from './sync.js';
 import { createCompanyWithDefaultInvoiceJournals } from './test-support/accounting-company.js';
-import { invoiceSelectedSalesOrders } from './models/sales.js';
+import { invoiceSelectedSalesOrders } from './models/sale-invoicing.js';
 import { find, setupDom } from './test-support/dom.js';
 
 register(new URL('../scripts/jsx-loader.mjs', import.meta.url));

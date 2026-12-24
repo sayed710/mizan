@@ -215,19 +215,22 @@ export const quotePlusModels = {
             if (v.index == null || v.index === '') throw new Error('Choose an optional product');
             return { db: addOption(db, r.id, Number(v.index)) };
           } },
-        { label: 'Sign', when: editable,
+        { label: 'Sign', server: '/api/op/sale.sign', when: editable,
           wizard: (db, r) => ({ title: 'Sign', fields: [
             { name: 'name', type: 'char', label: 'Signer Name', required: true },
             ...(r.signature ? [] : [{ name: 'signature', type: 'char', label: 'Signature', required: true }]),
           ] }),
           run: (db, r, v = {}) => ({ db: signQuote(db, r.id, { name: v.name, signature: r.signature || v.signature }) }) },
-        { label: 'Register Prepayment', server: '/api/op/sale.prepay', prompt: 'Prepayment amount', promptDefault: (r) => String(prepaymentAmount(r)), when: (r) => editable(r) && r.require_payment,
+        { label: 'Register Prepayment', app: 'accounting', server: '/api/op/sale.prepay', prompt: 'Prepayment amount', promptDefault: (r) => String(prepaymentAmount(r)), when: (r) => editable(r) && r.require_payment,
           wizard: (db, r) => ({ title: 'Register Prepayment', fields: [
             { name: 'amount', type: 'char', label: 'Amount', required: true, default: String(prepaymentAmount(r, db)) },
           ] }),
           run: (db, r, v = {}) => {
             const amount = promptedAmount(v.amount);
             if (amount == null) throw new Error('Enter the prepayment amount');
+            // By hand only: the customer's own online payment goes through payQuote without this cap.
+            const currency = documentCurrency(db, r);
+            if (roundCurrency(amount, currency) > amounts(r.order_line ?? [], currency).total) throw new Error('The prepayment cannot be above the order total');
             return { db: payQuote(db, r.id, amount) };
           } },
       ],

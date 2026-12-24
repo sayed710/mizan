@@ -132,6 +132,7 @@ import { pickingTypeModels } from './picking-type.js';
 import { productionWarehouseModels } from './production-warehouse.js';
 import { exportModels } from './exports.js';
 import { purchaseOrderControlModels } from './purchase-order-control.js';
+import { extendSaleOrderControl } from './sale-order-control.js';
 import { purchaseReportModels } from './purchaseReport.js';
 import { movesAnalysisModels } from './moves-analysis.js';
 import { purchaseVendorModels } from './purchaseVendor.js';
@@ -193,6 +194,9 @@ MODEL_MODULES.pickingCorrectionModels = {
   get 'sale.order'() { return extendSaleOrderForDeadlines(quotePlusModels['sale.order']); },
   get 'purchase.order'() { return extendPurchaseOrderForDeadlines(purchaseAccountingModels['purchase.order']); },
 };
+MODEL_MODULES.saleOrderControlModels = {
+  get 'sale.order'() { return extendSaleOrderControl(MODEL_MODULES.pickingCorrectionModels['sale.order']); },
+};
 MODEL_MODULES.productQuantityModels = {
   get product() { return extendProductForLotProperties(extendProductForReplenish(productQuantityModels.product)); },
 };
@@ -210,7 +214,7 @@ MODEL_MODULES.productStockFigureModels = productStockFigureModels(MODEL_MODULES.
 MODEL_MODULES.pickingAvailabilityModels = {
   get 'stock.picking'() { return extendPickingForAllocation(extendPickingForAvailability(MODEL_MODULES.inventoryInfoModels['stock.picking'])); },
 };
-MODEL_MODULES.saleMarginModels = { get 'sale.order'() { return extendSaleOrderForMargins(MODEL_MODULES.pickingCorrectionModels['sale.order']); } };
+MODEL_MODULES.saleMarginModels = { get 'sale.order'() { return extendSaleOrderForMargins(MODEL_MODULES.saleOrderControlModels['sale.order']); } };
 export const models = registerModels(withLocks(withCompany(composeModels(MODEL_MODULES))));
 
 // Added here: it needs the finished purchase.order, which itself builds on accounting.js.

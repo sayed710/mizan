@@ -6,6 +6,8 @@
 const m2o = (relation, label) => ({ type: 'many2one', relation, label, readonly: true, hidden: true });
 const hidden = (type, label, extra = {}) => ({ type, label, readonly: true, hidden: true, ...extra });
 const PURCHASE_METHOD = [['purchase', 'On ordered quantities'], ['receive', 'On received quantities']];
+// loyalty.js: a line created by a promotion, coupon, loyalty reward or gift card.
+const REWARD_LINE = { is_reward: hidden('boolean', 'Rewards'), program_id: m2o('loyalty.program', 'Program') };
 
 /** Top-level fields per model. */
 const FIELDS = {
@@ -88,8 +90,11 @@ const LINE_FIELDS = {
   },
   'purchase.order': { order_line: { purchase_method: hidden('selection', 'Bill Control', { options: PURCHASE_METHOD }), orderpoint_id: m2o('stock.warehouse.orderpoint', 'Reordering Rule'), move_dest_picking_id: m2o('stock.picking', 'Downstream Transfer') } },
   'repair.order': { operations: { tax: hidden('float', 'Tax %') } },
+  // Copied from the order line. Plain ids, so invoicing apps do not get the loyalty models as relation targets.
+  'account.move': { invoice_line_ids: { is_reward: hidden('boolean', 'Rewards'), program_id: hidden('integer', 'Program'), coupon_id: hidden('integer', 'Code') } },
+  'pos.order': { lines: REWARD_LINE },
   // is_downpayment: Odoo's down payment order line; invoiced quantities and the sales review reports skip it (sales.js, SalesReview.jsx).
-  'sale.order': { order_line: { name: hidden('char', 'Description', { readonly: false }), expense_id: m2o('hr.expense', 'Expense'), is_downpayment: hidden('boolean', 'Down Payment') } },
+  'sale.order': { order_line: { name: hidden('char', 'Description', { readonly: false }), expense_id: m2o('hr.expense', 'Expense'), is_downpayment: hidden('boolean', 'Down Payment'), ...REWARD_LINE, coupon_id: m2o('loyalty.card', 'Code') } },
   // date: a purchase move's planned date (its line's expected arrival), which schedules its backorder (purchase-receipts.js).
   'stock.picking': { move_ids: { lot_id: m2o('stock.lot', 'Lot/Serial Number'), date: hidden('date', 'Scheduled Date') } },
 };
