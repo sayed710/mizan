@@ -696,7 +696,6 @@ const groupKey = (field, v) => {
     return String(v).slice(0, 7);
   }
   if (field.type === 'boolean') return !!v;
-  if (field.type === 'many2many') return Array.isArray(v) && v.length ? [...v].sort((a, b) => a - b).join(',') : false;
   return v ?? false;
 };
 
@@ -708,13 +707,9 @@ export function groupLabel(db, field, key) {
       if (field.groupInterval === 'week') return `W${Number(String(key).slice(6))} ${String(key).slice(0, 4)}`;
       return new Date(key + '-01T00:00').toLocaleDateString(dateLocale, { month: 'long', year: 'numeric' });
     case 'selection': return field.options.find((o) => o[0] === key)?.[1] ?? key;
-    case 'many2one': {
+    case 'many2one': case 'many2many': {
       const rec = read(db, field.relation, key);
       return rec?.display_name ?? rec?.name ?? 'None';
-    }
-    case 'many2many': {
-      const names = String(key).split(',').map((id) => read(db, field.relation, Number(id))?.name).filter(Boolean);
-      return names.length ? names.join(', ') : 'None';
     }
     case 'boolean': return 'Yes';
     default: return String(key);
@@ -723,7 +718,8 @@ export function groupLabel(db, field, key) {
 
 /**
  * Group records by a field. Selection groups follow option order and include empty options;
- * dates group by month (chronological); others sort by label with "None" last.
+ * dates group by month (chronological); others sort by label with "None" last. A record with several many2many values
+ * is in the group of each (as Odoo), so such groups can add up to more than the total.
  * @returns {{key: any, label: string, records: object[]}[]}
  */
 export function groupRecords(db, model, records, name, context = {}) {
@@ -750,6 +746,10 @@ export function groupRecords(db, model, records, name, context = {}) {
   for (const r of records) {
     // A lazy field read through the ORM carries its own getter that keeps the first value: grouping reuses it.
     const value = !field.compute ? r[name] : field.lazy && Object.getOwnPropertyDescriptor(r, name)?.get ? r[name] : field.compute(r, db);
+    if (field.type === 'many2many') {
+      for (const id of value?.length ? new Set(value) : [false]) buckets.set(id, [...(buckets.get(id) ?? []), r]);
+      continue;
+    }
     let k = groupKey(field, value);
     if (isStageRel && typeof k === 'string') {
       const match = stageList.find((s) => s.name.toLowerCase() === k.toLowerCase() || (k === 'won' && s.is_won));
@@ -765,13 +765,14 @@ export function groupRecords(db, model, records, name, context = {}) {
   return groups.sort((a, b) => rank(a).localeCompare(rank(b)));
 }
 
-/** Aggregate a numeric field (sum, or mean of available numeric values when `groupOperator: 'avg'`), or the record count for "__count". */
+/** Aggregate a numeric field (sum, or mean of available numeric values when `groupOperator: 'avg'`, or number of different values when 'count_distinct'), or the record count for "__count". */
 export function aggregate(records, measure, model = null) {
   if (measure === '__count') return records.length;
   if (model && (models[model]?.fields?.[measure]?.groupOperator === false || models[model]?.fields?.[measure]?.measure === false)) return null;
   // `unavailableIfNull` (true, or the name of the field to check): one unavailable row makes the group unavailable.
   const guard = model ? models[model]?.fields?.[measure]?.unavailableIfNull : null;
   if (guard && records.some((r) => r[guard === true ? measure : guard] == null)) return null;
+  if (model && models[model]?.fields?.[measure]?.groupOperator === 'count_distinct') return new Set(records.map((r) => r[measure]).filter((v) => v != null)).size;
   if (model && models[model]?.fields?.[measure]?.groupOperator === 'avg') {
     // `avgWeight`: weight each value by another numeric field (e.g. an average cost by ordered quantity).
     const weight = models[model].fields[measure].avgWeight;
