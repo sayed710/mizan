@@ -451,11 +451,11 @@ export function confirmProgramUsage(db, programId, { cardCode, pointsSpent = 0, 
  * Add what a confirmed order earns in the customer's loyalty programs to its uses (Odoo sale_loyalty). Money spent with
  * gift cards earns nothing; discounts lower what was paid; delivery does not count.
  */
-function withEarned(db, order, uses, lines) {
+function withEarned(db, order, uses, lines, date = today()) {
   if (order.partner_id == null) return uses;
   const goods = lines.filter((line) => !line.is_delivery);
   const paid = amounts(goods.filter((line) => !(line.is_reward && read(db, 'loyalty.program', line.program_id)?.program_type === 'gift_card'))).total;
-  return applicablePrograms(db, order, { lines: goods, date: today(), channel: 'sale' })
+  return applicablePrograms(db, order, { lines: goods, date, channel: 'sale' })
     .filter((program) => program.program_type === 'loyalty' && program.trigger !== 'with_code')
     .reduce((list, program) => {
       const earned = earnPoints(db, program, goods, paid);
@@ -530,9 +530,9 @@ function keepsRewards(before, order) {
   });
 }
 
-// What rewards are computed from (company, currency, customer, goods); lines without a quantity (sections, down payments) add nothing.
+// What rewards are computed from (company, currency, customer, goods in their order); lines without a quantity (sections, down payments) add nothing.
 const goodsKey = (order) => JSON.stringify([order?.company_id ?? 1, order?.currency_id ?? null, order?.partner_id ?? null,
-  (order?.order_line ?? []).filter((line) => !line.is_reward && numeric(line.qty)).map((line) => `${lineKey(line)}${line.is_delivery ? ' delivery' : ''}`).sort()]);
+  (order?.order_line ?? []).filter((line) => !line.is_reward && numeric(line.qty)).map((line) => `${lineKey(line)}${line.is_delivery ? ' delivery' : ''}`)]);
 const stable = (value) => JSON.stringify(value, (key, item) => (item && typeof item === 'object' && !Array.isArray(item)
   ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item));
 
@@ -591,6 +591,14 @@ function forgedRewardError(db, original, before, order, restored) {
   });
   const basis = { ...held, records: { ...held.records, 'loyalty.program': programs, 'loyalty.card': cards } };
 
+  // ponytail: an offline confirmation syncs within a week; an older one is checked as of today.
+  const on = order.date_confirmed;
+  const date = confirmed ? before.date_confirmed ?? today() : on && on <= today() && on >= addDays(today(), -7) ? on : today();
+  // Points a confirmation earns are those the programs give for its goods.
+  const earnable = confirmed ? [] : withEarned(basis, order, [], linesOf(order), date);
+  const overEarned = (use) => numeric(use.earned) > numeric(earnable.find((item) => item.programId === use.programId)?.earned) + 0.005;
+  if (!confirmed && (uses.some(overEarned) || new Set(uses.filter((use) => use.earned).map((use) => use.programId)).size < uses.filter((use) => use.earned).length)) return MISMATCH;
+
   const authorised = new Map();
   for (const use of uses) {
     const program = read(basis, 'loyalty.program', use.programId);
@@ -606,9 +614,6 @@ function forgedRewardError(db, original, before, order, restored) {
 
   if (!rewardsOf(order).length) return null;
 
-  // ponytail: an offline confirmation syncs within a week; an older one is checked as of today.
-  const on = order.date_confirmed;
-  const date = confirmed ? before.date_confirmed ?? today() : on && on <= today() && on >= addDays(today(), -7) ? on : today();
   let left;
   try {
     left = rewardsOf({ order_line: rewardState(basis, order, { uses: [...authorised.values()], date }).lines });

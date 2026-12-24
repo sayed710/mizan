@@ -326,6 +326,26 @@ test('server: a confirmed order keeps its codes and rewards rest on its goods; d
   assert.equal(read(cancelled, 'loyalty.card', gift.id).points, 150);
 });
 
+test('server: an order earns the points its programs give, and swapped goods are checked again', () => {
+  const points = program(seed(), { program_type: 'loyalty', rule_ids: [{ reward_point_mode: 'money', reward_point_amount: 1, minimum_qty: 0, minimum_amount: 0 }] });
+  const held = create(points.db, 'loyalty.card', { program_id: points.id, code: 'MINE', points: 10, partner_id: 3 });
+  const made = order(held.db, [line(100)]);
+  const client = press(made.db, 'Confirm', made.id);
+  assert.equal(read(sync(made.db, client), 'loyalty.card', held.id).points, 124);
+  const minted = write(client, 'loyalty.card', held.id, { points: 1124 });
+  const claim = (add) => (o) => ({ ...o, loyalty_uses: [...o.loyalty_uses.map((u) => ({ ...u, earned: 1114, consumed_points: -1114 })), ...add] });
+  assert.throws(() => forge(made.db, minted, claim([])), /does not match the codes/);
+  assert.throws(() => forge(made.db, minted, (o) => ({ ...o, loyalty_uses: [...o.loyalty_uses, ...o.loyalty_uses] })), /does not match the codes/);
+
+  // The cheapest of two equal prices is the first line: with other taxes there, the discount is another one.
+  const cheap = promo(seed(), 'Cheapest', { discount: 100, discount_applicability: 'cheapest' });
+  const two = order(cheap.db, [line(100), line(114, zero)]);
+  const sold = sync(two.db, press(press(two.db, 'Promotions', two.id), 'Confirm', two.id));
+  const was = read(sold, 'sale.order', two.id);
+  const swapped = { ...was, order_line: [was.order_line[1], was.order_line[0], ...was.order_line.slice(2)] };
+  assert.match(rewardOrderError(sold, was, swapped, { originalDb: sold, isAdmin: false }) ?? '', /does not match the codes/);
+});
+
 test('POS: a dated bill keeps the promotion that ran on its date', () => {
   const past = promo(seed(), 'Then', { discount: 10 }, { date_from: '2020-01-01', date_to: '2020-01-31' });
   const config = create(past.db, 'pos.config', { name: 'Shop', loyalty_enabled: true });
