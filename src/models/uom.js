@@ -72,15 +72,15 @@ export const productLineUomId = (db, product, purchase = false) => (purchase
 /**
  * Convert an explicitly unit-bearing order line to stock units, rounded up to the stock unit's step; legacy lines stay
  * unchanged. A line whose stock unit was only filled in for it (`uom_implicit`, see `implicitStockUnit`) was counted in
- * stock units already, so its quantity stays exactly as it was.
+ * stock units already, so its quantity stays exactly as it was. `{ round: false }` gives the exact quantity (weights).
  */
-export function lineToStockQty(db, line, product) {
+export function lineToStockQty(db, line, product, options) {
   const qty = finite(line.qty ?? 0, 'Quantity');
   if (!line.uom_id) return qty;
   const stock = product?.uom_id ?? uomForLegacy(db, product?.uom ?? 'unit')?.id;
   if (!stock) throw new Error('Set the product stock unit of measure before converting');
   if (line.uom_implicit && line.uom_id === stock) return qty;
-  return convert(db, qty, line.uom_id, stock);
+  return convert(db, qty, line.uom_id, stock, options);
 }
 
 /** The stock unit filled in for a line that arrived without one, marked so its quantity is never rounded to the unit's step. */

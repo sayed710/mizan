@@ -124,14 +124,14 @@ export function setCompanies(db, { current, allowed }) {
 
 export const NESTED_COMPANY_FIELDS = {
   'account.journal': ['secure_chain_heads'],
-  'res.partner': ['followup_lines', 'purchase_currency_lines'],
+  'res.partner': ['followup_lines', 'purchase_currency_lines', 'delivery_carrier_lines'],
   'consolidation.chart': ['company_ids'],
   'consolidation.period': ['rate_ids'],
 };
 
 // In these arrays a row without a company is company 1's, the rule their models read them with, so the access check
 // and the hidden-row merge treat it as company 1's too.
-const COMPANY_ONE_ROWS = { 'res.partner': new Set(['followup_lines', 'purchase_currency_lines']) };
+const COMPANY_ONE_ROWS = { 'res.partner': new Set(['followup_lines', 'purchase_currency_lines', 'delivery_carrier_lines']) };
 const nestedCompany = (model, field, line) => line?.company_id ?? (line && COMPANY_ONE_ROWS[model]?.has(field) ? 1 : null);
 
 /**

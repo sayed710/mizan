@@ -3170,6 +3170,12 @@ MIGRATIONS.push({ version: 119, name: 'team-member-unlimited-capacity', up: (db)
   if (!teams?.some((t) => t.company_id != null || (t.member_ids ?? []).some(zero))) return db;
   return { ...db, records: { ...db.records, 'crm.team': teams.map(({ company_id: _stamped, ...t }) => ({ ...t, member_ids: (t.member_ids ?? []).map((m) => (zero(m) ? { ...m, capacity: null } : m)) })) } };
 } });
+// Delivery methods had no company until now: a value an old version stamped on one would hide it from the other companies.
+MIGRATIONS.push({ version: 120, name: 'delivery-carrier-company', up: (db) => {
+  const carriers = db.records?.['delivery.carrier'];
+  if (!carriers?.some((c) => c.company_id != null)) return db;
+  return { ...db, records: { ...db.records, 'delivery.carrier': carriers.map(({ company_id: _stamped, ...c }) => c) } };
+} });
 export const SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 /** Bring a database up to SCHEMA_VERSION. Returns the same object when nothing ran. */

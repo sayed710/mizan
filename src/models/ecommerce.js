@@ -135,7 +135,7 @@ export const ecommerceModels = {
     is_published: { type: 'boolean', label: 'Published on Website' },
   }, {
     defaults: () => ({ ...logisticsModels['delivery.carrier'].defaults(), is_published: false }),
-    form: { ...logisticsModels['delivery.carrier'].form, groups: [[...logisticsModels['delivery.carrier'].form.groups[0], 'is_published'], logisticsModels['delivery.carrier'].form.groups[1]] },
+    form: { ...logisticsModels['delivery.carrier'].form, groups: logisticsModels['delivery.carrier'].form.groups.map((g, i) => (i === 0 ? [...g, 'is_published'] : g)) },
   }),
 
   'product.pricelist': extend(pricelistModels['product.pricelist'], {

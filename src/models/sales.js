@@ -10,7 +10,7 @@ import { models } from '../registry.js';
 import { create, getActiveCompany, read, search, setActiveCompany, write } from '../orm.js';
 import { canSeeCost } from '../access.js';
 import { adjustQuantity, costMethod, moveValued, revalue } from './valuation.js';
-import { addLotCustomer, addShipping, applyLots, checkLotPermission, checkTrackedLine, shippingPrice } from './logistics.js';
+import { addLotCustomer, addShipping, applyLots, checkLotPermission, checkTrackedLine, orderCarrier, shippingPrice } from './logistics.js';
 import { findLotByName } from './lot-valuation.js';
 import { procure, supplyLines } from './routes.js';
 import { legacyRouteIds } from './product-routes.js';
@@ -1023,7 +1023,7 @@ export const salesModels = {
       pricelist_id: { type: 'many2one', relation: 'product.pricelist', label: 'Pricelist' },
       payment_term_id: { type: 'many2one', relation: 'account.payment.term', label: 'Payment Terms' },
       fiscal_position_id: { type: 'many2one', relation: 'account.fiscal.position', label: 'Fiscal Position' },
-      carrier_id: { type: 'many2one', relation: 'delivery.carrier', label: 'Delivery Method' },
+      carrier_id: { type: 'many2one', relation: 'delivery.carrier', label: 'Delivery Method', domain: (c, r) => c.active !== false && (!c.company_id || c.company_id === (r?.company_id ?? 1)) },
       incoterm_id: { type: 'many2one', relation: 'account.incoterm', label: 'Incoterm', domain: (r) => r.active !== false },
       incoterm_location: { type: 'char', label: 'Incoterm Location' },
       picking_policy: { type: 'selection', label: 'Shipping Policy', options: SHIPPING_POLICIES, help: 'It specifies goods to be delivered partially or all at once' },
@@ -1125,12 +1125,12 @@ export const salesModels = {
           run: (db, r) => ({ db: applyPromotions(db, r) }),
         },
         {
-          label: 'Add Shipping', when: (r) => r.carrier_id && ['draft', 'sent'].includes(r.state),
+          label: 'Add Shipping', when: (r, db) => ['draft', 'sent'].includes(r.state) && Boolean(r.carrier_id || (db && orderCarrier(db, r))),
           // API carriers are quoted by the server; fixed/rule carriers are computed here.
           server: '/api/integrations/shipping-rate', requires: 'shipping_api',
           run: (db, r) => {
-            const carrier = read(db, 'delivery.carrier', r.carrier_id);
-            return { db: addShipping(db, r, shippingPrice(db, carrier, r)) };
+            const carrier = orderCarrier(db, r);
+            return { db: addShipping(db, r, carrier, shippingPrice(db, carrier, r)) };
           },
         },
         {

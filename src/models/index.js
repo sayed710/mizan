@@ -67,7 +67,7 @@ import { bankStatementModels } from './bankstatement.js';
 import { onlineSyncModels } from './onlineSync.js';
 import { pricelistModels } from './pricelist.js';
 import { apps4Models } from './apps4.js';
-import { logisticsModels } from './logistics.js';
+import { declareDeliveryFields, logisticsModels } from './logistics.js';
 import { routeModels } from './routes.js';
 import { stockRuleModels } from './stock-rules.js';
 import { landedCostModels } from './landed-costs.js';
@@ -245,6 +245,7 @@ for (const [name, model] of Object.entries(models)) {
 }
 models['hr.leave'].guard = leaveGuard;
 declareWorkflowFields(models);
+declareDeliveryFields(models);
 
 const partnerListActions = [partnerCreateInvoiceAction, partnerCreateBillAction, partnerRegisterPaymentAction];
 models['res.partner'].listActions = partnerListActions;

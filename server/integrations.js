@@ -13,7 +13,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { models } from '../src/models/index.js';
 import { BILL_DIGITIZE_MIME_TYPES, postMove } from '../src/models/accounting.js';
 import { create, messagesOf, postNote, read, search, write } from '../src/orm.js';
-import { addShipping, orderWeight } from '../src/models/logistics.js';
+import { addShipping, freeDelivery, orderCarrier, orderWeight } from '../src/models/logistics.js';
 import { markSms, normalizePhone, queueSms } from '../src/models/sms.js';
 import { markWhatsApp, queueWhatsApp, renderWhatsApp, replyTarget } from '../src/models/whatsapp.js';
 import { partnerTagIds } from '../src/models/crm.js';
@@ -389,13 +389,14 @@ export async function sendSmsCampaign(env, store, { id }, { send = sendSms } = {
 // ---- Shipping rate APIs ----
 export async function quoteShipping(env, db, { id }) {
   const order = read(db, 'sale.order', Number(id));
-  const carrier = order && read(db, 'delivery.carrier', order.carrier_id);
+  const carrier = order && orderCarrier(db, order);
   if (!carrier) throw new Error('Choose a delivery method first');
   if (carrier.delivery_type !== 'api') {
     // Non-API carriers are priced locally; reuse the model's button logic.
     const button = models['sale.order'].form.buttons.find((b) => b.label === 'Add Shipping');
     return { db: button.run(db, order).db };
   }
+  if (!['draft', 'sent'].includes(order.state)) throw new Error('Shipping can only be added to a quotation');
   if (!carrier.api_url) throw new Error(`Set the Rate API URL on ${carrier.name}`);
   const url = await assertPublicUrl(carrier.api_url);
   const partner = read(db, 'res.partner', order.partner_id);
@@ -406,7 +407,8 @@ export async function quoteShipping(env, db, { id }) {
   });
   const price = Number(quote.price);
   if (!Number.isFinite(price) || price < 0) throw new Error('The carrier did not return a valid price');
-  return { db: addShipping(db, order, price), message: `${carrier.name}: ${price}` };
+  const charged = freeDelivery(db, carrier, order) ? 0 : price;
+  return { db: addShipping(db, order, carrier, charged), message: `${carrier.name}: ${charged}` };
 }
 
 // ---- Marketplace order import ----
