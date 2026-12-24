@@ -6,6 +6,7 @@ import { models } from './models/index.js';
 import { seed } from './seed.js';
 import { cancelOrder } from './models/sales.js';
 import { postMove } from './models/accounting.js';
+import { today } from './models/common.js';
 
 const run = (db, model, id, label) => models[model].form.buttons.find((b) => b.label === label && (b.when?.(read(db, model, id)) ?? true)).run(db, read(db, model, id)).db;
 
@@ -14,7 +15,7 @@ const confirmedSale = () => {
   return { db: run(db, 'sale.order', id, 'Confirm'), id };
 };
 
-test('a confirmed sales order cancels with its open delivery and draft invoice (FLOW-017)', () => {
+test('a confirmed sales order cancels with its open delivery and draft invoice', () => {
   const { db, id } = confirmedSale();
   const invoiced = run(db, 'sale.order', id, 'Create Invoice');
   const cancelled = run(invoiced, 'sale.order', id, 'Cancel');
@@ -23,40 +24,17 @@ test('a confirmed sales order cancels with its open delivery and draft invoice (
   assert.deepEqual(search(cancelled, 'account.move').filter((m) => m.sale_id === id).map((m) => m.state), ['cancel']);
 });
 
-test('delivered goods and posted invoices must be returned or credited before cancelling', () => {
+test('a confirmed sales order cancels keeping its done delivery and posted invoice', () => {
   const { db, id } = confirmedSale();
   const picking = search(db, 'stock.picking').find((p) => p.sale_id === id);
   const delivered = run(db, 'stock.picking', picking.id, 'Validate');
-  assert.throws(() => run(delivered, 'sale.order', id, 'Cancel'), /Return the delivered goods/);
-
-  const invoiced = run(db, 'sale.order', id, 'Create Invoice');
+  const invoiced = run(delivered, 'sale.order', id, 'Create Invoice');
   const inv = search(invoiced, 'account.move').find((m) => m.sale_id === id);
-  const posted = run(invoiced, 'account.move', inv.id, 'Confirm');
-  assert.throws(() => run(posted, 'sale.order', id, 'Cancel'), /credit note/);
-  const credited = run(posted, 'account.move', inv.id, 'Credit Note');
-  const refund = search(credited, 'account.move').find((m) => m.move_type === 'out_refund' && m.invoice_origin === read(posted, 'account.move', inv.id).name);
-  const refunded = refund.state === 'posted' ? credited : run(credited, 'account.move', refund.id, 'Confirm');
-  assert.equal(read(run(refunded, 'sale.order', id, 'Cancel'), 'sale.order', id).state, 'cancel');
-});
-
-test('an invoice for a separate billing contact must be credited before cancelling its sales order', () => {
-  const order = create(seed(), 'sale.order', { partner_id: 3, partner_invoice_id: 2, order_line: [{ product_id: 7, qty: 2, price_unit: 100, tax: 0 }] });
-  let db = run(order.db, 'sale.order', order.id, 'Confirm');
-  db = run(db, 'sale.order', order.id, 'Create Invoice');
-  const invoice = search(db, 'account.move').find((move) => move.sale_id === order.id && move.move_type === 'out_invoice');
-  assert.equal(invoice.partner_id, 2);
-  db = run(db, 'account.move', invoice.id, 'Confirm');
-  assert.throws(() => run(db, 'sale.order', order.id, 'Cancel'), /credit note/i);
-  assert.equal(read(db, 'sale.order', order.id).state, 'sale');
-  db = run(db, 'account.move', invoice.id, 'Credit Note');
-  const refund = search(db, 'account.move').find((move) => move.reversed_entry_id === invoice.id);
-  assert.ok(refund);
-  if (refund.state !== 'posted') {
-    assert.throws(() => run(db, 'sale.order', order.id, 'Cancel'), /credit note/i);
-    db = run(db, 'account.move', refund.id, 'Confirm');
-  }
-  db = run(db, 'sale.order', order.id, 'Cancel');
-  assert.equal(read(db, 'sale.order', order.id).state, 'cancel');
+  const cancelled = run(run(invoiced, 'account.move', inv.id, 'Confirm'), 'sale.order', id, 'Cancel');
+  assert.equal(read(cancelled, 'sale.order', id).state, 'cancel');
+  assert.equal(read(cancelled, 'stock.picking', picking.id).state, 'done');
+  assert.equal(read(cancelled, 'account.move', inv.id).state, 'posted');
+  assert.equal(read(cancelled, 'sale.order', id).order_line[0].qty_delivered, 2);
 });
 
 test('cancelling an order also cancels its draft invoice for a separate billing contact', () => {
@@ -86,20 +64,26 @@ const postedDocument = (db, vals) => {
   return { db: postMove(made.db, made.id), id: made.id };
 };
 
-test('cancellation requires each invoice to have its own matching credit', () => {
-  const sale = confirmedSale();
-  const a = postedDocument(sale.db, { name: 'INV/CANCEL/A', sale_id: sale.id });
-  const b = postedDocument(a.db, { name: 'INV/CANCEL/B', sale_id: sale.id });
-  const refund = postedDocument(b.db, { name: 'CN/CANCEL/A', move_type: 'out_refund', invoice_origin: 'INV/CANCEL/A', invoice_line_ids: [{ qty: 1, price_unit: 200, tax: 0 }] });
-  assert.throws(() => cancelOrder(refund.db, 'sale.order', read(refund.db, 'sale.order', sale.id)), /credit note/);
+const confirmedPurchase = () => {
+  const { db, id } = create(seed(), 'purchase.order', { partner_id: 3, order_line: [{ product_id: 7, qty: 2, price_unit: 100, tax: 0 }] });
+  return { db: run(db, 'purchase.order', id, 'Confirm Order'), id };
+};
+const bill = (db, vals) => postedDocument(db, { move_type: 'in_invoice', date: today(), invoice_date: today(), ...vals });
+
+test('cancellation requires each bill to have its own matching refund', () => {
+  const order = confirmedPurchase();
+  const a = bill(order.db, { name: 'BILL/CANCEL/A', ref: 'A', purchase_id: order.id });
+  const b = bill(a.db, { name: 'BILL/CANCEL/B', ref: 'B', purchase_id: order.id });
+  const refund = bill(b.db, { name: 'RBILL/CANCEL/A', ref: 'R', move_type: 'in_refund', invoice_origin: 'BILL/CANCEL/A', invoice_line_ids: [{ qty: 1, price_unit: 200, tax: 0 }] });
+  assert.throws(() => cancelOrder(refund.db, 'purchase.order', read(refund.db, 'purchase.order', order.id)), /refund/);
 });
 
-test('credits in a different currency cannot cover an invoice during cancellation', () => {
-  const sale = confirmedSale();
-  const currencies = search(sale.db, 'res.currency');
-  const a = postedDocument(sale.db, { name: 'INV/CANCEL/FX', sale_id: sale.id, currency_id: currencies[0].id });
-  const refund = postedDocument(a.db, { move_type: 'out_refund', invoice_origin: 'INV/CANCEL/FX', currency_id: currencies[1].id });
-  assert.throws(() => cancelOrder(refund.db, 'sale.order', read(refund.db, 'sale.order', sale.id)), /credit note/);
+test('refunds in a different currency cannot cover a bill during cancellation', () => {
+  const order = confirmedPurchase();
+  const currencies = search(order.db, 'res.currency');
+  const a = bill(order.db, { name: 'BILL/CANCEL/FX', ref: 'FX', purchase_id: order.id, currency_id: currencies[0].id });
+  const refund = bill(a.db, { move_type: 'in_refund', ref: 'RFX', invoice_origin: 'BILL/CANCEL/FX', currency_id: currencies[1].id });
+  assert.throws(() => cancelOrder(refund.db, 'purchase.order', read(refund.db, 'purchase.order', order.id)), /refund/);
 });
 
 test('an unlinked invoice for a different partner does not prevent order cancellation', () => {

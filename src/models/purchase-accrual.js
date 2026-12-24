@@ -13,7 +13,8 @@ import { invoiceCurrencyRate, invoiceLineOriginalAccount, isValidAccrualAccount,
 import { purchaseLineId } from './purchase-links.js';
 import { productLine, receivedQtyAt, invoicedQtyAt } from './purchase-accrual-qty.js';
 import { categoryProperty, isPeriodicValuation, productProperty } from './productconfig-helpers.js';
-import { invoicedQtyParts, linesWithAddedQty, toStock } from './sales.js';
+import { invoicedQtyParts } from './sale-invoicing.js';
+import { linesWithAddedQty, toStock } from './sales.js';
 import { postMove } from './accounting.js';
 import { accountInCompany } from './account-company.js';
 import { availableDistribution } from './analyticplus.js';
