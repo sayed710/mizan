@@ -1316,7 +1316,7 @@ export const salesModels = {
       ],
       title: 'name',
       // Evaluated for the record on screen only: it scans the partner's receivables.
-      warning: (r, db) => creditWarning(db, r.partner_invoice_id ?? r.partner_id, uninvoicedAmount(db, r), r),
+      warning: (r, db) => (['draft', 'sent'].includes(r.state ?? 'draft') ? creditWarning(db, r.partner_invoice_id ?? r.partner_id, uninvoicedAmount(db, r), r) : ''),
       warnings: (r, db) => [...saleCustomerWarnings(db, r), ...[commitmentWarning(db, r)].filter(Boolean)],
       groups: [['partner_id', 'partner_invoice_id', 'partner_shipping_id', 'pricelist_id', 'carrier_id', 'incoterm_id', 'incoterm_location', 'picking_policy'], ['date_order', 'validity_date', 'payment_term_id', 'commitment_date', 'expected_date', 'user']],
       tabs: [{ label: 'Order Lines', fields: ['order_line'] }, { label: 'Notes', fields: ['note'] }],
