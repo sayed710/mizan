@@ -41,6 +41,10 @@ test('company 1 accounting seed retains the original records byte for byte', () 
   assert.equal(company.inventory_valuation, 'real_time');
   assert.equal(company.anglo_saxon_accounting, false);
   assert.equal(company.inventory_period, 'manual');
+  assert.equal(company.portal_confirmation_sign, true);
+  assert.equal(company.portal_confirmation_pay, false);
+  assert.equal(company.prepayment_percent, 100);
+  assert.equal(company.quotation_validity_days, 30);
   const whPayableAcc = db.records['account.account'].find((a) => a.code === '251200');
   assert.ok(whPayableAcc);
   assert.equal(whPayableAcc.name, 'Withholding Tax Payable');
@@ -91,6 +95,10 @@ test('company 1 accounting seed retains the original records byte for byte', () 
                 inventory_period: _ip,
                 annual_inventory_month: _am,
                 annual_inventory_day: _ad,
+                portal_confirmation_sign: _cs,
+                portal_confirmation_pay: _cp,
+                prepayment_percent: _pp,
+                quotation_validity_days: _qv,
                 ...co
               }) => (co.current_year_earnings_account_id === earningsAcc.id ? { ...co, current_year_earnings_account_id: whPayableAcc.id } : co))
               : db.records[key],

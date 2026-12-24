@@ -1366,6 +1366,38 @@ function AccountingSection({ db, company, readOnly, onWriteCompany, onInstallCha
   );
 }
 
+// Odoo Sales settings: what new quotations and templates ask of the customer, and how long they stay valid.
+function SalesSection({ company, readOnly, onWriteCompany }) {
+  const disabled = readOnly || !company;
+  const number = (value) => (value === '' ? 0 : Number(value));
+  return (
+    <section className="settings-sales" aria-label={t('Sales')}>
+      <h2>{t('Sales')}</h2>
+      <div className="settings-block" data-block="quotations">
+        <h3>{t('Quotations')}</h3>
+        <SettingRow id="portal_confirmation_sign" label="Online Signature" description="Request an online signature to confirm quotations">
+          <input id="portal_confirmation_sign" type="checkbox" checked={!!company?.portal_confirmation_sign} disabled={disabled}
+            onChange={(e) => onWriteCompany({ portal_confirmation_sign: e.target.checked })} />
+        </SettingRow>
+        <SettingRow id="portal_confirmation_pay" label="Online Payment" description="Request an online payment to confirm quotations">
+          <input id="portal_confirmation_pay" type="checkbox" checked={!!company?.portal_confirmation_pay} disabled={disabled}
+            onChange={(e) => onWriteCompany({ portal_confirmation_pay: e.target.checked, ...(e.target.checked && !company.prepayment_percent ? { prepayment_percent: 100 } : {}) })} />
+        </SettingRow>
+        {company?.portal_confirmation_pay && (
+          <SettingRow id="prepayment_percent" label="Prepayment %" description="Share of the total the customer pays to confirm the quotation">
+            <input id="prepayment_percent" type="number" min="0" max="100" step="any" disabled={disabled}
+              value={company.prepayment_percent ?? 100} onChange={(e) => onWriteCompany({ prepayment_percent: number(e.target.value) })} />
+          </SettingRow>
+        )}
+        <SettingRow id="quotation_validity_days" label="Default Quotation Validity" description="Days a new quotation stays valid. 0 means it never expires.">
+          <input id="quotation_validity_days" type="number" min="0" step="1" disabled={disabled}
+            value={company?.quotation_validity_days ?? 30} onChange={(e) => onWriteCompany({ quotation_validity_days: number(e.target.value) })} />
+        </SettingRow>
+      </div>
+    </section>
+  );
+}
+
 /** Purchase settings kept on the company, as Odoo's res.config.settings shows them: approval levels and locking. */
 function PurchaseSection({ company, readOnly, onWriteCompany }) {
   const fields = models['res.company']?.fields ?? {};
@@ -1523,6 +1555,7 @@ export function Settings({ leaf } = {}) {
           </div>
         </div>
         <AccountingSection db={db} company={company} readOnly={readOnly} onWriteCompany={writeCompany} onInstallChartTemplate={installChart} onEnsureTransferAccount={provisionTransferAccount} />
+        <SalesSection company={company} readOnly={readOnly} onWriteCompany={writeCompany} />
         <PurchaseSection company={company} readOnly={readOnly} onWriteCompany={writeCompany} />
         <InventorySection db={db} company={company} readOnly={readOnly} onWriteCompany={writeCompany} onError={setError} />
         <h3>{t('Data')}</h3>
