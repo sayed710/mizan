@@ -1,6 +1,7 @@
 // Barcode scanning, Shop Floor and the cross-app Overview dashboard.
 import { useRef, useState } from 'react';
 import { models, today } from '../models/index.js';
+import { isWonLead } from '../models/crm.js';
 import { read, search } from '../orm.js';
 import { countProduct } from '../models/valuation.js';
 import { profitAndLoss } from '../models/ledger.js';
@@ -139,7 +140,8 @@ export function Overview() {
   const db = companyViewDb(useDb());
   const month = today().slice(0, 7);
   const orders = search(db, 'sale.order').filter((o) => o.state === 'sale');
-  const leads = search(db, 'crm.lead').filter((l) => l.stage_id !== 'won');
+  // Open opportunities: lost ones are archived, so search already leaves them out.
+  const leads = search(db, 'crm.lead').filter((l) => l.type !== 'lead' && !isWonLead(db, l));
   const invoices = search(db, 'account.move').filter((m) => m.move_type === 'out_invoice' && m.state === 'posted');
   const pnl = profitAndLoss(db, { from: today().slice(0, 4) + '-01-01', to: today().slice(0, 4) + '-12-31' });
   const tiles = [
