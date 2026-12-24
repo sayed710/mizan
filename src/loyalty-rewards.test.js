@@ -71,7 +71,8 @@ test('W3: one gift card never pays two orders beyond its balance', () => {
 test('W4: duplicating an order copies no reward lines, also ones made before the marker', () => {
   const lines = [line(100), line(-10, vat14, { product_id: null, is_reward: true }), line(-5, {}, { product_id: null, name: 'Discount: Gift Card' }), line(-3, {}, { product_id: null, name: 'Manual rebate' })];
   const made = order(seed(), lines);
-  const copy = duplicateValues('sale.order', read(made.db, 'sale.order', made.id), made.db);
+  const copy = duplicateValues('sale.order', { ...read(made.db, 'sale.order', made.id), loyalty_uses: [{ programId: 1, cardCode: 'OLD', spent: 5 }] }, made.db);
+  assert.equal(copy.loyalty_uses, undefined, 'nor the codes that paid for them');
   assert.deepEqual(copy.order_line.map((l) => l.price_unit), [100, -3]);
 });
 

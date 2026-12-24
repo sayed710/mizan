@@ -50,7 +50,7 @@ const copyLine = (model, fields, line) => ({
   ...editable(fields, line, line),
   ...(['sale.order', 'purchase.order'].includes(model) ? Object.fromEntries(Object.entries(line).filter(([k]) => taxSnapshotField(k))) : {}),
 });
-const generated = { 'mrp.production': ['workorders', 'move_raw'], 'maintenance.request': ['stage', 'stage_id', 'kanban_state', 'close_date'] };
+const generated = { 'mrp.production': ['workorders', 'move_raw'], 'maintenance.request': ['stage', 'stage_id', 'kanban_state', 'close_date'], 'sale.order': ['loyalty_uses'] };
 
 /** Values for a copy of `rec`: readonly and workflow fields are left out so the model defaults apply, as on a new record. */
 export function duplicateValues(model, rec, db = null) {
